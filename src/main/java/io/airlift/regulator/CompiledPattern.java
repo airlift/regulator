@@ -896,7 +896,8 @@ abstract sealed class CompiledPattern
         // The program is compiled before the expression is analyzed: the check counts each copy of
         // a class as one instruction, and the analysis reads every range of the class at each
         // copy, so only the compiler's limits keep that reading proportional to the budget.
-        Prog semanticProgram = Compiler.compileNormalized(normalizedSuffixRegexp, false, forwardMemory, compilerDialect, caseFolding, byteFrequencies);
+        // Its BitState class loops are decided in selectRoutes, after every plan and route.
+        Prog semanticProgram = Compiler.compileNormalizedDeferringBitStateClassLoops(normalizedSuffixRegexp, forwardMemory, compilerDialect, caseFolding, byteFrequencies);
         // The entire expression adds only its leading anchors and the stripped literal prefix to a
         // suffix whose expansion passed that check, so simplifying it needs no budget of its own.
         Regexp normalizedRegexp = suffixRegexp == entireRegexp ? normalizedSuffixRegexp : Simplifier.simplify(entireRegexp, caseFolding, compilerDialect, 0);
@@ -1348,6 +1349,9 @@ abstract sealed class CompiledPattern
                 reservedRequiredBytes = reserveRequiredBytes(partialProg, preferred);
             }
         }
+        // BitState's class loops come last, so no plan or route above judges the forward DFA
+        // budget with their bytes taken.
+        partialProg.decideBitStateClassLoops(partialProg);
         boolean ordinaryShortMatch = false;
         boolean singleAttemptCount = false;
         boolean literalKernelFind = false;
@@ -2020,16 +2024,21 @@ abstract sealed class CompiledPattern
         if (!mayReserveForwardDfaMemory(booleanPlans, retainedSize)) {
             return false;
         }
-        // The required bytes were reserved from partialProg.
+        // The required bytes were reserved from partialProg. Its BitState class loops hand their
+        // charge back too, and are decided again last, as in selectRoutes; deciding them on the
+        // same allowance after a refused route changes nothing.
+        partialProg.deferBitStateClassLoops();
         long released = requiredBytes == null ? 0 : requiredBytes.estimatedRetainedSize();
         long dfaMemory = partialProg.dfaMemory() + released;
         if (retainedSize > dfaMemory) {
+            partialProg.decideBitStateClassLoops(partialProg);
             return false;
         }
         partialProg.setDfaMemory(dfaMemory - retainedSize);
         if (requiredBytes != null) {
             requiredBytes = reserveRequiredBytes(partialProg, requiredBytes);
         }
+        partialProg.decideBitStateClassLoops(partialProg);
         return true;
     }
 
