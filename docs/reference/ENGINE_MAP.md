@@ -985,8 +985,9 @@ the program and text position.
   and position-automaton windows whose bitmap fits 8 KiB.
 - **Class loops:** a list that begins with byte ranges leading back to it,
   as a greedy `[a-z]*` or `\w+` compiles to, is read in one scan
-  (`BitState.BitStateImpl.runClassLoop`) wherever a search enters it, in every
-  search above.
+  (`BitState.BitStateImpl.runClassLoop`) wherever a search enters it at a run
+  of at least two members, in every search above; a shorter run takes the
+  ordinary step (`BitState.BitStateImpl.enterClassLoop`).
 - **Falls back:** the position automaton or the Pike NFA.
 - **Catalog:** [BitState class loops](OPTIMIZATION_CATALOG.md#bitstate-class-loops),
   [OnePass, BitState, and NFA](OPTIMIZATION_CATALOG.md#onepass-bitstate-and-nfa),

@@ -599,7 +599,7 @@ final class BitState
                             int outputList = outputLists[id];
                             position++;
                             if (outputList < Prog.NO_OUTPUT_LIST) {
-                                long left = runClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, position, textLen);
+                                long left = enterClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, output, position, textLen);
                                 id = (int) (left >>> 32);
                                 position = (int) left;
                             }
@@ -620,7 +620,7 @@ final class BitState
                             }
                             int outputList = outputLists[id];
                             if (outputList < Prog.NO_OUTPUT_LIST) {
-                                long left = runClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, position, textLen);
+                                long left = enterClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, output, position, textLen);
                                 id = (int) (left >>> 32);
                                 position = (int) left;
                             }
@@ -642,7 +642,7 @@ final class BitState
                             }
                             int outputList = outputLists[id];
                             if (outputList < Prog.NO_OUTPUT_LIST) {
-                                long left = runClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, position, textLen);
+                                long left = enterClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, output, position, textLen);
                                 id = (int) (left >>> 32);
                                 position = (int) left;
                             }
@@ -659,7 +659,7 @@ final class BitState
                             }
                             int outputList = outputLists[id];
                             if (outputList < Prog.NO_OUTPUT_LIST) {
-                                long left = runClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, position, textLen);
+                                long left = enterClassLoop(Prog.BIT_STATE_CLASS_LOOP_MARK_BASE - outputList, output, position, textLen);
                                 id = (int) (left >>> 32);
                                 position = (int) left;
                             }
@@ -723,6 +723,27 @@ final class BitState
             }
 
             return matched;
+        }
+
+        /// Enters class loop `loop`, whose list begins with instruction `first`, at `position`,
+        /// and returns what [#runClassLoop] returns. A run of fewer than two members saves less
+        /// than the loop's setup costs, so it takes the ordinary step instead: enter the list,
+        /// which marks it visited, and go on with its first instruction, whose ranges take the
+        /// member and step back here at the next position. Kept small enough for C2 to inline
+        /// into `trySearch`, so a short run pays no call.
+        private long enterClassLoop(int loop, int first, int position, int textLen)
+        {
+            int fields = loop * Prog.BIT_STATE_CLASS_LOOP_FIELDS;
+            int table = classLoops[fields + Prog.BIT_STATE_CLASS_LOOP_TABLE];
+            if (position + 1 < textEnd &&
+                    classLoopTables[table + (bytes[position] & 0xFF)] != 0 &&
+                    classLoopTables[table + (bytes[position + 1] & 0xFF)] != 0) {
+                return runClassLoop(loop, position, textLen);
+            }
+            if (!shouldVisit(textLen, visited, classLoops[fields + Prog.BIT_STATE_CLASS_LOOP_LIST], position - textBegin)) {
+                return 0;
+            }
+            return ((long) first << 32) | position;
         }
 
         /// Enters class loop `loop` at `position` and reads the run of its members there. Returns

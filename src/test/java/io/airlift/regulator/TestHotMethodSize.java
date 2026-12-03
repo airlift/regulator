@@ -400,6 +400,20 @@ public class TestHotMethodSize
         }
     }
 
+    /// Keeps BitState's class loop entry small enough for C2 to inline into the search loop, so a
+    /// run too short for the loop takes the ordinary step without a call, as "BitState Class
+    /// Loops" in REGULATOR_DECISIONS.md records.
+    @Test
+    public void testBitStateClassLoopEntryFitsInlineSize()
+            throws ClassNotFoundException
+    {
+        Class<?> bitStateImpl = Class.forName(BitState.class.getName() + "$BitStateImpl");
+        assertThat(codeLength(bitStateImpl, "enterClassLoop"))
+                .as("BitState.BitStateImpl.enterClassLoop bytecode bytes")
+                .isPositive()
+                .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
+    }
+
     /// Keeps the folded prefix scan for dense probe pairs, which verifies candidates inside its
     /// vector loop, small enough for C2 to inline into the folded prefix scan in `Prog`, as the
     /// folded scan of that shape was measured, in both candidate-mask forms.

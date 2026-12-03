@@ -5012,6 +5012,15 @@ before finding the next position visited. With a `+`, the pushes after the
 no-op have nothing between them when the ranges push nothing, so they are one
 run of one job.
 
+A run of fewer than two members takes the ordinary step instead. Short words
+and numbers, as in bibleref's short lines, average little more than one member
+an entry, and reading one from the table saves less than the loop's setup
+costs. The entry, small enough for C2 to inline into the search loop, checks
+the byte at the position and the one after it, and when either leaves the loop
+it enters the list as upstream does and goes on with its first instruction.
+The member's range then steps back to the entry at the next position, so the
+visited bitmap and the jobs are the same either way.
+
 Lazy repeats, whose list tries what follows first, and ranges that reach the
 list through a capture are not class loops. A UTF-8 class loops on its one-byte
 members and leaves for the ordinary steps at any other byte.
