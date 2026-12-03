@@ -4928,10 +4928,11 @@ upstream's result.
 children have matched, and a pattern whose prefilter the matched atoms satisfy
 is always a candidate. `potentialPatternIds` can therefore report fewer
 candidates than upstream's `AllPotentials` where upstream's removed edges would
-add some, and more where they would lose one. On the uap-core browser rules,
-upstream removes 6 of 1,131 AND edges and reports the same candidates as
-Regulator for every test user agent; keeping those edges visits about 9% more
-edges when propagating matched atoms.
+add some, and more where they would lose one. On the uap-core rules,
+upstream's heuristic would remove 6 of 197 AND edges in the browser section and
+8 of 227 in the OS section and report the same candidates as Regulator for
+every test user agent; keeping those edges costs about 12% and 16% more edge
+visits when walking up from matched atoms.
 
 ## Match-Every-Byte Shortcut
 
