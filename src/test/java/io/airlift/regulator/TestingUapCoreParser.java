@@ -170,6 +170,13 @@ final class TestingUapCoreParser
         return atomSet.matchingPatternIds(canonicalText);
     }
 
+    /// Returns the IDs of the candidate rules for the atoms found, in ascending order: the prefilter
+    /// step of [#parse(Slice)].
+    int[] potentialRuleIds(int[] atomIds)
+    {
+        return filteredRe2.potentialPatternIds(atomIds);
+    }
+
     Parse parse(Slice userAgent)
     {
         Slice text = cut(userAgent);
