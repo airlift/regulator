@@ -876,7 +876,9 @@ drops atoms shorter than `min_atom_len`, shares identical nodes, and returns
 the atoms for the caller to find in the text. From the matched atoms, an OR
 node triggers on one child and an AND node on every child left after edge
 pruning; only patterns whose root triggers, plus patterns with no prefilter,
-run `RE2::PartialMatch`.
+run `RE2::PartialMatch`. Regulator keeps every edge, as
+[Prefilter Tree Keeps Every AND Edge](../../REGULATOR_DECISIONS.md#prefilter-tree-keeps-every-and-edge)
+describes.
 
 ---
 

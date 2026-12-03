@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "re2/filtered_re2.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
 #include "re2/re2.h"
@@ -24,6 +25,7 @@ enum class Mode {
   kOptionsMatch,
   kOptionsReplace,
   kOptionsFindAll,
+  kFiltered,
   kRandomCorpus,
 };
 
@@ -43,7 +45,7 @@ struct Options {
 
 void usage(const char* argv0) {
   std::cerr << "Usage: " << argv0 << " --mode=compile_dump|bytemap --flags=<int>\n"
-            << "       " << argv0 << " --mode=match|options_match|options_replace|options_find_all\n"
+            << "       " << argv0 << " --mode=match|options_match|options_replace|options_find_all|filtered\n"
             << "       " << argv0 << " --mode=random_corpus --group=<name>\n";
 }
 
@@ -88,6 +90,8 @@ Options parse_args(int argc, char** argv) {
         options.mode = Mode::kOptionsReplace;
       } else if (mode == "options_find_all") {
         options.mode = Mode::kOptionsFindAll;
+      } else if (mode == "filtered") {
+        options.mode = Mode::kFiltered;
       } else if (mode == "random_corpus") {
         options.mode = Mode::kRandomCorpus;
       } else {
@@ -117,6 +121,7 @@ Options parse_args(int argc, char** argv) {
        options.mode != Mode::kOptionsMatch &&
        options.mode != Mode::kOptionsReplace &&
        options.mode != Mode::kOptionsFindAll &&
+       options.mode != Mode::kFiltered &&
        options.mode != Mode::kRandomCorpus && !have_flags) ||
       (options.mode == Mode::kRandomCorpus && options.group.empty())) {
     usage(argv[0]);
@@ -536,6 +541,53 @@ void emit_options_find_all(const std::vector<std::string>& fields) {
   std::cout << ",\"ok\":true,\"error\":null,\"matches\":\"" << matches.str() << "\",\"more\":" << (more ? "true" : "false") << "}\n";
 }
 
+std::string join_ids(const std::vector<int>& ids) {
+  std::ostringstream out;
+  for (size_t index = 0; index < ids.size(); index++) {
+    out << (index == 0 ? "" : ",") << ids[index];
+  }
+  return out.str();
+}
+
+// FilteredRE2 over the row's patterns: its atoms, the atoms that occur in the text, and the
+// potential patterns and first match it reports given those atoms.
+void emit_filtered(const std::vector<std::string>& fields) {
+  if (fields.size() < 4) {
+    throw std::invalid_argument(
+        "filtered input requires at least 4 tab-separated fields: "
+        "id, minimum atom length, text hex, pattern hex...");
+  }
+
+  re2::FilteredRE2 filtered(std::stoi(fields[1]));
+  std::string text = decode_hex(fields[2]);
+  re2::RE2::Options options;
+  options.set_log_errors(false);
+  std::cout << "{\"id\":\"" << json_escape(fields[0]) << "\"";
+  for (size_t index = 3; index < fields.size(); index++) {
+    int pattern_id;
+    if (filtered.Add(decode_hex(fields[index]), options, &pattern_id) != re2::RE2::NoError) {
+      std::cout << ",\"ok\":false,\"error\":\"pattern " << (index - 3) << " is invalid\"}\n";
+      return;
+    }
+  }
+
+  std::vector<std::string> atoms;
+  filtered.Compile(&atoms);
+  std::vector<int> matched_atoms;
+  std::cout << ",\"ok\":true,\"error\":null,\"atoms\":\"";
+  for (size_t index = 0; index < atoms.size(); index++) {
+    std::cout << (index == 0 ? "" : ",") << encode_hex(atoms[index]);
+    if (text.find(atoms[index]) != std::string::npos) {
+      matched_atoms.push_back(static_cast<int>(index));
+    }
+  }
+  std::vector<int> potentials;
+  filtered.AllPotentials(matched_atoms, &potentials);
+  std::cout << "\",\"matchedAtoms\":\"" << join_ids(matched_atoms)
+            << "\",\"potentials\":\"" << join_ids(potentials)
+            << "\",\"firstMatch\":" << filtered.FirstMatch(text, matched_atoms) << "}\n";
+}
+
 std::string flags_string(int flags) {
   std::ostringstream out;
   out << "0x" << std::hex << std::nouppercase << flags;
@@ -612,6 +664,15 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    if (options.mode == Mode::kFiltered) {
+      try {
+        emit_filtered(split_tabs(line));
+      } catch (const std::exception& error) {
+        std::cerr << "Invalid filtered input: " << error.what() << " -> " << line << "\n";
+        return 2;
+      }
+      continue;
+    }
 
     re2::RegexpStatus status;
     std::unique_ptr<re2::Regexp, RegexpDeleter> re(
@@ -640,6 +701,7 @@ int main(int argc, char** argv) {
       case Mode::kOptionsMatch:
       case Mode::kOptionsReplace:
       case Mode::kOptionsFindAll:
+      case Mode::kFiltered:
       case Mode::kRandomCorpus:
         std::abort();
     }

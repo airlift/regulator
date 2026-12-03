@@ -4906,6 +4906,32 @@ compiled `Re2` does not keep its tree; see
 [Memory Budgets And DFA Caching](#memory-budgets-and-dfa-caching) for what
 it keeps for its reverse program.
 
+## Prefilter Tree Keeps Every AND Edge
+
+Upstream's `PrefilterTree` ends its compile with a heuristic that prunes AND
+edges. For each AND it estimates, from its children's parent counts, how many
+patterns its rarer children already narrow it to; once that estimate reaches
+one, it removes the edge from each remaining child that has more than nine
+parents and lowers the AND's count of children it waits for. Usually that only
+makes more patterns candidates. When it removes every edge into an AND, though,
+no matched child reaches the AND and it never triggers, so a pattern whose
+prefilter the matched atoms satisfy is not a candidate, and upstream's
+`FirstMatch` and `AllMatches` miss its match. A single pattern can reach this:
+with a minimum atom length of 3, upstream never reports the alternation of
+`kxx.*abc` through `sxx.*abc` and `xy.*abc` for the text `xyabc`, which it
+matches. The `filtered` mode of the
+[RE2 golden generator](tools/re2-golden/README.md#filtered-goldens) prints
+upstream's result.
+
+`PrefilterTree` keeps every edge, so an AND triggers exactly when all of its
+children have matched, and a pattern whose prefilter the matched atoms satisfy
+is always a candidate. `potentialPatternIds` can therefore report fewer
+candidates than upstream's `AllPotentials` where upstream's removed edges would
+add some, and more where they would lose one. On the uap-core browser rules,
+upstream removes 6 of 1,131 AND edges and reports the same candidates as
+Regulator for every test user agent; keeping those edges visits about 9% more
+edges when propagating matched atoms.
+
 ## Match-Every-Byte Shortcut
 
 The full-match shortcut is enabled only for patterns that accept every possible

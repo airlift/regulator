@@ -123,6 +123,16 @@ to judge a matcher's find-all and `count`.
 These modes compile a pattern once for consecutive rows with the same pattern
 and options.
 
+### Filtered goldens
+
+`--mode=filtered` takes an identifier, a minimum atom length, text as hex, and
+one or more patterns as hex, which it adds to one `FilteredRE2` with default
+options. It counts an atom as matched when the text contains it. Output fields
+are `ok`, `error`, `atoms` (the compiled atoms as hex), `matchedAtoms` (their
+IDs), `potentials` (the pattern IDs `AllPotentials` returns for those atoms),
+all comma-separated, and `firstMatch` (the pattern `FirstMatch` reports, or
+`-1`).
+
 ### Committed fixtures
 
 Run these commands from the repository root after building the generator. The

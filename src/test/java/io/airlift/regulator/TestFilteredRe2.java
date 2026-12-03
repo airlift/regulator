@@ -511,6 +511,25 @@ public class TestFilteredRe2
         assertThat(potentials).containsExactlyInAnyOrder(patternIndex1, patternIndex2);
     }
 
+    @Test
+    public void testPotentialsKeepEveryAndEdge()
+    {
+        // Upstream returns no potentials here: abc has ten AND parents, so its edge pruning removes
+        // abc's edge to each, which leaves the AND for xy.*abc, whose only kept child is abc,
+        // nothing to trigger it. Regulator keeps every edge; see "Prefilter Tree Keeps Every AND
+        // Edge" in REGULATOR_DECISIONS.md.
+        FilterTestState state = new FilterTestState(3);
+        state.add(utf8("kxx.*abc|lxx.*abc|mxx.*abc|nxx.*abc|oxx.*abc|pxx.*abc|qxx.*abc|rxx.*abc|sxx.*abc|xy.*abc"));
+        state.build();
+
+        int[] matchedAtomIds = findAtomIndices(state.atoms, List.of("abc"));
+        assertThat(matchedAtomIds).hasSize(1);
+        assertThat(state.potentialMatches(matchedAtomIds)).containsExactly(0);
+        assertThat(state.firstMatch(textBytes("xyabc"), matchedAtomIds)).isZero();
+        state.match(textBytes("xyabc"), matchedAtomIds);
+        assertThat(state.matches).containsExactly(0);
+    }
+
     private List<String> compileAndGetAtoms(List<String> patterns)
     {
         FilteredRe2.Builder builder = FilteredRe2.builder();
