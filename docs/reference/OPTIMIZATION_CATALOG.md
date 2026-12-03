@@ -250,6 +250,41 @@ answer, or reject the input before any engine runs.
   `03-date` it takes the forward DFA from 8.1 steps a find to 4.6, with one
   reverse step a byte in place of 4.2 a find; its time is pending measurement.
 
+### Prefilter tree walked from the matched atoms
+
+- **Origin:** Adapted from RE2, whose `PrefilterTree::PropagateMatch` also
+  walks up from the matched atoms but sizes its per-call scratch to the whole
+  tree ([prefilter_tree.cc][re2-prefilter-tree]); Inspired by Chambi, Lemire,
+  Kaser and Godin (2016), whose Roaring bitmap containers switch from sorted
+  arrays to bitmaps when they grow dense ([SPE 2016][roaring-2016]).
+  Regulator: repeated children merged and an operator with one distinct child
+  replaced by that child, the tree packed into flat arrays at build, and
+  per-call scratch sized to the part of the tree a call visits ([#291]); base
+  RE2 [O-RE2-018].
+- **Where:** `PrefilterTree.regexpMatches`, `PrefilterTree.Builder.build`,
+  `PrefilterTree.EntrySet`, `PrefilterTree.AndCounts`
+- **Applies when:** Every `FilteredRe2` candidate selection with at least one
+  matched atom; a collection whose prefilters are all single atoms skips the
+  AND and OR walk and collects the matched atoms' patterns directly
+- **What it does:** The build numbers atoms, ORs, and ANDs in three ranges and
+  packs each entry's parents and patterns into flat arrays, merging repeated
+  children and replacing an operator with one distinct child by that child. A
+  call marks the matched atoms, walks up to each OR one of them satisfies and
+  each AND all of whose children they satisfy, and collects those entries'
+  patterns with the patterns that have no prefilter. Its marks and AND counts
+  start in small hash tables, unless a bitset or flat byte or int counters are
+  already no larger, and switch to them once those are no larger, so a call's
+  scratch follows the entries it reaches rather than the number of patterns,
+  and its result follows the candidates it returns. On the uap-core browser
+  rules, the candidate step over the 1,601 test user agents takes 0.047 of its
+  earlier time on Graviton (5,166 to 240.6 µs) and 0.049 on Intel (8,587 to
+  423.5 µs); a whole first-match parse takes 0.47 of its earlier time on
+  Graviton and 0.53 on Intel, and
+  `BenchmarkPatternCollections.firstMatchingPatternId` with 128 patterns and a
+  `sourceLength` of 1024 takes 0.69 and 0.81. A browser call allocates about
+  430 bytes, down from 35,777, and the browser rules' tree retains 14,496
+  bytes, down from 543,608 ([#292]).
+
 ## Literal and prefix search
 
 Many patterns begin with or contain a literal. These scans find its candidates,
@@ -2492,7 +2527,7 @@ change is described.
 | NFA thread arena, sparse queues, and shortcuts | [O-NFA-001] through [O-NFA-011] | `Nfa.NfaImpl`, `SparseSet.clear`, `SparseIntArray.clear` |
 | Next set bit in a 256-bit set | [O-PROG-010] | `Bitmap256.findNextSetBit` |
 | Pattern sets as one many-match program | [O-RE2-017] | `Re2Set.Builder`, `Re2Set.matchingPatternIds`, `Re2Set.matchesAny` |
-| Prefilter atoms, prefilter tree, and filtered matching | [O-RE2-018] | `Prefilter.fromRegexp`, `FilteredRe2` |
+| Prefilter atoms, prefilter tree, and filtered matching; the tree is walked as [Prefilter tree walked from the matched atoms](#prefilter-tree-walked-from-the-matched-atoms) describes | [O-RE2-018] | `Prefilter.fromRegexp`, `FilteredRe2` |
 
 [#1]: https://github.com/airlift/regulator/pull/1
 [#6]: https://github.com/airlift/regulator/pull/6
@@ -2588,6 +2623,8 @@ change is described.
 [#242]: https://github.com/airlift/regulator/pull/242
 [#244]: https://github.com/airlift/regulator/pull/244
 [#245]: https://github.com/airlift/regulator/pull/245
+[#291]: https://github.com/airlift/regulator/pull/291
+[#292]: https://github.com/airlift/regulator/pull/292
 [d-boolean]: ../../REGULATOR_DECISIONS.md#boolean-partial-match-specializations
 [d-byte-gates]: ../../REGULATOR_DECISIONS.md#inner-literal-byte-gates
 [d-candidate-cursor]: ../../REGULATOR_DECISIONS.md#bounded-candidate-start-cursor
@@ -2837,6 +2874,7 @@ change is described.
 [re2-nfa]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/nfa.cc
 [re2-onepass]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/onepass.cc
 [re2-parse]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/parse.cc
+[re2-prefilter-tree]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/prefilter_tree.cc
 [re2-prog]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/prog.cc
 [re2-prog-h]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/prog.h
 [re2-re2]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/re2.cc
@@ -2844,6 +2882,7 @@ change is described.
 [re2-simplify]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/simplify.cc
 [resharp]: https://github.com/ieviev/resharp
 [resharp-0.8.0]: https://crates.io/crates/resharp/0.8.0
+[roaring-2016]: https://doi.org/10.1002/spe.2325
 [rs-interval]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-syntax/src/hir/interval.rs
 [rs-literal]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-syntax/src/hir/literal.rs
 [simdjson]: https://github.com/simdjson/simdjson

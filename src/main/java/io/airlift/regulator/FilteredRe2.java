@@ -49,13 +49,12 @@ public final class FilteredRe2
     private static final int DEFAULT_MINIMUM_ATOM_LENGTH = 3;
     // No atom search budget compiles the atoms.
     private static final long ATOM_SEARCH_FITS_NO_BUDGET = -1;
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(FilteredRe2.class);
 
     private final int minimumAtomLength;
     private final List<Re2> patterns;
     private final PrefilterTree prefilterTree;
-    // What the prefilter tree retains, which never changes after the collection compiles.
-    private final long prefilterTreeRetainedSize;
     private final List<Slice> atoms;
     private final Re2.Options.Encoding encoding;
     private final long atomSearchMaxMemory;
@@ -85,7 +84,6 @@ public final class FilteredRe2
         this.minimumAtomLength = minimumAtomLength;
         this.patterns = List.copyOf(patterns);
         this.prefilterTree = requireNonNull(prefilterTree, "prefilterTree is null");
-        this.prefilterTreeRetainedSize = prefilterTree.estimatedRetainedSize();
         this.atoms = atoms.stream()
                 .map(Slice::copy)
                 .toList();
@@ -140,7 +138,7 @@ public final class FilteredRe2
     /// leak.
     public long retainedSizeInBytes()
     {
-        long size = INSTANCE_SIZE + RetainedSizeSupport.unmodifiableListSize(patterns) + prefilterTreeRetainedSize +
+        long size = INSTANCE_SIZE + RetainedSizeSupport.unmodifiableListSize(patterns) + prefilterTree.estimatedRetainedSize() +
                 (atomSearch == null ? 0 : atomSearch.retainedSizeInBytes());
         // Each pattern counts its custom byte distribution, which patterns added with the same
         // one share, so a shared distribution is counted once.
@@ -241,7 +239,8 @@ public final class FilteredRe2
         return value;
     }
 
-    /// Returns ascending pattern IDs that may match based only on the supplied atom IDs.
+    /// Returns ascending pattern IDs that may match based only on the supplied atom IDs. IDs that
+    /// name no atom in [#atoms()] are ignored, and a repeated ID counts once.
     public int[] potentialPatternIds(int[] matchedAtomIds)
     {
         requireNonNull(matchedAtomIds, "matchedAtomIds is null");
@@ -253,15 +252,14 @@ public final class FilteredRe2
     {
         requireNonNull(text, "text is null");
         int[] potentialPatternIds = potentialPatternIds(matchedAtomIds);
-        int[] matchingPatternIds = new int[potentialPatternIds.length];
         int matchingPatternCount = 0;
         for (int patternId : potentialPatternIds) {
             if (patterns.get(patternId).find(text)) {
-                matchingPatternIds[matchingPatternCount] = patternId;
+                potentialPatternIds[matchingPatternCount] = patternId;
                 matchingPatternCount++;
             }
         }
-        return Arrays.copyOf(matchingPatternIds, matchingPatternCount);
+        return matchingPatternCount == potentialPatternIds.length ? potentialPatternIds : Arrays.copyOf(potentialPatternIds, matchingPatternCount);
     }
 
     public int firstMatchingPatternId(Slice text, int[] matchedAtomIds)
@@ -323,7 +321,7 @@ public final class FilteredRe2
             throw new IllegalStateException("FilteredRe2 atom search over the collection's %s atoms exceeds atomSearchMaxMemory (%s bytes)%s; rebuild the collection with a larger FilteredRe2.Builder.setAtomSearchMaxMemory".formatted(atoms.size(), atomSearchMaxMemory, required));
         }
         if (atomSearch == null) {
-            return new int[0];
+            return EMPTY_INT_ARRAY;
         }
         return atomSearch.matchingPatternIds(canonicalizeText(text));
     }
@@ -363,7 +361,7 @@ public final class FilteredRe2
     {
         private final int minimumAtomLength;
         private final List<Re2> patterns = new ArrayList<>();
-        private final PrefilterTree prefilterTree;
+        private final PrefilterTree.Builder prefilterTreeBuilder;
         private Re2.Options.Encoding encoding;
         private long atomSearchMaxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         private boolean built;
@@ -374,7 +372,7 @@ public final class FilteredRe2
                 throw new IllegalArgumentException("minimumAtomLength is negative: " + minimumAtomLength);
             }
             this.minimumAtomLength = minimumAtomLength;
-            prefilterTree = new PrefilterTree(minimumAtomLength);
+            prefilterTreeBuilder = new PrefilterTree.Builder(minimumAtomLength);
         }
 
         /// Compiles and adds a copied pattern, returning its stable pattern ID. If validation or
@@ -397,7 +395,7 @@ public final class FilteredRe2
 
             int patternId = patterns.size();
             patterns.add(compiledPattern);
-            prefilterTree.add(prefilter);
+            prefilterTreeBuilder.add(prefilter);
             if (encoding == null) {
                 encoding = patternEncoding;
             }
@@ -439,8 +437,8 @@ public final class FilteredRe2
         {
             requireNotBuilt();
             built = true;
-            List<Slice> atoms = new ArrayList<>();
-            prefilterTree.compile(atoms);
+            PrefilterTree prefilterTree = prefilterTreeBuilder.build();
+            List<Slice> atoms = prefilterTreeBuilder.atoms();
             Re2.Options.Encoding collectionEncoding =
                     encoding == null ? Re2.Options.Encoding.UTF8 : encoding;
             Re2Set atomSearch = null;

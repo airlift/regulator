@@ -752,7 +752,8 @@ A caller with its own atom scanner uses the two-step methods instead. The
 compiled collection exposes the distinct canonical atoms through `atoms()`. The
 caller scans `filtered.canonicalizeText(input)` for those atoms, then passes the
 found atom IDs to `potentialPatternIds`, `matchingPatternIds`, or
-`firstMatchingPatternId`.
+`firstMatchingPatternId`, which ignore IDs that name no atom and count a
+repeated ID once.
 
 ## Trino SQL LIKE
 

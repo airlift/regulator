@@ -562,9 +562,17 @@ start state cannot be allocated, and then throws
 and `firstMatchResult` with only the text run the atom search on the text
 after case canonicalization, and throw `IllegalStateException` when the
 collection has atoms but its atom search was not built. A collection with no
-atoms has no atom search and goes straight to the candidates. Each candidate
-pattern, in ascending ID order, then runs its own `Re2.find`, or
-`Re2.findResult` for `firstMatchResult`.
+atoms has no atom search and goes straight to the candidates.
+
+`PrefilterTree.regexpMatches` returns only the patterns with no kept prefilter
+when no atom matched or the collection has no atoms, adds the matched atoms'
+own patterns when every kept prefilter is a single atom, and otherwise walks
+up from the matched atoms
+([Prefilter tree walked from the matched atoms](OPTIMIZATION_CATALOG.md#prefilter-tree-walked-from-the-matched-atoms)).
+The walk's scratch follows the entries the matched atoms reach, and its result
+follows the candidates it returns. Each candidate pattern, in ascending ID
+order, then runs its own `Re2.find`, or `Re2.findResult` for
+`firstMatchResult`.
 
 ## The ordinary engine
 
