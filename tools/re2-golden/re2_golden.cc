@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -8,10 +10,13 @@
 #include <string>
 #include <vector>
 
+#include "re2/filtered_re2.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
 #include "re2/re2.h"
 #include "re2/stringpiece.h"
+#include "re2/unicode_casefold.h"
+#include "util/utf.h"
 
 #include "random_corpus.h"
 
@@ -24,6 +29,7 @@ enum class Mode {
   kOptionsMatch,
   kOptionsReplace,
   kOptionsFindAll,
+  kFiltered,
   kRandomCorpus,
 };
 
@@ -43,7 +49,7 @@ struct Options {
 
 void usage(const char* argv0) {
   std::cerr << "Usage: " << argv0 << " --mode=compile_dump|bytemap --flags=<int>\n"
-            << "       " << argv0 << " --mode=match|options_match|options_replace|options_find_all\n"
+            << "       " << argv0 << " --mode=match|options_match|options_replace|options_find_all|filtered\n"
             << "       " << argv0 << " --mode=random_corpus --group=<name>\n";
 }
 
@@ -51,17 +57,46 @@ bool starts_with(const std::string& s, const char* prefix) {
   return s.rfind(prefix, 0) == 0;
 }
 
+// Escapes text for a JSON string. Upstream error messages can quote pattern bytes that are not
+// UTF-8 (a POSIX class name such as [:\xff:]), and JSON cannot carry them, so each such byte
+// becomes U+FFFD, as a UTF-8 reader would decode it. Upstream's decoder accepts encoded
+// surrogates, which UTF-8 forbids, so they are rejected here too.
 std::string json_escape(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 8);
-  for (char c : s) {
+  const char* end = s.data() + s.size();
+  for (const char* position = s.data(); position < end; position++) {
+    char c = *position;
+    if (static_cast<unsigned char>(c) >= re2::Runeself) {
+      re2::Rune rune = re2::Runeerror;
+      int length = 1;
+      if (re2::fullrune(position, static_cast<int>(std::min(ptrdiff_t{re2::UTFmax}, end - position)))) {
+        length = re2::chartorune(&rune, position);
+      }
+      if (rune > re2::Runemax || (0xD800 <= rune && rune <= 0xDFFF) || (length == 1 && rune == re2::Runeerror)) {
+        out.append("\\ufffd");
+      } else {
+        out.append(position, length);
+        position += length - 1;
+      }
+      continue;
+    }
     switch (c) {
       case '\\': out.append("\\\\"); break;
       case '"': out.append("\\\""); break;
       case '\n': out.append("\\n"); break;
       case '\r': out.append("\\r"); break;
       case '\t': out.append("\\t"); break;
-      default: out.push_back(c); break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          static const char kHex[] = "0123456789abcdef";
+          out.append("\\u00");
+          out.push_back(kHex[(c >> 4) & 0xf]);
+          out.push_back(kHex[c & 0xf]);
+        } else {
+          out.push_back(c);
+        }
+        break;
     }
   }
   return out;
@@ -88,6 +123,8 @@ Options parse_args(int argc, char** argv) {
         options.mode = Mode::kOptionsReplace;
       } else if (mode == "options_find_all") {
         options.mode = Mode::kOptionsFindAll;
+      } else if (mode == "filtered") {
+        options.mode = Mode::kFiltered;
       } else if (mode == "random_corpus") {
         options.mode = Mode::kRandomCorpus;
       } else {
@@ -117,6 +154,7 @@ Options parse_args(int argc, char** argv) {
        options.mode != Mode::kOptionsMatch &&
        options.mode != Mode::kOptionsReplace &&
        options.mode != Mode::kOptionsFindAll &&
+       options.mode != Mode::kFiltered &&
        options.mode != Mode::kRandomCorpus && !have_flags) ||
       (options.mode == Mode::kRandomCorpus && options.group.empty())) {
     usage(argv[0]);
@@ -536,6 +574,99 @@ void emit_options_find_all(const std::vector<std::string>& fields) {
   std::cout << ",\"ok\":true,\"error\":null,\"matches\":\"" << matches.str() << "\",\"more\":" << (more ? "true" : "false") << "}\n";
 }
 
+std::string join_ids(const std::vector<int>& ids) {
+  std::ostringstream out;
+  for (size_t index = 0; index < ids.size(); index++) {
+    out << (index == 0 ? "" : ",") << ids[index];
+  }
+  return out.str();
+}
+
+// The text lowercased the way upstream lowercases prefilter atoms (ToLowerRune in prefilter.cc),
+// which FilteredRE2 requires of the text callers search for atoms. Invalid UTF-8 bytes are copied
+// unchanged.
+std::string lowercase_text(const std::string& text) {
+  std::string lowercased;
+  lowercased.reserve(text.size());
+  const char* position = text.data();
+  const char* end = position + text.size();
+  while (position < end) {
+    re2::Rune rune = re2::Runeerror;
+    int length = 1;
+    if (re2::fullrune(position, static_cast<int>(std::min(ptrdiff_t{re2::UTFmax}, end - position)))) {
+      length = re2::chartorune(&rune, position);
+    }
+    if (rune > re2::Runemax || (length == 1 && rune == re2::Runeerror)) {
+      lowercased.push_back(*position);
+      position++;
+      continue;
+    }
+
+    if (rune < re2::Runeself) {
+      if ('A' <= rune && rune <= 'Z') {
+        rune += 'a' - 'A';
+      }
+    } else {
+      const re2::CaseFold* fold = re2::LookupCaseFold(re2::unicode_tolower, re2::num_unicode_tolower, rune);
+      if (fold != nullptr && rune >= fold->lo) {
+        rune = re2::ApplyFold(fold, rune);
+      }
+    }
+    char encoded[re2::UTFmax];
+    lowercased.append(encoded, re2::runetochar(encoded, &rune));
+    position += length;
+  }
+  return lowercased;
+}
+
+// FilteredRE2 over the row's patterns: its atoms, the atoms that occur in the lowercased text,
+// and the potential patterns and first match it reports given those atoms.
+void emit_filtered(const std::vector<std::string>& fields) {
+  if (fields.size() < 4) {
+    throw std::invalid_argument("filtered input requires at least 4 tab-separated fields: id, minimum atom length, text hex, pattern hex...");
+  }
+
+  int min_atom_length = std::stoi(fields[1]);
+  if (min_atom_length < 0) {
+    throw std::invalid_argument("minimum atom length is negative");
+  }
+  std::string text = decode_hex(fields[2]);
+  std::vector<std::string> patterns;
+  for (size_t index = 3; index < fields.size(); index++) {
+    patterns.push_back(decode_hex(fields[index]));
+  }
+
+  re2::FilteredRE2 filtered(min_atom_length);
+  re2::RE2::Options options;
+  options.set_log_errors(false);
+  std::cout << "{\"id\":\"" << json_escape(fields[0]) << "\"";
+  for (size_t index = 0; index < patterns.size(); index++) {
+    int pattern_id;
+    if (filtered.Add(patterns[index], options, &pattern_id) != re2::RE2::NoError) {
+      std::string error = re2::RE2(patterns[index], options).error();
+      std::cout << ",\"ok\":false,\"error\":\"pattern " << index << ": " << json_escape(error) << "\"}\n";
+      return;
+    }
+  }
+
+  std::vector<std::string> atoms;
+  filtered.Compile(&atoms);
+  std::string lowercased = lowercase_text(text);
+  std::vector<int> matched_atoms;
+  std::cout << ",\"ok\":true,\"error\":null,\"atoms\":\"";
+  for (size_t index = 0; index < atoms.size(); index++) {
+    std::cout << (index == 0 ? "" : ",") << encode_hex(atoms[index]);
+    if (lowercased.find(atoms[index]) != std::string::npos) {
+      matched_atoms.push_back(static_cast<int>(index));
+    }
+  }
+  std::vector<int> potentials;
+  filtered.AllPotentials(matched_atoms, &potentials);
+  std::cout << "\",\"matchedAtoms\":\"" << join_ids(matched_atoms)
+            << "\",\"potentials\":\"" << join_ids(potentials)
+            << "\",\"firstMatch\":" << filtered.FirstMatch(text, matched_atoms) << "}\n";
+}
+
 std::string flags_string(int flags) {
   std::ostringstream out;
   out << "0x" << std::hex << std::nouppercase << flags;
@@ -612,6 +743,15 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    if (options.mode == Mode::kFiltered) {
+      try {
+        emit_filtered(split_tabs(line));
+      } catch (const std::exception& error) {
+        std::cerr << "Invalid filtered input: " << error.what() << " -> " << line << "\n";
+        return 2;
+      }
+      continue;
+    }
 
     re2::RegexpStatus status;
     std::unique_ptr<re2::Regexp, RegexpDeleter> re(
@@ -640,6 +780,7 @@ int main(int argc, char** argv) {
       case Mode::kOptionsMatch:
       case Mode::kOptionsReplace:
       case Mode::kOptionsFindAll:
+      case Mode::kFiltered:
       case Mode::kRandomCorpus:
         std::abort();
     }
