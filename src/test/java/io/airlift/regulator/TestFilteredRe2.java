@@ -36,6 +36,7 @@ import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 // Ported from upstream RE2: re2/testing/filtered_re2_test.cc.
 public class TestFilteredRe2
@@ -825,14 +826,18 @@ public class TestFilteredRe2
         int[] emptyAtoms = new int[0];
         int[] singleAtom = new int[] {0};
         int[] fewAtoms = new int[] {0, 100, 2_500, 9_999};
+        int[] repeatedAtom = new int[5_000];
+        Arrays.fill(repeatedAtom, 0);
 
         assertThat(atomOnly.potentialPatternIds(emptyAtoms)).isEmpty();
         assertThat(atomOnly.potentialPatternIds(singleAtom)).containsExactly(0);
         assertThat(atomOnly.potentialPatternIds(fewAtoms)).containsExactly(0, 100, 2_500, 9_999);
+        assertThat(atomOnly.potentialPatternIds(repeatedAtom)).containsExactly(0);
 
         long emptyBytes = bytesPerCall(() -> atomOnly.potentialPatternIds(emptyAtoms));
         long singleBytes = bytesPerCall(() -> atomOnly.potentialPatternIds(singleAtom));
         long fewBytes = bytesPerCall(() -> atomOnly.potentialPatternIds(fewAtoms));
+        long repeatedBytes = bytesPerCall(() -> atomOnly.potentialPatternIds(repeatedAtom));
         assertThat(emptyBytes)
                 .as("no-match allocation on 10,000 atom-only patterns")
                 .isZero();
@@ -841,6 +846,9 @@ public class TestFilteredRe2
                 .isLessThanOrEqualTo(128);
         assertThat(fewBytes)
                 .as("four-atom allocation on 10,000 atom-only patterns")
+                .isLessThanOrEqualTo(512);
+        assertThat(repeatedBytes)
+                .as("5,000 duplicate copies of one atom on 10,000 atom-only patterns")
                 .isLessThanOrEqualTo(512);
 
         // DAG with AND and OR entries and unfiltered patterns: allocation still stays bounded by
@@ -857,16 +865,23 @@ public class TestFilteredRe2
         FilteredRe2 dag = dagBuilder.build();
         int[] dagEmpty = new int[0];
         int[] dagFew = findAtomIndices(dag.atoms(), List.of("alpha0", "beta0", "gamma1", "eps1", "alpha2"));
+        int[] dagRepeated = new int[5_000];
+        Arrays.fill(dagRepeated, findAtomIndices(dag.atoms(), List.of("alpha0"))[0]);
         assertThat(dag.potentialPatternIds(dagEmpty)).isEmpty();
         assertThat(dag.potentialPatternIds(dagFew)).containsExactly(0, 1);
+        assertThat(dag.potentialPatternIds(dagRepeated)).isEmpty();
 
         long dagEmptyBytes = bytesPerCall(() -> dag.potentialPatternIds(dagEmpty));
         long dagFewBytes = bytesPerCall(() -> dag.potentialPatternIds(dagFew));
+        long dagRepeatedBytes = bytesPerCall(() -> dag.potentialPatternIds(dagRepeated));
         assertThat(dagEmptyBytes)
                 .as("no-match allocation on 4,000 AND/OR patterns")
                 .isZero();
         assertThat(dagFewBytes)
                 .as("five-atom allocation on 4,000 AND/OR patterns")
+                .isLessThanOrEqualTo(1_024);
+        assertThat(dagRepeatedBytes)
+                .as("5,000 duplicate copies of one atom on 4,000 AND/OR patterns")
                 .isLessThanOrEqualTo(1_024);
     }
 
@@ -991,9 +1006,19 @@ public class TestFilteredRe2
         assertThat(wideFiltered.potentialPatternIds(missingOneWideId)).isEmpty();
         assertThat(wideFiltered.potentialPatternIds(allWideIds)).containsExactly(0);
 
-        List<String> wideAndExtra = new ArrayList<>(extraLeftAtoms);
-        wideAndExtra.addAll(wideAtoms);
-        assertThat(wideFiltered.potentialPatternIds(findAtomIndices(wideFiltered.atoms(), wideAndExtra))).containsExactly(0);
+        // Put some wide atoms first so the wide AND has a partial count in the sparse table before
+        // extraLeftAtoms forces conversion to flat int[], then supply the remaining wide atoms.
+        int split = 130;
+        List<String> interleavedComplete = new ArrayList<>(wideAndChildren + extraLeftAtoms.size());
+        interleavedComplete.addAll(wideAtoms.subList(0, split));
+        interleavedComplete.addAll(extraLeftAtoms);
+        interleavedComplete.addAll(wideAtoms.subList(split, wideAndChildren));
+        assertThat(wideFiltered.potentialPatternIds(findAtomIndices(wideFiltered.atoms(), interleavedComplete)))
+                .containsExactly(0);
+
+        List<String> interleavedMissingLast = interleavedComplete.subList(0, interleavedComplete.size() - 1);
+        assertThat(wideFiltered.potentialPatternIds(findAtomIndices(wideFiltered.atoms(), interleavedMissingLast)))
+                .isEmpty();
     }
 
     @Test
@@ -1137,6 +1162,9 @@ public class TestFilteredRe2
     private static long bytesPerCall(Runnable operation)
     {
         ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        assumeTrue(
+                bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled(),
+                "JVM thread allocation measurement is unavailable");
         for (int warmup = 0; warmup < 500; warmup++) {
             operation.run();
         }
@@ -1146,6 +1174,8 @@ public class TestFilteredRe2
             operation.run();
         }
         long after = bean.getCurrentThreadAllocatedBytes();
+        assertThat(before).as("initial thread allocated bytes").isNotNegative();
+        assertThat(after).as("final thread allocated bytes").isGreaterThanOrEqualTo(before);
         return (after - before) / iterations;
     }
 

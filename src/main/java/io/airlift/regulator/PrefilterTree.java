@@ -33,6 +33,9 @@ final class PrefilterTree
 {
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(PrefilterTree.class);
     private static final int[] EMPTY_INT_ARRAY = new int[0];
+    // Cap initial scratch sizing before seeing distinct valid atom IDs, so duplicate-heavy inputs
+    // stay O(distinct visited) instead of sizing scratch tables to the whole collection.
+    private static final int MAX_INITIAL_EXPECTED_ENTRIES = 16;
 
     // Entries are numbered in three contiguous ranges:
     //   [0, atomCount)              - ATOM entries, where entry index == atom ID
@@ -138,25 +141,10 @@ final class PrefilterTree
 
     private int[] atomOnlyMatches(int[] atomIndices)
     {
-        int bitsetWords = (atomCount + 63) >>> 6;
-        if (bitsetWords <= 2 || atomIndices.length >= bitsetWords * 2) {
-            return atomOnlyMatchesBitset(atomIndices, bitsetWords);
-        }
-        return atomOnlyMatchesSparse(atomIndices);
-    }
-
-    private int[] atomOnlyMatchesBitset(int[] atomIndices, int bitsetWords)
-    {
-        long[] seen = new long[bitsetWords];
+        EntrySet seen = new EntrySet(atomCount, atomIndices.length);
         int matchedRegexpCount = 0;
         for (int atomId : atomIndices) {
-            if (atomId < 0 || atomId >= atomCount) {
-                continue;
-            }
-            int wordIndex = atomId >>> 6;
-            long mask = 1L << atomId;
-            if ((seen[wordIndex] & mask) == 0) {
-                seen[wordIndex] |= mask;
+            if (atomId >= 0 && atomId < atomCount && seen.add(atomId)) {
                 matchedRegexpCount += entryRegexpOffsets[atomId + 1] - entryRegexpOffsets[atomId];
             }
         }
@@ -169,12 +157,32 @@ final class PrefilterTree
         int out = unfilteredCount;
         int previous = -1;
         boolean sorted = true;
-        for (int wordIndex = 0; wordIndex < bitsetWords; wordIndex++) {
-            long word = seen[wordIndex];
-            int base = wordIndex << 6;
-            while (word != 0) {
-                int atomId = base + Long.numberOfTrailingZeros(word);
-                word &= word - 1;
+        if (seen.bits != null) {
+            for (int wordIndex = 0; wordIndex < seen.bits.length; wordIndex++) {
+                long word = seen.bits[wordIndex];
+                int base = wordIndex << 6;
+                while (word != 0) {
+                    int atomId = base + Long.numberOfTrailingZeros(word);
+                    word &= word - 1;
+                    int start = entryRegexpOffsets[atomId];
+                    int end = entryRegexpOffsets[atomId + 1];
+                    for (int i = start; i < end; i++) {
+                        int regexpId = entryRegexpIds[i];
+                        if (regexpId < previous) {
+                            sorted = false;
+                        }
+                        previous = regexpId;
+                        result[out++] = regexpId;
+                    }
+                }
+            }
+        }
+        else {
+            for (int slot : seen.table) {
+                if (slot == 0) {
+                    continue;
+                }
+                int atomId = slot - 1;
                 int start = entryRegexpOffsets[atomId];
                 int end = entryRegexpOffsets[atomId + 1];
                 for (int i = start; i < end; i++) {
@@ -190,57 +198,17 @@ final class PrefilterTree
         return finishResult(result, unfilteredCount, out, sorted);
     }
 
-    private int[] atomOnlyMatchesSparse(int[] atomIndices)
-    {
-        // atomIndices.length is strictly less than bitsetWords * 2, so this fixed table never fills.
-        int[] seen = new int[tableCapacity(atomIndices.length)];
-        int mask = seen.length - 1;
-        int matchedRegexpCount = 0;
-        for (int atomId : atomIndices) {
-            if (atomId < 0 || atomId >= atomCount) {
-                continue;
-            }
-            if (addToFixedTable(seen, mask, atomId)) {
-                matchedRegexpCount += entryRegexpOffsets[atomId + 1] - entryRegexpOffsets[atomId];
-            }
-        }
-        if (matchedRegexpCount == 0) {
-            return copyUnfiltered();
-        }
-
-        int unfilteredCount = unfilteredRegexpIds.length;
-        int[] result = new int[unfilteredCount + matchedRegexpCount];
-        int out = unfilteredCount;
-        int previous = -1;
-        boolean sorted = true;
-        for (int slot : seen) {
-            if (slot == 0) {
-                continue;
-            }
-            int atomId = slot - 1;
-            int start = entryRegexpOffsets[atomId];
-            int end = entryRegexpOffsets[atomId + 1];
-            for (int i = start; i < end; i++) {
-                int regexpId = entryRegexpIds[i];
-                if (regexpId < previous) {
-                    sorted = false;
-                }
-                previous = regexpId;
-                result[out++] = regexpId;
-            }
-        }
-        return finishResult(result, unfilteredCount, out, sorted);
-    }
-
     // Marks every ancestor whose match the matched atom entries complete: an OR when any child
     // matches, an AND when all of its distinct children have. Each entry is enqueued at most once:
     // ATOM and OR entries are guarded by matchedEntries, and each AND entry's count reaches its
     // distinct child count at most once because every child notifies it at most once.
     private int[] dagMatches(int[] atomIndices)
     {
-        int expectedEntries = Math.min(firstAndEntry, atomIndices.length + (atomIndices.length >>> 1));
+        int expectedEntries = atomIndices.length >= MAX_INITIAL_EXPECTED_ENTRIES
+                ? MAX_INITIAL_EXPECTED_ENTRIES
+                : atomIndices.length + (atomIndices.length >>> 1);
         EntrySet matchedEntries = new EntrySet(firstAndEntry, expectedEntries);
-        int initialQueueCapacity = Math.min(entryCount, Math.min(Math.max(16, atomIndices.length * 2), 64));
+        int initialQueueCapacity = Math.min(entryCount, Math.max(16, Math.min(atomIndices.length, MAX_INITIAL_EXPECTED_ENTRIES) * 2));
         int[] queue = new int[initialQueueCapacity];
         int queueSize = 0;
 
@@ -431,20 +399,20 @@ final class PrefilterTree
         private int[] table;
         private int size;
 
-        private EntrySet(int entryCount, int expectedSize)
+        private EntrySet(int maxEntries, int initialExpected)
         {
-            this.bitsetWords = (entryCount + 63) >>> 6;
-            if (bitsetWords <= 2 || expectedSize >= bitsetWords * 2) {
+            this.bitsetWords = (maxEntries + 63) >>> 6;
+            if (bitsetWords <= 2) {
+                this.bits = new long[bitsetWords];
+                return;
+            }
+            int boundedExpected = Math.min(maxEntries, Math.min(initialExpected, MAX_INITIAL_EXPECTED_ENTRIES));
+            int capacity = tableCapacity(boundedExpected);
+            if (capacity > bitsetWords * 2) {
                 this.bits = new long[bitsetWords];
             }
             else {
-                int capacity = tableCapacity(expectedSize);
-                if (capacity > bitsetWords * 2) {
-                    this.bits = new long[bitsetWords];
-                }
-                else {
-                    this.table = new int[capacity];
-                }
+                this.table = new int[capacity];
             }
         }
 
