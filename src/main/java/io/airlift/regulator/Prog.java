@@ -20,7 +20,6 @@ import io.airlift.slice.Slices;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -3942,11 +3941,15 @@ final class Prog
         long[] instructions = words;
         int[] loopsByRoot = null;
         int[] loops = null;
-        byte[] tables = null;
         int loopCount = 0;
         int tableCount = 0;
-        Map<ByteBuffer, Integer> tableOffsets = null;
-        byte[] table = new byte[256];
+        // Each distinct table's members and offset. The tables are written once the loops are
+        // known, so their array is allocated at its final size.
+        Map<ClassLoopTableKey, Integer> tableOffsets = null;
+        // The loop's members, the members that push, and one range's bytes, as 256-bit sets.
+        long[] members = new long[4];
+        long[] pushingMembers = new long[4];
+        long[] rangeBytes = new long[4];
         // A flattened program lays its lists out in order of their ids, each beginning after an
         // instruction marked last. List 0 is the fail instruction.
         int rootId = 0;
@@ -3973,6 +3976,8 @@ final class Prog
 
             int rangeCount = 0;
             int pushed = 0;
+            Arrays.fill(members, 0);
+            Arrays.fill(pushingMembers, 0);
             for (int id = head; id < instructionCount; id++) {
                 long word = instructions[id];
                 if (instOpcode(word) != InstOp.BYTE_RANGE || instOut(word) != target) {
@@ -3982,16 +3987,14 @@ final class Prog
                 if (hint != 0 && pushed != 0 && pushed != id + hint) {
                     break;
                 }
-                boolean sharesByte = false;
-                for (int c = 0; c <= 0xFF && !sharesByte; c++) {
-                    sharesByte = table[c] != 0 && instMatches(word, c);
-                }
-                if (sharesByte) {
+                setByteRangeBytes(rangeBytes, word);
+                if (((rangeBytes[0] & members[0]) | (rangeBytes[1] & members[1]) | (rangeBytes[2] & members[2]) | (rangeBytes[3] & members[3])) != 0) {
                     break;
                 }
-                for (int c = 0; c <= 0xFF; c++) {
-                    if (instMatches(word, c)) {
-                        table[c] = hint != 0 ? BIT_STATE_CLASS_LOOP_PUSHING_MEMBER : BIT_STATE_CLASS_LOOP_MEMBER;
+                for (int index = 0; index < members.length; index++) {
+                    members[index] |= rangeBytes[index];
+                    if (hint != 0) {
+                        pushingMembers[index] |= rangeBytes[index];
                     }
                 }
                 if (hint != 0) {
@@ -4006,20 +4009,25 @@ final class Prog
             if (loops == null) {
                 loopsByRoot = new int[listCount];
                 loops = new int[4 * BIT_STATE_CLASS_LOOP_FIELDS];
-                tables = new byte[256];
                 tableOffsets = new HashMap<>();
             }
             else if (loops.length == loopCount * BIT_STATE_CLASS_LOOP_FIELDS) {
                 loops = Arrays.copyOf(loops, 2 * loops.length);
             }
-            Integer tableOffset = tableOffsets.get(ByteBuffer.wrap(table));
+            // Loops whose members and pushing members agree have the same table, so they share it.
+            ClassLoopTableKey tableKey = new ClassLoopTableKey(
+                    members[0],
+                    members[1],
+                    members[2],
+                    members[3],
+                    pushingMembers[0],
+                    pushingMembers[1],
+                    pushingMembers[2],
+                    pushingMembers[3]);
+            Integer tableOffset = tableOffsets.get(tableKey);
             if (tableOffset == null) {
                 tableOffset = 256 * tableCount;
-                if (tables.length == tableOffset) {
-                    tables = Arrays.copyOf(tables, 2 * tables.length);
-                }
-                System.arraycopy(table, 0, tables, tableOffset, 256);
-                tableOffsets.put(ByteBuffer.wrap(table.clone()), tableOffset);
+                tableOffsets.put(tableKey, tableOffset);
                 tableCount++;
             }
             int last = head + rangeCount - 1;
@@ -4036,7 +4044,6 @@ final class Prog
             if ((long) loopCount * BIT_STATE_CLASS_LOOP_FIELDS * Integer.BYTES + 256L * tableCount > memoryLimit) {
                 return;
             }
-            Arrays.fill(table, (byte) 0);
         }
         if (loops == null) {
             return;
@@ -4048,8 +4055,74 @@ final class Prog
                 outputLists[id] = (short) (BIT_STATE_CLASS_LOOP_MARK_BASE - (loopsByRoot[list] - 1));
             }
         }
+        // A byte that leaves a loop keeps the new array's zero.
+        byte[] tables = new byte[256 * tableCount];
+        for (Map.Entry<ClassLoopTableKey, Integer> entry : tableOffsets.entrySet()) {
+            entry.getKey().writeTable(tables, entry.getValue());
+        }
         bitStateClassLoops = Arrays.copyOf(loops, loopCount * BIT_STATE_CLASS_LOOP_FIELDS);
-        bitStateClassLoopTables = Arrays.copyOf(tables, 256 * tableCount);
+        bitStateClassLoopTables = tables;
+    }
+
+    // A class loop's members and pushing members, which decide its table.
+    private record ClassLoopTableKey(
+            long members0,
+            long members1,
+            long members2,
+            long members3,
+            long pushingMembers0,
+            long pushingMembers1,
+            long pushingMembers2,
+            long pushingMembers3)
+    {
+        // Marks the members, and then those that push, in the table at `offset`.
+        void writeTable(byte[] tables, int offset)
+        {
+            fillClassLoopTable(tables, offset, members0, BIT_STATE_CLASS_LOOP_MEMBER);
+            fillClassLoopTable(tables, offset + 64, members1, BIT_STATE_CLASS_LOOP_MEMBER);
+            fillClassLoopTable(tables, offset + 128, members2, BIT_STATE_CLASS_LOOP_MEMBER);
+            fillClassLoopTable(tables, offset + 192, members3, BIT_STATE_CLASS_LOOP_MEMBER);
+            fillClassLoopTable(tables, offset, pushingMembers0, BIT_STATE_CLASS_LOOP_PUSHING_MEMBER);
+            fillClassLoopTable(tables, offset + 64, pushingMembers1, BIT_STATE_CLASS_LOOP_PUSHING_MEMBER);
+            fillClassLoopTable(tables, offset + 128, pushingMembers2, BIT_STATE_CLASS_LOOP_PUSHING_MEMBER);
+            fillClassLoopTable(tables, offset + 192, pushingMembers3, BIT_STATE_CLASS_LOOP_PUSHING_MEMBER);
+        }
+    }
+
+    // The capitals A-Z in the word of bytes 64 to 127, where a-z sit 32 bits higher.
+    private static final long CAPITAL_BYTE_BITS = 0x07FF_FFFEL;
+
+    // Sets `bytes` to the bytes instMatches takes for byte range `word`: its range, except that a
+    // range that folds case takes a capital only when the capital's lower case is in the range.
+    private static void setByteRangeBytes(long[] bytes, long word)
+    {
+        Arrays.fill(bytes, 0);
+        int firstWord = instLo(word) >>> 6;
+        int lastWord = instHi(word) >>> 6;
+        long firstMask = -1L << (instLo(word) & 63);
+        long lastMask = -1L >>> (63 - (instHi(word) & 63));
+        if (firstWord == lastWord) {
+            bytes[firstWord] = firstMask & lastMask;
+        }
+        else {
+            bytes[firstWord] = firstMask;
+            Arrays.fill(bytes, firstWord + 1, lastWord, -1L);
+            bytes[lastWord] = lastMask;
+        }
+        if (instFoldCase(word)) {
+            bytes[1] = (bytes[1] & ~CAPITAL_BYTE_BITS) | ((bytes[1] >>> ('a' - 'A')) & CAPITAL_BYTE_BITS);
+        }
+    }
+
+    // Writes `kind` at `offset + i` for each bit `i` set in `bytes`, one run of set bits at a time.
+    private static void fillClassLoopTable(byte[] tables, int offset, long bytes, byte kind)
+    {
+        while (bytes != 0) {
+            int from = Long.numberOfTrailingZeros(bytes);
+            int to = from + Long.numberOfTrailingZeros(~(bytes >>> from));
+            Arrays.fill(tables, offset + from, offset + to, kind);
+            bytes = to == 64 ? 0 : bytes & (-1L << to);
+        }
     }
 
     private record EmittedLists(InstList instructions, int[] flattenedIndexesByRoot, int listCount, FlattenStructure structure) {}
