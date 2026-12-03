@@ -1,0 +1,5 @@
+leg	commit	branch	base	what	src_main_vs_A
+A	8b551e355d3fbcfaade991d4c555df322aefc293	(ancestor of F)	bfcfb99bed98459f2ef757d8eb407f4118bbab18	main + P1 + P2; git diff origin/main A -- src/main is empty	empty vs main
+F	bc7e17feffd22ad9626aaa1e83182bfe2904d79a	user/dain/prefilter-allocation	8b551e355d3fbcfaade991d4c555df322aefc293	reviewed head (as PA-R2)	PrefilterTree, FilteredRe2, RetainedSizeSupport
+H	7dc15d941528d3fdfe1b2015348ddf9a7128eab0	user/dain/prefilter-allocation-pa-r1-h	2a141519eea711b3f9bed167683653e1cd2231c8	#291 as submitted (as PA-R1 and PA-R2)	PrefilterTree, FilteredRe2, RetainedSizeSupport
+G	dee01d18f719d23c12a9be3ecc1638f915303239	user/dain/prefilter-allocation-pa-r3-g	bc7e17feffd22ad9626aaa1e83182bfe2904d79a	F + H's EntrySet small-bitset early return + finishResult skips the merge when no pattern is unfiltered	PrefilterTree (8 lines vs F)
