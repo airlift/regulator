@@ -177,12 +177,8 @@ public class TestRetainedSize
             assertThat(pattern.namedCapturingGroups().values()).containsExactly(1);
         }, Re2::retainedSizeInBytes);
         assertMatchesHeapGraph("FilteredRe2 shared ByteFrequencies (double count)", TestRetainedSize::sharedFrequencyKeywords, (_, _) -> {}, FilteredRe2::retainedSizeInBytes);
-        assertThat(GraphLayout.parseInstance(collidingAtoms()).getClasses())
-                .as("atoms whose hashes share a bin turn the prefilter's atom map into a tree")
-                .extracting(Class::getName)
-                .contains("java.util.HashMap$TreeNode");
-        assertMatchesHeapGraph("treeified prefilter map (TreeNode)", TestRetainedSize::collidingAtoms, (_, _) -> {}, FilteredRe2::retainedSizeInBytes);
-        assertMatchesHeapGraph("FilteredRe2 after one-call matching (atom search DFA)", TestRetainedSize::collidingAtoms, FilteredRe2::matchingPatternIds, FilteredRe2::retainedSizeInBytes);
+        assertMatchesHeapGraph("FilteredRe2 prefilter DAG (AND/OR/unfiltered)", TestRetainedSize::prefilterDag, (_, _) -> {}, FilteredRe2::retainedSizeInBytes);
+        assertMatchesHeapGraph("FilteredRe2 after one-call matching (atom search DFA)", TestRetainedSize::prefilterDag, FilteredRe2::matchingPatternIds, FilteredRe2::retainedSizeInBytes);
         FilteredRe2 overBudget = atomSearchOverBudget();
         assertThat(overBudget.atomSearchForDiagnostics()).as("an atom search over a 1-byte budget is left out").isNull();
         assertThatThrownBy(() -> overBudget.matchingPatternIds(TEXT)).isInstanceOf(IllegalStateException.class);
@@ -342,13 +338,14 @@ public class TestRetainedSize
         return builder.build();
     }
 
-    // Eleven atoms whose hashes fall in one bin of a 64-slot table: the ninth and tenth grow the
-    // atom map's table, and the eleventh turns the bin into a tree.
-    private static FilteredRe2 collidingAtoms()
+    // Patterns with ATOM, OR, AND, and unfiltered prefilters so every array on PrefilterTree is populated.
+    private static FilteredRe2 prefilterDag()
     {
         FilteredRe2.Builder builder = FilteredRe2.builder();
-        for (String atom : List.of("word16", "word170", "word218", "word385", "word396", "word452", "word482", "word492", "word507", "word508", "word663")) {
-            builder.add(Slices.utf8Slice(atom), Re2.Options.defaults());
+        builder.add(Slices.utf8Slice(".*"), Re2.Options.defaults());
+        for (int i = 0; i < 10; i++) {
+            builder.add(Slices.utf8Slice("(sherlock" + i + "|holmes" + i + ").*watson" + i), Re2.Options.defaults());
+            builder.add(Slices.utf8Slice("keyword" + i), Re2.Options.defaults());
         }
         return builder.build();
     }

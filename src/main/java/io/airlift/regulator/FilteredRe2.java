@@ -49,6 +49,7 @@ public final class FilteredRe2
     private static final int DEFAULT_MINIMUM_ATOM_LENGTH = 3;
     // No atom search budget compiles the atoms.
     private static final long ATOM_SEARCH_FITS_NO_BUDGET = -1;
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(FilteredRe2.class);
 
     private final int minimumAtomLength;
@@ -253,15 +254,19 @@ public final class FilteredRe2
     {
         requireNonNull(text, "text is null");
         int[] potentialPatternIds = potentialPatternIds(matchedAtomIds);
-        int[] matchingPatternIds = new int[potentialPatternIds.length];
+        if (potentialPatternIds.length == 0) {
+            return potentialPatternIds;
+        }
         int matchingPatternCount = 0;
         for (int patternId : potentialPatternIds) {
             if (patterns.get(patternId).find(text)) {
-                matchingPatternIds[matchingPatternCount] = patternId;
+                potentialPatternIds[matchingPatternCount] = patternId;
                 matchingPatternCount++;
             }
         }
-        return Arrays.copyOf(matchingPatternIds, matchingPatternCount);
+        return matchingPatternCount == potentialPatternIds.length
+                ? potentialPatternIds
+                : Arrays.copyOf(potentialPatternIds, matchingPatternCount);
     }
 
     public int firstMatchingPatternId(Slice text, int[] matchedAtomIds)
@@ -323,7 +328,7 @@ public final class FilteredRe2
             throw new IllegalStateException("FilteredRe2 atom search over the collection's %s atoms exceeds atomSearchMaxMemory (%s bytes)%s; rebuild the collection with a larger FilteredRe2.Builder.setAtomSearchMaxMemory".formatted(atoms.size(), atomSearchMaxMemory, required));
         }
         if (atomSearch == null) {
-            return new int[0];
+            return EMPTY_INT_ARRAY;
         }
         return atomSearch.matchingPatternIds(canonicalizeText(text));
     }
@@ -363,7 +368,7 @@ public final class FilteredRe2
     {
         private final int minimumAtomLength;
         private final List<Re2> patterns = new ArrayList<>();
-        private final PrefilterTree prefilterTree;
+        private final PrefilterTree.Builder prefilterTree;
         private Re2.Options.Encoding encoding;
         private long atomSearchMaxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         private boolean built;
@@ -374,7 +379,7 @@ public final class FilteredRe2
                 throw new IllegalArgumentException("minimumAtomLength is negative: " + minimumAtomLength);
             }
             this.minimumAtomLength = minimumAtomLength;
-            prefilterTree = new PrefilterTree(minimumAtomLength);
+            prefilterTree = new PrefilterTree.Builder(minimumAtomLength);
         }
 
         /// Compiles and adds a copied pattern, returning its stable pattern ID. If validation or
@@ -440,7 +445,7 @@ public final class FilteredRe2
             requireNotBuilt();
             built = true;
             List<Slice> atoms = new ArrayList<>();
-            prefilterTree.compile(atoms);
+            PrefilterTree compiledPrefilterTree = prefilterTree.build(atoms);
             Re2.Options.Encoding collectionEncoding =
                     encoding == null ? Re2.Options.Encoding.UTF8 : encoding;
             Re2Set atomSearch = null;
@@ -453,7 +458,7 @@ public final class FilteredRe2
                 // without it. Any other compile failure of quoted atoms is a bug, and propagates.
                 atomSearchRequiredMaxMemory = e.fitsNoBudget() ? ATOM_SEARCH_FITS_NO_BUDGET : e.requiredMaxMemoryBytes().orElse(0);
             }
-            return new FilteredRe2(minimumAtomLength, patterns, prefilterTree, atoms, collectionEncoding, atomSearchMaxMemory, atomSearch, atomSearchRequiredMaxMemory);
+            return new FilteredRe2(minimumAtomLength, patterns, compiledPrefilterTree, atoms, collectionEncoding, atomSearchMaxMemory, atomSearch, atomSearchRequiredMaxMemory);
         }
 
         // A FIND set with each atom, quoted, as the member whose ID is the atom's index. The
