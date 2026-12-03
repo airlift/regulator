@@ -1,0 +1,4 @@
+leg	commit	branch	base	what	src_main_vs_A
+A	2a141519eea711b3f9bed167683653e1cd2231c8	(ancestor of both branches below)	bfcfb99bed98459f2ef757d8eb407f4118bbab18	main + P1 (no-pruning decision, test, re2-golden mode) + P2 (uap-core prefilter-step rows); differs from main only in tests, docs, tools and benchmarks: git diff origin/main A -- src/main is empty	empty vs main
+S	d3d56b8075df388cf6530aa9b499472b73fd48d5	user/dain/prefilter-allocation-small	2a141519eea711b3f9bed167683653e1cd2231c8	A + small fix (PrefilterTree frozen arrays + upstream-shaped propagation in a growable hash map; FilteredRe2 in-place compaction)	PrefilterTree, FilteredRe2, RetainedSizeSupport
+H	7dc15d941528d3fdfe1b2015348ddf9a7128eab0	user/dain/prefilter-allocation	2a141519eea711b3f9bed167683653e1cd2231c8	A + PR #291 (wendigo, 2 commits rebuilt unchanged: CSR compiled tree, sparse/bitset propagation, FilteredRe2 in-place compaction)	PrefilterTree, FilteredRe2, RetainedSizeSupport
