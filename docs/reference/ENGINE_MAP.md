@@ -331,11 +331,13 @@ no program.
 
 `FilteredRe2.Builder.add` compiles each pattern as its own `Re2` with its own
 budget and builds its prefilter (`Prefilter.fromRegexp`). `build` compiles the
-`PrefilterTree`, which keeps atoms of at least the minimum atom length (3 by
-default), and builds the atom search: an `Re2Set` in `FIND` mode over the
-quoted atoms, with its own budget
-(`FilteredRe2.Builder.setAtomSearchMaxMemory`, 24 MiB by default). If the atom
-search does not fit, the collection still builds without it.
+`PrefilterTree`—keeping atoms of at least the minimum atom length (3 by
+default), normalizing duplicate and single-child `AND`/`OR` nodes, and packing
+the DAG into flat CSR arrays with contiguous `ATOM`, `OR`, and `AND` entry
+ranges—and builds the atom search: an `Re2Set` in `FIND` mode over the quoted
+atoms, with its own budget (`FilteredRe2.Builder.setAtomSearchMaxMemory`,
+24 MiB by default). If the atom search does not fit, the collection still
+builds without it.
 
 ## Decision flow per operation
 
@@ -594,9 +596,34 @@ start state cannot be allocated, and then throws
 and `firstMatchResult` with only the text run the atom search on the text
 after case canonicalization, and throw `IllegalStateException` when the
 collection has atoms but its atom search was not built. A collection with no
-atoms has no atom search and goes straight to the candidates. Each candidate
-pattern, in ascending ID order, then runs its own `Re2.find`, or
-`Re2.findResult` for `firstMatchResult`.
+atoms has no atom search and goes straight to the candidates.
+
+`PrefilterTree.regexpMatches` selects candidates from the matched atom IDs
+through four routes in order, visiting only entries reachable from matched
+atoms plus the precomputed unfiltered pattern IDs:
+
+1. **Unfiltered only:** when no atom IDs are supplied or the collection has no
+   atoms (`atomIndices.length == 0 || atomCount == 0`), returns a copy of the
+   unfiltered pattern IDs (or a shared empty array when there are none).
+2. **Direct single-entry lookup:** when one atom ID is supplied, returns only
+   unfiltered IDs if out of range; otherwise, if the tree has no `AND`/`OR`
+   nodes or that atom has no parents, merges that atom's ascending pattern IDs
+   directly with the unfiltered IDs without allocating traversal scratch space.
+3. **Atom-only matching:** when the tree has no `AND`/`OR` nodes
+   (`entryCount == atomCount`), deduplicates valid atom IDs in a bounded sparse
+   set (growing to a bitset only once distinct matches reach the bitset size),
+   collects their pattern IDs, sorts if needed, and merges unfiltered IDs in
+   place.
+4. **DAG propagation:** seeds a bounded sparse visited set and queue from valid
+   matched atoms and propagates only through reachable parents—marking `OR`
+   parents in the visited set and counting distinct matched children for
+   touched `AND` parents in a lazy sparse table (converting to a flat `byte[]`
+   or `int[]` only when smaller than growing the table)—then collects matched
+   pattern IDs, sorts if needed, and merges unfiltered IDs in place.
+
+Each candidate pattern, in ascending ID order, then runs its own `Re2.find`, or
+`Re2.findResult` for `firstMatchResult`. `matchingPatternIds` compacts winners
+in place in the candidate array.
 
 ## The ordinary engine
 
