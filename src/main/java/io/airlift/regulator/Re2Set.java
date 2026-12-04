@@ -252,6 +252,14 @@ public final class Re2Set
         }
 
         /// Compiles an immutable set and invalidates this builder.
+        ///
+        /// @throws RegexpCompileMemoryLimitException if the set does not fit the options' budget.
+        ///         When the program fits and the DFA does not, it reports the least budget that
+        ///         builds the set. When the program itself is rejected, the required budget it
+        ///         reports counts the program alone, without the start-up reserve of the
+        ///         many-match DFA: room for twenty states as its initialization gate sizes them,
+        ///         without match IDs, and separately for what a cache reset restores. A retry with
+        ///         that budget can need two or more times as much, at any set size.
         public Re2Set build()
         {
             return build(false);

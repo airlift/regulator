@@ -305,16 +305,23 @@ bound in bytes, or an empty optional when there is none. No budget below that
 unrounded bound compiles the pattern by any route it can take, including the
 literal sets and fixed-width matchers some patterns compile to in place of a
 program. Where the check that failed measures what it needs, as for the
-flattened program, a long prefix's shift table, a capture plan, or an
-`Re2Set`'s DFA, the unrounded bound is often the least budget that compiles,
-and it covers a compact class counter where the counter would take the
-program's place. Where the instruction limit stopped compilation, it is
-counted from the instructions the pattern surely compiles to. A larger budget
-may still be needed, since a later step can need more than the step that failed,
-and the DFAs may need more to search at full speed without resetting their
-caches. When no bound beyond the rejected budget is proven, the message gives no
-figure. A pattern that no route can compile within the largest program reports
-that it is too large to compile at any memory budget.
+flattened program, a long prefix's shift table, a capture plan, or an `Re2Set`'s
+DFA, the unrounded bound is often the least budget that compiles, and it covers
+a compact class counter where the counter would take the program's place. Where
+the instruction limit stopped compilation, it is counted from the instructions
+the pattern surely compiles to. A larger budget may still be needed, since a
+later step can need more than the step that failed, and the DFAs may need more
+to search at full speed without resetting their caches. An `Re2Set` whose
+program is rejected has a wider gap: its figure counts the program alone,
+without the start-up reserve its many-match DFA needs to build. That reserve
+must hold twenty states as the DFA's initialization gate sizes them, without
+match IDs, and separately what a cache reset restores, so a retry with the
+figure can need two or more times as much, at any set size. A set whose program
+fits but whose DFA does not reports the least budget that builds it, and a
+compiled pattern has no such gap. When no bound beyond the rejected budget is
+proven, the message gives no figure. A pattern that no route can compile within
+the largest program reports that it is too large to compile at any memory
+budget.
 
 ### Byte frequencies
 
