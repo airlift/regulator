@@ -93,6 +93,9 @@ where upstream RE2's parser keeps named groups capturing.
 category and script names to the supported Unicode 18.0 property families
 listed above, loose alias matching, and `name=value` / `name:value` /
 `name!=value` syntax while keeping `\p{Cs}` and `\p{^...}`.
+`setAnyByteEscape(false)` rejects RE2's `\C` single-byte escape in both UTF-8
+and Latin-1 modes, preventing non-empty matches from consuming raw bytes inside
+multi-byte UTF-8 characters.
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans

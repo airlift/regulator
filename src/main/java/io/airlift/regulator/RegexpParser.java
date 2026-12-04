@@ -1075,7 +1075,7 @@ final class RegexpParser
                     yield Regexp.endText(flags);
                 }
                 case 'C' -> {
-                    if ((flags & Regexp.PERL_EXTENSIONS) == 0) {
+                    if ((flags & Regexp.PERL_EXTENSIONS) == 0 || (flags & Regexp.NO_ANY_BYTE) != 0) {
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
                     yield Regexp.anyByte(flags);
