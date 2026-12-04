@@ -123,6 +123,38 @@ to judge a matcher's find-all and `count`.
 These modes compile a pattern once for consecutive rows with the same pattern
 and options.
 
+### Filtered goldens
+
+`--mode=filtered` takes an identifier, a minimum atom length, text as hex, and
+one or more patterns as hex, which it adds to one `FilteredRE2` with default
+options. Atoms are always lowercase, so it counts an atom as matched when the
+text, lowercased the way upstream lowercases atoms, contains it; `FirstMatch`
+still searches the original text. Output fields are `ok`, `error`, `atoms` (the
+compiled atoms as hex), `matchedAtoms` (their IDs), `potentials` (the pattern
+IDs `AllPotentials` returns for those atoms), each a comma-separated list, and
+`firstMatch` (the pattern `FirstMatch` reports, or `-1`).
+
+For example, this row asks upstream about one pattern, the alternation of
+`kxx.*abc` through `sxx.*abc`, `kyy.*def` through `syy.*def`, and `abc.*def`,
+with a minimum atom length of 3 and the text `abcdef`, which the pattern
+matches:
+
+```bash
+hex() { printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n'; }
+pattern='kxx.*abc|lxx.*abc|mxx.*abc|nxx.*abc|oxx.*abc|pxx.*abc|qxx.*abc|rxx.*abc|sxx.*abc|kyy.*def|lyy.*def|myy.*def|nyy.*def|oyy.*def|pyy.*def|qyy.*def|ryy.*def|syy.*def|abc.*def'
+printf 'every-and-edge\t3\t%s\t%s\n' "$(hex abcdef)" "$(hex "${pattern}")" \
+    | ../../target/re2-golden-build/re2_golden --mode=filtered
+```
+
+Upstream matches the atoms `def` and `abc` but reports no potentials and no
+first match, as
+[Prefilter Tree Keeps Every AND Edge](../../REGULATOR_DECISIONS.md#prefilter-tree-keeps-every-and-edge)
+explains:
+
+```json
+{"id":"every-and-edge","ok":true,"error":null,"atoms":"646566,616263,737979,727979,717979,707979,6f7979,6e7979,6d7979,6c7979,6b7979,737878,727878,717878,707878,6f7878,6e7878,6d7878,6c7878,6b7878","matchedAtoms":"0,1","potentials":"","firstMatch":-1}
+```
+
 ### Committed fixtures
 
 Run these commands from the repository root after building the generator. The

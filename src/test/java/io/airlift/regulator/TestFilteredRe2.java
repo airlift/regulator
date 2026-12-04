@@ -19,20 +19,31 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static io.airlift.regulator.TestingAllocations.MAXIMUM_WINDOW_RUNS;
+import static io.airlift.regulator.TestingAllocations.assertAllocatesAtMostOnceCompiled;
+import static io.airlift.regulator.TestingAllocations.assertAllocatesNothingOnceCompiled;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Ported from upstream RE2: re2/testing/filtered_re2_test.cc.
 public class TestFilteredRe2
 {
+    // Calls in each run of an allocation check.
+    private static final int ALLOCATION_CALLS = 1_000;
+
     private static class FilterTestState
     {
         private final FilteredRe2.Builder builder;
@@ -511,6 +522,27 @@ public class TestFilteredRe2
         assertThat(potentials).containsExactlyInAnyOrder(patternIndex1, patternIndex2);
     }
 
+    @Test
+    public void testPotentialsKeepEveryAndEdge()
+    {
+        // Upstream returns no candidates here: abc and def each have ten AND parents, so its edge
+        // pruning removes both edges into the AND for abc.*def, which is then left with nothing to
+        // trigger it. Regulator keeps every edge; see "Prefilter Tree Keeps Every AND Edge" in
+        // REGULATOR_DECISIONS.md.
+        FilterTestState state = new FilterTestState(3);
+        state.add(utf8("kxx.*abc|lxx.*abc|mxx.*abc|nxx.*abc|oxx.*abc|pxx.*abc|qxx.*abc|rxx.*abc|sxx.*abc|" +
+                "kyy.*def|lyy.*def|myy.*def|nyy.*def|oyy.*def|pyy.*def|qyy.*def|ryy.*def|syy.*def|" +
+                "abc.*def"));
+        state.build();
+
+        int[] matchedAtomIds = findAtomIndices(state.atoms, List.of("abc", "def"));
+        assertThat(matchedAtomIds).hasSize(2);
+        assertThat(state.potentialMatches(matchedAtomIds)).containsExactly(0);
+        assertThat(state.firstMatch(textBytes("abcdef"), matchedAtomIds)).isZero();
+        state.match(textBytes("abcdef"), matchedAtomIds);
+        assertThat(state.matches).containsExactly(0);
+    }
+
     private List<String> compileAndGetAtoms(List<String> patterns)
     {
         FilteredRe2.Builder builder = FilteredRe2.builder();
@@ -784,6 +816,348 @@ public class TestFilteredRe2
         assertThat(Prefilter.exactCrossProductFits(46_341, 46_341)).isFalse();
         assertThat(Prefilter.exactCrossProductFits(4, 4)).isTrue();
         assertThat(Prefilter.exactCrossProductFits(17, 1)).isFalse();
+    }
+
+    @Test
+    public void testPotentialPatternIdsAllocationDoesNotScaleWithPatternCount()
+    {
+        // Atom-only patterns, matching the reproducer from issue #290: allocation must depend on
+        // the matched atoms and candidate patterns, not on the total pattern count.
+        FilteredRe2.Builder atomOnlyBuilder = FilteredRe2.builder();
+        for (int i = 0; i < 10_000; i++) {
+            atomOnlyBuilder.add(utf8("rule" + i + "/(\\d+)"), Re2.Options.defaults());
+        }
+        FilteredRe2 atomOnly = atomOnlyBuilder.build();
+        int[] emptyAtoms = new int[0];
+        int[] fewAtoms = findAtomIndices(atomOnly.atoms(), List.of("rule0/", "rule100/", "rule2500/", "rule9999/"));
+        assertThat(fewAtoms).hasSize(4);
+        int[] repeatedAtom = new int[5_000];
+        Arrays.fill(repeatedAtom, fewAtoms[0]);
+
+        assertThat(atomOnly.potentialPatternIds(emptyAtoms)).isEmpty();
+        assertThat(atomOnly.potentialPatternIds(fewAtoms)).containsExactly(0, 100, 2_500, 9_999);
+        assertThat(atomOnly.potentialPatternIds(repeatedAtom)).containsExactly(0);
+
+        long atomOnlyMaximumBytes = 512L * ALLOCATION_CALLS;
+        assertAllocatesNothingOnceCompiled("no atoms on 10,000 atom-only patterns", MAXIMUM_WINDOW_RUNS, 0, () -> countPotentialPatternIds(atomOnly, emptyAtoms));
+        assertAllocatesAtMostOnceCompiled(
+                "four atoms on 10,000 atom-only patterns",
+                MAXIMUM_WINDOW_RUNS,
+                4L * ALLOCATION_CALLS,
+                atomOnlyMaximumBytes,
+                () -> countPotentialPatternIds(atomOnly, fewAtoms));
+        assertAllocatesAtMostOnceCompiled(
+                "5,000 copies of one atom on 10,000 atom-only patterns",
+                MAXIMUM_WINDOW_RUNS,
+                ALLOCATION_CALLS,
+                atomOnlyMaximumBytes,
+                () -> countPotentialPatternIds(atomOnly, repeatedAtom));
+
+        // With AND and OR entries, allocation still follows the entries the matched atoms reach.
+        FilteredRe2 andOr = buildAndOrCollection();
+        int[] fiveAtoms = findAtomIndices(andOr.atoms(), List.of("alpha0", "beta0", "gamma1", "eps1", "alpha2"));
+        int[] repeatedAndOrAtom = new int[5_000];
+        Arrays.fill(repeatedAndOrAtom, findAtomIndices(andOr.atoms(), List.of("alpha0"))[0]);
+        assertThat(andOr.potentialPatternIds(fiveAtoms)).containsExactly(0, 1);
+        assertThat(andOr.potentialPatternIds(repeatedAndOrAtom)).isEmpty();
+
+        long andOrMaximumBytes = 1_024L * ALLOCATION_CALLS;
+        assertAllocatesAtMostOnceCompiled(
+                "five atoms on 4,000 AND/OR patterns",
+                MAXIMUM_WINDOW_RUNS,
+                2L * ALLOCATION_CALLS,
+                andOrMaximumBytes,
+                () -> countPotentialPatternIds(andOr, fiveAtoms));
+        assertAllocatesAtMostOnceCompiled(
+                "5,000 copies of one atom on 4,000 AND/OR patterns",
+                MAXIMUM_WINDOW_RUNS,
+                0,
+                andOrMaximumBytes,
+                () -> countPotentialPatternIds(andOr, repeatedAndOrAtom));
+
+        // An atom with one AND parent and 1,000 OR parents touches one AND counter, so the 16,000
+        // unrelated ANDs beside it must not size the counters.
+        FilteredRe2.Builder hubBuilder = FilteredRe2.builder();
+        hubBuilder.add(utf8("hub.*tail"), Re2.Options.defaults());
+        for (int i = 0; i < 1_000; i++) {
+            hubBuilder.add(utf8("hub|orbit" + i), Re2.Options.defaults());
+        }
+        for (int i = 0; i < 16_000; i++) {
+            hubBuilder.add(utf8("left" + i + ".*right" + i), Re2.Options.defaults());
+        }
+        FilteredRe2 hub = hubBuilder.build();
+        int[] hubAtom = findAtomIndices(hub.atoms(), List.of("hub"));
+        assertThat(hub.potentialPatternIds(hubAtom)).hasSize(1_000);
+        // The 1,000 candidates and the entries they reach take about 25 KB; counters for every AND add 16 KB.
+        assertAllocatesAtMostOnceCompiled(
+                "one atom with 1,000 OR parents beside 16,000 unrelated ANDs",
+                MAXIMUM_WINDOW_RUNS,
+                1_000L * ALLOCATION_CALLS,
+                32_768L * ALLOCATION_CALLS,
+                () -> countPotentialPatternIds(hub, hubAtom));
+    }
+
+    // Returns the total candidates of ALLOCATION_CALLS calls, so the allocation check also checks results.
+    private static long countPotentialPatternIds(FilteredRe2 filtered, int[] matchedAtomIds)
+    {
+        long candidates = 0;
+        for (int call = 0; call < ALLOCATION_CALLS; call++) {
+            candidates += filtered.potentialPatternIds(matchedAtomIds).length;
+        }
+        return candidates;
+    }
+
+    // 4,000 patterns alternating alphaN.*betaN and (gammaN|deltaN).*epsN: 10,000 atoms, 2,000 OR
+    // entries, and 4,000 AND entries.
+    private static FilteredRe2 buildAndOrCollection()
+    {
+        FilteredRe2.Builder builder = FilteredRe2.builder();
+        for (int i = 0; i < 4_000; i++) {
+            if (i % 2 == 0) {
+                builder.add(utf8("alpha" + i + ".*beta" + i), Re2.Options.defaults());
+            }
+            else {
+                builder.add(utf8("(gamma" + i + "|delta" + i + ").*eps" + i), Re2.Options.defaults());
+            }
+        }
+        return builder.build();
+    }
+
+    @Test
+    public void testPotentialPatternIdsRespectAndOrDependenciesAndSharedRoots()
+    {
+        // A diamond, duplicate children in AND/OR, shared roots, and mixed unfiltered patterns.
+        FilteredRe2 filtered = buildFiltered(
+                3,
+                Re2.Options.defaults(),
+                ".*",                                 // 0: unfiltered
+                "(aaa|bbb).*(bbb|ccc)",               // 1: diamond AND(OR(aaa, bbb), OR(bbb, ccc))
+                "foo.*foo",                           // 2: duplicate child in AND -> ATOM(foo)
+                "(foo|bar).*(bar|foo)",               // 3: commutative duplicate -> OR(foo, bar)
+                "foo\\d+",                            // 4: shared ATOM(foo) root with 2
+                "foo[a-z]+",                          // 5: shared ATOM(foo) root with 2 and 4
+                "x?",                                 // 6: unfiltered
+                "ddd.*eee.*fff",                      // 7: 3-way AND
+                "((aaa|bbb)|ccc)|ddd",                // 8: nested OR
+                "ggg");                               // 9: standalone ATOM
+
+        List<Slice> atoms = filtered.atoms();
+        int aaa = findAtomIndices(atoms, List.of("aaa"))[0];
+        int bbb = findAtomIndices(atoms, List.of("bbb"))[0];
+        int ccc = findAtomIndices(atoms, List.of("ccc"))[0];
+        int foo = findAtomIndices(atoms, List.of("foo"))[0];
+        int bar = findAtomIndices(atoms, List.of("bar"))[0];
+        int ddd = findAtomIndices(atoms, List.of("ddd"))[0];
+        int eee = findAtomIndices(atoms, List.of("eee"))[0];
+        int fff = findAtomIndices(atoms, List.of("fff"))[0];
+        int ggg = findAtomIndices(atoms, List.of("ggg"))[0];
+
+        // Empty and out-of-range atom IDs return only unfiltered patterns in ascending order.
+        assertThat(filtered.potentialPatternIds(new int[0])).containsExactly(0, 6);
+        assertThat(filtered.potentialPatternIds(new int[] {-1, Integer.MIN_VALUE, atoms.size(), Integer.MAX_VALUE})).containsExactly(0, 6);
+
+        // A standalone atom merges with the unfiltered patterns.
+        assertThat(filtered.potentialPatternIds(new int[] {ggg})).containsExactly(0, 6, 9);
+
+        // Diamond: bbb satisfies both ORs and therefore pattern 1; aaa alone does not.
+        assertThat(filtered.potentialPatternIds(new int[] {aaa})).containsExactly(0, 6, 8);
+        assertThat(filtered.potentialPatternIds(new int[] {bbb})).containsExactly(0, 1, 6, 8);
+        assertThat(filtered.potentialPatternIds(new int[] {aaa, bbb})).containsExactly(0, 1, 6, 8);
+        assertThat(filtered.potentialPatternIds(new int[] {ccc, aaa})).containsExactly(0, 1, 6, 8);
+
+        // Duplicate atom IDs must not double-count AND children or duplicate output pattern IDs.
+        assertThat(filtered.potentialPatternIds(new int[] {aaa, aaa, aaa})).containsExactly(0, 6, 8);
+        assertThat(filtered.potentialPatternIds(new int[] {ddd, ddd, eee, eee})).containsExactly(0, 6, 8);
+        assertThat(filtered.potentialPatternIds(new int[] {fff, ddd, eee, ddd})).containsExactly(0, 6, 7, 8);
+
+        // Shared roots (2, 4, 5) and deduplicated foo.*foo / (foo|bar).*(bar|foo).
+        assertThat(filtered.potentialPatternIds(new int[] {foo})).containsExactly(0, 2, 3, 4, 5, 6);
+        assertThat(filtered.potentialPatternIds(new int[] {bar})).containsExactly(0, 3, 6);
+        assertThat(filtered.potentialPatternIds(new int[] {bar, foo, bar})).containsExactly(0, 2, 3, 4, 5, 6);
+    }
+
+    @Test
+    public void testPotentialPatternIdsNeedEveryChildOfAWideAnd()
+    {
+        // A pattern that needs every one of 200 or 260 atoms is a candidate only once all of them
+        // are found, including when other ANDs are counted first. The sizes pass 127 and 255, the
+        // largest counts a signed and an unsigned byte hold.
+        List<String> byteCountedAtoms = IntStream.range(0, 200).mapToObj(i -> "b" + (1000 + i)).toList();
+        FilteredRe2 byteCounted = buildFiltered(3, Re2.Options.defaults(), String.join(".*", byteCountedAtoms));
+        int[] byteCountedIds = findAtomIndices(byteCounted.atoms(), byteCountedAtoms);
+        assertThat(byteCountedIds).hasSize(200);
+        assertThat(byteCounted.potentialPatternIds(byteCountedIds)).containsExactly(0);
+        assertThat(byteCounted.potentialPatternIds(Arrays.copyOf(byteCountedIds, 199))).isEmpty();
+
+        int wideAndChildren = 260;
+        List<String> wideAtoms = IntStream.range(0, wideAndChildren).mapToObj(i -> "w" + (1000 + i)).toList();
+        FilteredRe2.Builder wideBuilder = FilteredRe2.builder();
+        wideBuilder.add(utf8(String.join(".*", wideAtoms)), Re2.Options.defaults());
+        // Forty two-atom ANDs, whose first atoms are found below between the wide AND's atoms.
+        List<String> extraLeftAtoms = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            String left = "x" + i + "aa";
+            extraLeftAtoms.add(left);
+            wideBuilder.add(utf8(left + ".*y" + i + "bb"), Re2.Options.defaults());
+        }
+        FilteredRe2 wideFiltered = wideBuilder.build();
+        int[] allWideIds = findAtomIndices(wideFiltered.atoms(), wideAtoms);
+        assertThat(allWideIds).hasSize(wideAndChildren);
+        int[] missingOneWideId = Arrays.copyOf(allWideIds, wideAndChildren - 1);
+        assertThat(wideFiltered.potentialPatternIds(missingOneWideId)).isEmpty();
+        assertThat(wideFiltered.potentialPatternIds(allWideIds)).containsExactly(0);
+
+        // Some wide atoms first, so the wide AND has a partial count before the other ANDs are
+        // counted, then the remaining wide atoms.
+        int split = 130;
+        List<String> interleavedComplete = new ArrayList<>(wideAndChildren + extraLeftAtoms.size());
+        interleavedComplete.addAll(wideAtoms.subList(0, split));
+        interleavedComplete.addAll(extraLeftAtoms);
+        interleavedComplete.addAll(wideAtoms.subList(split, wideAndChildren));
+        assertThat(wideFiltered.potentialPatternIds(findAtomIndices(wideFiltered.atoms(), interleavedComplete))).containsExactly(0);
+
+        List<String> interleavedMissingLast = interleavedComplete.subList(0, interleavedComplete.size() - 1);
+        assertThat(wideFiltered.potentialPatternIds(findAtomIndices(wideFiltered.atoms(), interleavedMissingLast))).isEmpty();
+    }
+
+    @Test
+    public void testPotentialPatternIdsMatchReferenceEvaluator()
+    {
+        // Compares the candidates against a direct recursive evaluator over random collections
+        // covering atom-only trees, dense AND/OR DAGs, shared atoms, unfiltered patterns,
+        // duplicates, unsorted inputs, and out-of-range atom IDs. Collections of up to 1,000
+        // patterns are large enough that a call's scratch outgrows the tables it starts with.
+        Random random = new Random(20261203);
+        int[] sizes = {1, 5, 16, 40, 150, 1_000};
+        for (int patternCount : sizes) {
+            for (int trial = 0; trial < 8; trial++) {
+                boolean atomOnly = trial < 2;
+                String[] words = new String[Math.max(4, Math.min(600, patternCount))];
+                for (int i = 0; i < words.length; i++) {
+                    words[i] = "tok" + i + "x";
+                }
+                FilteredRe2.Builder builder = FilteredRe2.builder();
+                List<Prefilter> prefilters = new ArrayList<>(patternCount);
+                for (int i = 0; i < patternCount; i++) {
+                    Slice slice = utf8(randomPrefilterPattern(random, words, atomOnly));
+                    builder.add(slice, Re2.Options.defaults());
+                    ParseResult parsed = RegexpParser.parse(slice, Re2.Options.defaults().parseFlags());
+                    prefilters.add(Prefilter.fromRegexp(parsed.regexp()));
+                }
+                FilteredRe2 filtered = builder.build();
+                List<Slice> atoms = filtered.atoms();
+                Map<Slice, Integer> atomIndexBySlice = new HashMap<>();
+                for (int i = 0; i < atoms.size(); i++) {
+                    atomIndexBySlice.put(atoms.get(i), i);
+                }
+
+                for (int query = 0; query < 20; query++) {
+                    int[] matchedAtomIds = randomAtomQuery(random, atoms.size(), query);
+                    Set<Integer> validMatchedAtoms = new HashSet<>();
+                    for (int atomId : matchedAtomIds) {
+                        if (atomId >= 0 && atomId < atoms.size()) {
+                            validMatchedAtoms.add(atomId);
+                        }
+                    }
+                    int[] expected = IntStream.range(0, patternCount).filter(id -> referenceMatches(prefilters.get(id), 3, atomIndexBySlice, validMatchedAtoms)).toArray();
+                    assertThat(filtered.potentialPatternIds(matchedAtomIds))
+                            .as("size=%s trial=%s query=%s atoms=%s", patternCount, trial, query, Arrays.toString(matchedAtomIds))
+                            .containsExactly(expected);
+                }
+            }
+        }
+    }
+
+    private static String randomPrefilterPattern(Random random, String[] words, boolean atomOnly)
+    {
+        if (atomOnly) {
+            if (random.nextInt(10) == 0) {
+                return ".*";
+            }
+            return randomWord(random, words) + "\\d+";
+        }
+        return switch (random.nextInt(7)) {
+            case 0 -> ".*";
+            case 1 -> randomWord(random, words);
+            case 2 -> randomWord(random, words) + ".*" + randomWord(random, words);
+            case 3 -> "(" + randomWord(random, words) + "|" + randomWord(random, words) + ")";
+            case 4 -> "(" + randomWord(random, words) + "|" + randomWord(random, words) + ").*(" + randomWord(random, words) + "|" + randomWord(random, words) + ")";
+            case 5 -> randomWord(random, words) + ".*" + randomWord(random, words) + ".*" + randomWord(random, words);
+            default -> "(" + randomWord(random, words) + ".*" + randomWord(random, words) + "|" + randomWord(random, words) + ")";
+        };
+    }
+
+    private static String randomWord(Random random, String[] words)
+    {
+        return words[random.nextInt(words.length)];
+    }
+
+    private static int[] randomAtomQuery(Random random, int atomCount, int queryIndex)
+    {
+        if (queryIndex == 0 || atomCount == 0) {
+            return new int[0];
+        }
+        if (queryIndex == 1) {
+            return new int[] {random.nextInt(atomCount)};
+        }
+        if (queryIndex == 2) {
+            // All atoms in reverse order with a duplicate and an out-of-range value.
+            int[] all = new int[atomCount + 2];
+            for (int i = 0; i < atomCount; i++) {
+                all[i] = atomCount - 1 - i;
+            }
+            all[atomCount] = 0;
+            all[atomCount + 1] = -1;
+            return all;
+        }
+        int count = random.nextInt(Math.min(atomCount * 2 + 2, 120));
+        int[] ids = new int[count];
+        for (int i = 0; i < count; i++) {
+            int roll = random.nextInt(10);
+            if (roll == 0) {
+                ids[i] = -1 - random.nextInt(5);
+            }
+            else if (roll == 1) {
+                ids[i] = atomCount + random.nextInt(5);
+            }
+            else {
+                ids[i] = random.nextInt(atomCount);
+            }
+        }
+        return ids;
+    }
+
+    private static boolean referenceMatches(Prefilter prefilter, int minAtomLength, Map<Slice, Integer> atomIndexBySlice, Set<Integer> matchedAtoms)
+    {
+        if (prefilter == null) {
+            return true;
+        }
+        return switch (prefilter.op()) {
+            case ALL, NONE -> true;
+            case ATOM -> {
+                if (prefilter.atom().length() < minAtomLength) {
+                    yield true;
+                }
+                Integer atomIndex = atomIndexBySlice.get(prefilter.atom());
+                yield atomIndex != null && matchedAtoms.contains(atomIndex);
+            }
+            case AND -> {
+                for (Prefilter child : prefilter.children()) {
+                    if (!referenceMatches(child, minAtomLength, atomIndexBySlice, matchedAtoms)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            case OR -> {
+                for (Prefilter child : prefilter.children()) {
+                    if (referenceMatches(child, minAtomLength, atomIndexBySlice, matchedAtoms)) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+        };
     }
 
     // One-call results name the expected patterns, and the first carries the match its pattern

@@ -57,6 +57,10 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 /// - `browserAtomSetMatchingPatternIds` and `osAtomSetMatchingPatternIds`: the section's atom set
 ///   over each text's canonicalized form, prepared at setup; folds the sum of the IDs of the atoms
 ///   found, which the set returns in no particular order, then their number
+/// - `browserPotentialPatternIds` and `osPotentialPatternIds`: the section's prefilter step, the
+///   [FilteredRe2]'s candidate rules for each text; setup searches each canonicalized text for
+///   atoms with the section's atom set, and the row receives the resulting atom IDs; folds each
+///   candidate rule ID, in the ascending order they come, then their number
 /// - `parseBrowser` and `parseOs`: the full parse of each text; folds the winning rule ID, or `-1`,
 ///   and the hash of each result field, `0` when absent
 /// - `parseBrowserShared` and `parseOsShared`: the same parses with one compiled section that every
@@ -116,6 +120,8 @@ public class BenchmarkUapCore
         private TestingUapCoreParser osParser;
         private Slice[] userAgents;
         private Slice[] canonicalTexts;
+        private int[][] browserAtomIds;
+        private int[][] osAtomIds;
 
         @Setup
         public void setup(SharedParsers shared)
@@ -125,10 +131,13 @@ public class BenchmarkUapCore
             osParser = new TestingUapCoreParser(Section.OS, mebibytes(shared.ruleMemoryMiB), mebibytes(shared.atomSetMemoryMiB));
             userAgents = shared.userAgents;
             canonicalTexts = shared.canonicalTexts;
+            browserAtomIds = shared.browserAtomIds;
+            osAtomIds = shared.osAtomIds;
         }
     }
 
-    /// The compiled sections, the corpus, and its canonicalized texts, shared by every JMH thread.
+    /// The compiled sections, the corpus, its canonicalized texts, and the atoms each section's atom
+    /// set finds in them, shared by every JMH thread.
     @State(Scope.Benchmark)
     public static class SharedParsers
     {
@@ -145,6 +154,8 @@ public class BenchmarkUapCore
         private TestingUapCoreParser osParser;
         private Slice[] userAgents;
         private Slice[] canonicalTexts;
+        private int[][] browserAtomIds;
+        private int[][] osAtomIds;
 
         @Setup
         public void setup()
@@ -158,6 +169,9 @@ public class BenchmarkUapCore
             for (int index = 0; index < userAgents.length; index++) {
                 canonicalTexts[index] = browserParser.canonicalizeText(TestingUapCoreParser.cut(userAgents[index]));
             }
+            // The atoms come from the rules alone, so every thread's sections number them alike.
+            browserAtomIds = Arrays.stream(canonicalTexts).map(browserParser::matchingAtomIds).toArray(int[][]::new);
+            osAtomIds = Arrays.stream(canonicalTexts).map(osParser::matchingAtomIds).toArray(int[][]::new);
         }
 
         int userAgentCount()
@@ -198,6 +212,18 @@ public class BenchmarkUapCore
     }
 
     @Benchmark
+    public long browserPotentialPatternIds(BenchmarkData data)
+    {
+        return potentialRuleIds(data.browserParser, data.browserAtomIds);
+    }
+
+    @Benchmark
+    public long osPotentialPatternIds(BenchmarkData data)
+    {
+        return potentialRuleIds(data.osParser, data.osAtomIds);
+    }
+
+    @Benchmark
     public long parseBrowser(BenchmarkData data)
     {
         return parse(data.browserParser, data.userAgents);
@@ -233,6 +259,19 @@ public class BenchmarkUapCore
             }
             checksum = fold(checksum, atomIdSum);
             checksum = fold(checksum, atomIds.length);
+        }
+        return checksum;
+    }
+
+    private static long potentialRuleIds(TestingUapCoreParser parser, int[][] textAtomIds)
+    {
+        long checksum = 0;
+        for (int[] atomIds : textAtomIds) {
+            int[] ruleIds = parser.potentialRuleIds(atomIds);
+            for (int ruleId : ruleIds) {
+                checksum = fold(checksum, ruleId);
+            }
+            checksum = fold(checksum, ruleIds.length);
         }
         return checksum;
     }
