@@ -45,7 +45,8 @@ public class TestClassRunAlternationCaptures
     // class, one whose last branch is a single member, which the parser writes as the member
     // itself, one with named groups, one of a sparse class, one with more slots than the 64 the
     // group copy takes, and one whose branches differ in flags, admitted where the flag leaves
-    // the class as it is.
+    // the class as it is. Then patterns that are one group around a run: a fixed run of 32, the
+    // shortest the compact route takes, a range of lengths, and one or more.
     private static final List<Expression> ELIGIBLE = List.of(
             new Expression(runs("\\p{L}", 14, 5)),
             new Expression(runs("\\p{Lu}", 3, 2)),
@@ -53,7 +54,10 @@ public class TestClassRunAlternationCaptures
             new Expression("(?<long>\\p{L}{4})|(?<short>\\p{L}{3})"),
             new Expression(runs(SPARSE_CLASS, 3, 2)),
             new Expression(runs(SPARSE_CLASS, 33, 1)),
-            new Expression("((?i:\\p{L}){3})|(\\p{L}{2})", List.of(TestClassRunAlternationCaptures::java, TestClassRunAlternationCaptures::trino)));
+            new Expression("((?i:\\p{L}){3})|(\\p{L}{2})", List.of(TestClassRunAlternationCaptures::java, TestClassRunAlternationCaptures::trino)),
+            new Expression("(\\p{L}{32})"),
+            new Expression("(\\p{L}{3,9})"),
+            new Expression("(\\p{L}+)"));
 
     private static final List<Slice> INPUTS = inputs();
 
@@ -70,8 +74,9 @@ public class TestClassRunAlternationCaptures
         }
         // Lengths that rise or skip a value, first or later; branches of a range of lengths;
         // lengths that change class; a branch that is not a group around a run, a group inside
-        // one, or a group beside the runs; a last length of zero; a single branch; a class too
-        // small for the compact route.
+        // one, or a group beside the runs; a last length of zero; a pattern that is one group
+        // around a fixed run of 31, one shorter than the compact route takes; a group with text
+        // before or after it, or inside another; a class too small for the compact route.
         String overlappingWords = ELIGIBLE.getFirst().expression();
         List<Expression> ineligible = List.of(
                 new Expression("(\\p{L}{5})|(\\p{L}{6})"),
@@ -86,7 +91,10 @@ public class TestClassRunAlternationCaptures
                 new Expression("(\\p{L}{6})|((\\p{L}){5})"),
                 new Expression("(\\p{L}{6})|(\\p{L}{5})|(\\b\\B)"),
                 new Expression("(\\p{L}{2})|(\\p{L})|(\\p{L}{0})"),
-                new Expression("(\\p{L}{6})"),
+                new Expression("(\\p{L}{31})"),
+                new Expression("x(\\p{L}+)"),
+                new Expression("(\\p{L}+)x"),
+                new Expression("((\\p{L}+))"),
                 new Expression("([A-Za-z]{6})|([A-Za-z]{5})"),
                 // Longest match, Latin-1, a case-insensitive RE2 or Unicode-case Java pattern, and
                 // Rust's swapped greed keep the program.
@@ -106,8 +114,9 @@ public class TestClassRunAlternationCaptures
         }
     }
 
-    // The same alternation with one more branch that never matches keeps the program, and so
-    // answers what the alternation's own groups should be.
+    // The same expression with one more group, as a branch that never matches, keeps the program,
+    // and so answers what the expression's own groups should be: an alternation gains a branch
+    // that is not a run, and a pattern that is one group around a run becomes an alternation.
     @Test
     public void testCapturesMatchProgram()
     {
@@ -192,12 +201,15 @@ public class TestClassRunAlternationCaptures
             String expression = eligible.expression();
             TrinoRegexp pattern = TrinoRegexp.compile(utf8Slice(expression));
             TrinoRegexp program = TrinoRegexp.compile(utf8Slice(expression + "|(\\b\\B)"));
+            int groupCount = pattern.re2().capturingGroupCount();
+            // The first two groups, or the only one twice.
+            Slice replacement = utf8Slice("<$1|$%s>".formatted(Math.min(2, groupCount)));
             for (Slice input : INPUTS) {
-                for (int group = 0; group <= pattern.re2().capturingGroupCount(); group++) {
+                for (int group = 0; group <= groupCount; group++) {
                     assertThat(pattern.extract(input, group)).isEqualTo(program.extract(input, group));
                     assertThat(pattern.extractAll(input, group)).isEqualTo(program.extractAll(input, group));
                 }
-                assertThat(pattern.replace(input, utf8Slice("<$1|$2>"))).isEqualTo(program.replace(input, utf8Slice("<$1|$2>")));
+                assertThat(pattern.replace(input, replacement)).isEqualTo(program.replace(input, replacement));
             }
         }
     }
@@ -234,6 +246,15 @@ public class TestClassRunAlternationCaptures
             assertThat(List.of(matcher.start(1), matcher.end(1), matcher.start(2), matcher.end(2))).containsExactly(-1, -1, 2, 3);
             assertThat(matcher.find()).isFalse();
         }
+
+        // Rust's \w is a large Unicode class, and a pattern that is one group around 200 of them
+        // compiles to the counter, as the run does, where its program would need at least 39 MiB.
+        // The group is the match.
+        RustRegexp groupedRun = RustRegexp.compile(utf8Slice("(\\w{200})"));
+        assertThat(groupedRun.capturesOnClassRun()).isTrue();
+        RegexpMatcher wholeRun = groupedRun.matcher(utf8Slice("- " + "é".repeat(201)));
+        assertThat(wholeRun.find()).isTrue();
+        assertThat(List.of(wholeRun.start(), wholeRun.end(), wholeRun.start(1), wholeRun.end(1))).containsExactly(2, 402, 2, 402);
     }
 
     private static void assertSameMatches(RegexpMatcher actual, RegexpMatcher expected, int groupCount, String label)
@@ -300,6 +321,8 @@ public class TestClassRunAlternationCaptures
         inputs.add(utf8Slice("Съешь же ещё этих мягких французских булок, да выпей чаю: достопримечательность"));
         inputs.add(utf8Slice("αβγ δε ζηθικλμ 12345 abc1defghij été naïveté"));
         inputs.add(utf8Slice("1ĀĀ3 ĀĀĀĀ AceG 13579 kĀ"));
+        // Words of 45 and 35 letters, each long enough to hold a fixed run of 32.
+        inputs.add(utf8Slice("Pneumonoultramicroscopicsilicovolcanoconiosis превысокомногорассмотрительствующий"));
         for (String member : List.of("a", "я", "λ", "𝐀")) {
             StringBuilder text = new StringBuilder();
             for (int length = 1; length <= 31; length++) {

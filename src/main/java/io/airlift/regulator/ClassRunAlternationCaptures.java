@@ -21,7 +21,8 @@ import static io.airlift.regulator.RegexpOp.REPEAT;
 
 /// The captures of an alternation of runs of one class, each branch a group around a run of a
 /// fixed length one less than the branch before it, as in
-/// `(\p{L}{14})|(\p{L}{13})|...|(\p{L}{5})`.
+/// `(\p{L}{14})|(\p{L}{13})|...|(\p{L}{5})`, and of a pattern that is one group around a run, as
+/// in `(\p{L}+)`.
 ///
 /// Under leftmost-first priority the leftmost position where some branch matches is the leftmost
 /// run of at least the last branch's length, and there the first branch that fits wins: the
@@ -33,16 +34,24 @@ import static io.airlift.regulator.RegexpOp.REPEAT;
 /// keep the program. Leftmost-longest matching picks the same branch, but the class counter that
 /// answers `C{a,b}` serves leftmost-first patterns only, so longest-match patterns keep the program
 /// too.
+///
+/// A pattern that is one group around a run matches what the run matches, and the group is the
+/// match, so it takes any run the class counter answers: a range of lengths, `+`, or a fixed
+/// length.
 final class ClassRunAlternationCaptures
 {
     private ClassRunAlternationCaptures() {}
 
-    /// Returns the run expression `C{a,b}` that matches what `expression` matches, where
-    /// `expression` is an alternation of `capturingGroupCount` branches of the shape above, or
-    /// `null` for any other expression. With as many groups as branches, every one a group, branch
-    /// `i` is group `i + 1`, as [#materialize] assumes.
+    /// Returns the run expression that matches what `expression` matches, or `null` for any
+    /// expression of neither shape above. For a pattern that is one group around a run it is the
+    /// group's child, which the class counter then takes or refuses. For an alternation of
+    /// `capturingGroupCount` branches it is `C{a,b}`, the run every branch repeats: with as many
+    /// groups as branches, every one a group, branch `i` is group `i + 1`.
     static Regexp runExpression(Regexp expression, int capturingGroupCount)
     {
+        if (capturingGroupCount == 1 && expression.op() == CAPTURE) {
+            return expression.child(0);
+        }
         if (expression.op() != ALTERNATE || expression.childCount() < 2 || capturingGroupCount != expression.childCount()) {
             return null;
         }
@@ -76,16 +85,16 @@ final class ClassRunAlternationCaptures
         return run.min();
     }
 
-    /// Writes the groups of a match of `members` class members, `[matchStart, matchEnd)`, into
-    /// `groups`, which already holds group zero: the winning branch's group spans the match and
-    /// every other group is unset. A run expression's maximum is the first branch's length.
-    static void materialize(int maximum, int members, int matchStart, int matchEnd, int[] groups)
+    /// Writes the groups of a class-run match into `groups`, which already holds group zero:
+    /// `group` spans the match and every other group is unset. For a pattern that is one group
+    /// around a run, `group` is 1. For an alternation it is the winning branch's group, `b - m + 1`
+    /// for a run of `m` members and a first branch of length `b`.
+    static void materialize(int group, int[] groups)
     {
         Arrays.fill(groups, 2, groups.length, -1);
-        int offset = 2 * (maximum - members + 1);
-        if (offset + 1 < groups.length) {
-            groups[offset] = matchStart;
-            groups[offset + 1] = matchEnd;
+        if (2 * group + 1 < groups.length) {
+            groups[2 * group] = groups[0];
+            groups[2 * group + 1] = groups[1];
         }
     }
 }
