@@ -23,6 +23,11 @@ import static java.util.Objects.requireNonNull;
 
 /// An immutable compiled set of patterns searched with a single many-match DFA traversal.
 /// Pattern IDs are assigned by [Builder#add(Slice)] and remain stable after compilation.
+///
+/// A set that builds never fails a search for memory. [Builder#build()] refuses a set whose
+/// many-match DFA, after its initial tables, has no room for three of the largest states it can
+/// reach, counting every match ID, plus the state hash table a reset keeps. That is everything a
+/// full cache's reset must restore, so a search always goes on through resets.
 public final class Re2Set
 {
     public enum MatchMode
@@ -76,8 +81,6 @@ public final class Re2Set
     }
 
     /// Returns whether at least one pattern matches without allocating result storage.
-    ///
-    /// @throws RegexpMatchMemoryLimitException if matching exhausts the configured memory budget
     public boolean matchesAny(Slice text)
     {
         requireNonNull(text, "text is null");
@@ -86,6 +89,9 @@ public final class Re2Set
         }
 
         Dfa.ManyMatchResult result = Dfa.searchMany(program, text, null);
+        // The many-match DFA initializes only with room for what a reset restores (resetReserve in
+        // its initialization), so a set that built never exhausts it; reaching this means an
+        // internal invariant failed.
         if (result == Dfa.ManyMatchResult.RESOURCE_EXHAUSTED) {
             throw new RegexpMatchMemoryLimitException(compileInputs.maxMemory());
         }
@@ -93,9 +99,6 @@ public final class Re2Set
     }
 
     /// Returns the IDs of every matching pattern. The order is unspecified.
-    ///
-    /// @throws RegexpMatchMemoryLimitException if matching exhausts the configured memory budget;
-    ///         no partial result is returned
     public int[] matchingPatternIds(Slice text)
     {
         requireNonNull(text, "text is null");
@@ -105,6 +108,7 @@ public final class Re2Set
 
         SparseSet matches = new SparseSet(size);
         Dfa.ManyMatchResult result = Dfa.searchMany(program, text, matches);
+        // Unreachable in a set that built, as in matchesAny; no partial result is returned.
         if (result == Dfa.ManyMatchResult.RESOURCE_EXHAUSTED) {
             throw new RegexpMatchMemoryLimitException(compileInputs.maxMemory());
         }
@@ -247,8 +251,10 @@ public final class Re2Set
             catch (RegexpCompileMemoryLimitException e) {
                 throw Compiler.withRequiredBudget(e, options.maxMemory(), Compiler.requiredSetBudget(e, options.maxMemory(), regexp, matchMode == MatchMode.FIND));
             }
-            // The many-match DFA gets what the program leaves, and needs room to initialize. The
-            // completed program tells exactly how much.
+            // The many-match DFA gets what the program leaves, and needs room to initialize and to
+            // restore what a cache reset drops, so no search fails for memory. The completed
+            // program tells exactly how much.
+            program.markManyMatchResetReserveRequired();
             if (program.getCachedDfa(Dfa.DfaInstance.Kind.MANY_MATCH) == null) {
                 long requiredMaxMemory = Compiler.estimatedProgramMemory(program) + Dfa.DfaInstance.initializationMemory(program, Dfa.DfaInstance.Kind.MANY_MATCH);
                 throw new RegexpCompileMemoryLimitException(options.maxMemory(), requiredMaxMemory);
