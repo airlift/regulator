@@ -282,6 +282,16 @@ tables are Unicode 15.1 data; default groups now differ from upstream only where
 Unicode 18.0 assigned or reclassified code points, such as the scripts added
 since 15.1, including Garay, Jurchen, Proto_Cuneiform, and Seal.
 
+## RE2 Any-Byte Escape Option
+
+Upstream RE2 accepts `\C`, which matches any one byte, so in UTF-8 mode a
+non-empty match can start or end inside a multi-byte character. Regulator
+accepts it by default, as upstream does. Opt-in
+`Re2.Options.setAnyByteEscape(false)` rejects `\C` with `BAD_ESCAPE` in both
+UTF-8 and Latin-1 modes, for callers whose non-empty UTF-8 matches must keep
+whole characters. Only UTF-8 mode gains that guarantee: in Latin-1 mode every
+byte is a character, so `.` still matches one byte of a UTF-8 `é`.
+
 ## RE2 Never-Capture Option
 
 `Re2.Options.setNeverCapture(true)` makes every group non-capturing, named

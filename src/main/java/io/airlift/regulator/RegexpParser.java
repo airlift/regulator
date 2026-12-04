@@ -37,6 +37,7 @@ final class RegexpParser
     // RE2 syntax options outside the parse flags. They change only what the parser accepts and
     // how it resolves a name, so no parse node carries them.
     static final byte EXTENDED_UNICODE_PROPERTIES = 1;
+    static final byte NO_ANY_BYTE_ESCAPE = 1 << 1;
 
     private RegexpParser() {}
 
@@ -86,6 +87,7 @@ final class RegexpParser
         private final int end;
         private final CaseFolding caseFolding;
         private final boolean extendedUnicodeProperties;
+        private final boolean anyByteEscape;
         private int index;
 
         private int flags;
@@ -103,6 +105,7 @@ final class RegexpParser
             this.end = start + pattern.length();
             this.caseFolding = caseFolding;
             this.extendedUnicodeProperties = (syntaxOptions & EXTENDED_UNICODE_PROPERTIES) != 0;
+            this.anyByteEscape = (syntaxOptions & NO_ANY_BYTE_ESCAPE) == 0;
             this.index = start;
             this.flags = flags;
 
@@ -1086,7 +1089,7 @@ final class RegexpParser
                     yield Regexp.endText(flags);
                 }
                 case 'C' -> {
-                    if ((flags & Regexp.PERL_EXTENSIONS) == 0) {
+                    if ((flags & Regexp.PERL_EXTENSIONS) == 0 || !anyByteEscape) {
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
                     yield Regexp.anyByte(flags);
