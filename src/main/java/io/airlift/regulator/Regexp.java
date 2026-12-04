@@ -83,6 +83,9 @@ final class Regexp
     static final long RUST_WORD_HALF = 1L << 30;
     static final long EXTENDED_UNICODE_PROPERTIES = 1L << 31;
     static final long NO_ANY_BYTE = 1L << 32;
+    // RE2 search-behavior flags (applied at compile time, not passed to RegexpParser).
+    static final long UTF8_EMPTY_MATCH_BOUNDARIES = 1L << 33;
+    static final long NO_EMPTY_AFTER_MATCH = 1L << 34;
 
     // Composite flag groups and masks.
     static final long MATCH_NEWLINE = CLASS_NEWLINE | DOT_MATCHES_NEWLINE;

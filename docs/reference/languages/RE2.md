@@ -20,8 +20,9 @@ while (matcher.find()) {
 
 Use `pattern.find(input)` to check for a match, and `pattern.count(input)` to
 count non-overlapping matches. Counting includes empty matches and
-advances exactly as `matcher.find()` does: one UTF-8 code point after an empty
-match, or one byte in Latin-1 mode. These operations avoid retrieving captures
+advances as `matcher.find()` does: one UTF-8 code point after an empty
+match, or one byte in Latin-1 mode, honoring `setUtf8EmptyMatchBoundaries`
+and `setEmptyMatchAfterMatch` when configured. These operations avoid retrieving captures
 and can use more specialized paths than matcher iteration.
 `pattern.forEachMatch(input, consumer)` passes each match's boundaries, the
 ones `matcher.find()` finds, to a consumer; see
@@ -96,6 +97,20 @@ listed above, loose alias matching, and `name=value` / `name:value` /
 `setAnyByteEscape(false)` rejects RE2's `\C` single-byte escape in both UTF-8
 and Latin-1 modes, preventing non-empty matches from consuming raw bytes inside
 multi-byte UTF-8 characters.
+`setUtf8EmptyMatchBoundaries(true)` keeps zero-width matches in UTF-8 mode (such
+as `\B`) on UTF-8 character boundaries within the search context (the whole
+Slice for one-shot searches, or the matcher's logical region for
+`RegexpMatcher`), filtering mid-character empty matches after match selection
+(skipping them in unanchored searches and rejecting them in anchored searches).
+In UTF-8 encoding, pair with `setAnyByteEscape(false)` so no match on valid
+UTF-8 input within the search context can split a multi-byte character (with
+`\C` left enabled, a filtered empty alternative can shadow a `\C` alternative
+at the same non-boundary offset). `Re2Set` in `FIND` mode rejects this option
+in UTF-8 encoding, while `FilteredRe2` honors it during candidate verification.
+`setEmptyMatchAfterMatch(false)` skips an empty match at the end offset of the
+previous match in `RegexpMatcher.find()`, `count()`, and `forEachMatch()`,
+matching `replaceAll()`'s empty-match suppression while keeping each API's
+existing advancement on malformed UTF-8. `Re2Set` ignores this option.
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans

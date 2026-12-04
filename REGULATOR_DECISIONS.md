@@ -272,6 +272,29 @@ data; default groups now differ from upstream only where Unicode 18.0 assigned
 or reclassified code points, such as the scripts added since 15.1, including
 Garay, Jurchen, Proto_Cuneiform, and Seal.
 
+## RE2 UTF-8 Safety and Empty-Match Options
+
+Upstream RE2 allows `\C` single-byte escapes, allows zero-width assertions such
+as `\B` to match inside a multi-byte UTF-8 character, and emits a trailing
+empty match at the end of the previous match during repeated matching
+(`FindAndConsume` / `count` / `matcher.find`). Regulator preserves all three as
+defaults for upstream compatibility and provides three opt-in `Re2.Options` for
+callers that require valid-UTF-8 match boundaries or `replaceAll`-style
+empty-match suppression during iteration:
+
+- `setAnyByteEscape(false)` rejects `\C` with `BAD_ESCAPE` in both UTF-8 and
+  Latin-1 modes.
+- `setUtf8EmptyMatchBoundaries(true)` skips zero-width matches that would split
+  a valid multi-byte UTF-8 character within the search context in unanchored
+  searches and rejects them in anchored searches (`Re2Set` in `FIND` mode
+  rejects this option in UTF-8 encoding because its many-match DFA does not
+  filter match spans).
+- `setEmptyMatchAfterMatch(false)` skips an empty match at the end offset of
+  the previous match in `RegexpMatcher.find()`, `count()`, and
+  `forEachMatch()`, matching `replaceAll()`'s empty-match suppression while
+  keeping specialized `count()` paths unchanged when the pattern cannot match
+  empty.
+
 ## RE2 Never-Capture Option
 
 `Re2.Options.setNeverCapture(true)` makes every group non-capturing, named

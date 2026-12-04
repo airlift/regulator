@@ -317,7 +317,10 @@ search does not fit, the collection still builds without it.
 ## Decision flow per operation
 
 This section traces each public operation from its entry to the first route it
-runs and each fallback. RE2 and Java share these flows. Rust shares them with
+runs and each fallback. RE2 and Java share these flows, except that an RE2
+nullable UTF-8 pattern with `setUtf8EmptyMatchBoundaries(true)` overrides
+`Re2.find(Slice)` and `Re2.matchInto` to skip mid-character empty matches in
+unanchored searches and reject them in anchored searches. Rust shares them with
 two differences outside bytes mode. Its `findInto` and `findResult`, its ranged
 `find`, and a nullable pattern's full-`Slice` `find` run `RustRegexp.search`,
 which searches again one byte past an empty match that splits a character.
@@ -472,9 +475,11 @@ switches.
 ### RE2 replaceFirst, replaceAll, and extract
 
 `Re2.replaceFirst` and `Re2.extract` make one capture call through
-`CP.matchInto`. `Re2.replaceAll` checks the required literal near each next
-start with a back-off (`CP.nearRequiredLiteralScansInLoop`), and calls
-`matchInternal` through `CP.matchIntoAfterLoopCheck`. It uses no
+`Re2.matchInto` (`CP.matchInto`). `Re2.replaceAll` checks the required literal
+near each next start with a back-off (`CP.nearRequiredLiteralScansInLoop`), and
+calls `matchInternal` through `Re2.matchIntoForReplaceAll`
+(`CP.matchIntoAfterLoopCheck`, skipping mid-character empty matches when
+`setUtf8EmptyMatchBoundaries(true)` is active on a nullable UTF-8 pattern). It uses no
 `RegexpMatcher` and skips the shapes' `matchInto` span shortcuts, so an
 `EXACT_LITERAL` or `FIXED_WIDTH` pattern runs the ordinary engine for each
 match; `matchInternal` shortcuts still apply.
@@ -494,7 +499,7 @@ class overrides it:
 | `extractAll`, `split` | for a nonzero group, no matches when the checks before a matcher fail (`TrinoRegexp.captureSearchFailsBeforeMatcher`); else a matcher loop |
 | `replace` with a template | `TrinoReplacementPlan` (the template is cached); a group-zero matcher when no group is referenced, else a matcher keeping groups 1 through the highest referenced |
 | `replace` with a function | a matcher loop |
-| `matcher(source, n)` | the class's span matcher (literal alternation, literal set, fixed width, full-case-fold alternation) or the generated class's `CompiledScanMatcher`; a group-zero matcher for `n == 0`; a deferred matcher when the pattern keeps required bytes and a capture find runs the general search (`RM.captureFindRunsGeneralSearch`: no start-anchored scan plan or anchored submatch route, not Rust), built once a find passes its length and required-byte checks or a result accessor needs it (`TrinoRegexpMatcher.deferredEngine`); else `RegexpMatcher` |
+| `matcher(source, n)` | the class's span matcher (literal alternation, literal set, fixed width, full-case-fold alternation) or the generated class's `CompiledScanMatcher`; a group-zero matcher for `n == 0`; a deferred matcher when the pattern keeps required bytes and a capture find runs the general search (`RM.captureFindRunsGeneralSearch`: no start-anchored scan plan or anchored submatch route, not Rust, and no empty-match filter), built once a find passes its length and required-byte checks or a result accessor needs it (`TrinoRegexpMatcher.deferredEngine`); else `RegexpMatcher` |
 
 The span classes (literal alternation, literal set, dot-star literal, exact
 literal, fixed width, character class) answer `count`, `position`, `extract`,
@@ -676,7 +681,8 @@ zero serve only a matcher that keeps no groups beyond it:
 `RM.find` takes the first route that applies: the start-anchored scan plan,
 which answers only the first find; the span search (`RM.findSpanSearch`); the
 anchored submatch route for a capture matcher's first find of a whole input;
-`RM.findRust` for Rust; else `RM.findGeneral`. The anchored submatch route
+`RM.findRust` for Rust; `RM.findFilteredEmptyMatches` when an empty-match
+filter is active; else `RM.findGeneral`. The anchored submatch route
 (`CP.hasAnchoredSubmatchRoute`) needs one of the base classes `Re2`,
 `JavaRegexp`, `RustRegexp`, or `TrinoCompiledPattern`
 (`CP.isOrdinaryEngineClass`), and a start-anchored program that is one-pass

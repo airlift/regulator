@@ -57,8 +57,12 @@ public final class Re2Set
     }
 
     /// Creates a single-use builder. The supplied options are copied immediately. A set has no
-    /// literal prefix scan or scan plan, so it ignores the options' byte frequencies and
-    /// bytecode generation.
+    /// literal prefix scan, scan plan, or match iteration, so it ignores the options' byte
+    /// frequencies, bytecode generation, `emptyMatchAfterMatch`, and (outside UTF-8
+    /// [MatchMode#FIND]) `utf8EmptyMatchBoundaries`.
+    ///
+    /// @throws IllegalArgumentException if `matchMode` is [MatchMode#FIND] and `options` enables
+    ///         UTF-8 empty-match boundaries in UTF-8 encoding
     public static Builder builder(Re2.Options options, MatchMode matchMode)
     {
         return new Builder(options, matchMode);
@@ -176,10 +180,13 @@ public final class Re2Set
 
         private Builder(Re2.Options options, MatchMode matchMode)
         {
-            this.options = requireNonNull(options, "options is null")
-                    .copy()
-                    .setNeverCapture(true);
-            this.matchMode = requireNonNull(matchMode, "matchMode is null");
+            requireNonNull(options, "options is null");
+            requireNonNull(matchMode, "matchMode is null");
+            if (matchMode == MatchMode.FIND && options.utf8EmptyMatchBoundaries() && options.encoding() == Re2.Options.Encoding.UTF8) {
+                throw new IllegalArgumentException("Re2Set FIND mode does not support utf8EmptyMatchBoundaries");
+            }
+            this.options = options.copy().setNeverCapture(true);
+            this.matchMode = matchMode;
         }
 
         /// Adds a copied pattern and returns its stable pattern ID. If validation or parsing fails,

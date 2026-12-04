@@ -74,7 +74,11 @@ public final class RegexpMatcher
     // The pattern's start-anchored scan plan that find() can run directly. See
     // CompiledPattern.startAnchoredScanPlan.
     private final ScanPlan startAnchoredScanPlan;
+    private static final byte EMPTY_MATCH_FILTER_SKIP_AFTER_MATCH = 1;
+    private static final byte EMPTY_MATCH_FILTER_UTF8_BOUNDARIES = 2;
+
     private final boolean rustSearch;
+    private final byte emptyMatchFilter;
     private final boolean readsCarriageReturnBeforeRegion;
     // The fewest bytes a match spans, so findGeneral fails a find whose rest of the region is
     // shorter before any engine runs.
@@ -172,11 +176,28 @@ public final class RegexpMatcher
                 pattern.canUseGroupZeroForwardCursor(groups.length);
         this.startAnchoredScanPlan = this.singleByteMatcher == null ? pattern.startAnchoredScanPlan() : null;
         this.rustSearch = (pattern.flags() & Regexp.RUST_SEARCH) != 0;
+        this.emptyMatchFilter = emptyMatchFilter(pattern, latin1);
         this.readsCarriageReturnBeforeRegion = pattern.readsCarriageReturnBeforeRegion();
         this.minimumMatchLength = pattern.minimumMatchLength();
         this.maximumSpanLength = pattern.maximumSpanLength();
         this.longWindowRequiredLiteral = pattern.longWindowRequiredLiteral();
         reset(input);
+    }
+
+    private static byte emptyMatchFilter(CompiledPattern pattern, boolean latin1)
+    {
+        long flags = pattern.flags();
+        if ((flags & (Regexp.NO_EMPTY_AFTER_MATCH | Regexp.UTF8_EMPTY_MATCH_BOUNDARIES)) == 0 || !pattern.canMatchEmpty()) {
+            return 0;
+        }
+        byte filter = 0;
+        if ((flags & Regexp.NO_EMPTY_AFTER_MATCH) != 0) {
+            filter |= EMPTY_MATCH_FILTER_SKIP_AFTER_MATCH;
+        }
+        if (!latin1 && (flags & Regexp.UTF8_EMPTY_MATCH_BOUNDARIES) != 0) {
+            filter |= EMPTY_MATCH_FILTER_UTF8_BOUNDARIES;
+        }
+        return filter;
     }
 
     /// Checks the retained group count out of line so that the constructor stays small enough for
@@ -275,15 +296,22 @@ public final class RegexpMatcher
         if (rustSearch) {
             return findRust();
         }
+        if (emptyMatchFilter != 0) {
+            return findFilteredEmptyMatches();
+        }
         return findGeneral();
     }
 
     /// Whether [#find()] of a matcher of `pattern` that retains capturing groups, over the
     /// whole of its input, goes straight to [#findGeneral]: such a matcher has no span search,
-    /// and `pattern` has no start-anchored scan plan, anchored submatch route, or Rust search.
+    /// and `pattern` has no start-anchored scan plan, anchored submatch route, Rust search, or
+    /// empty-match filter.
     static boolean captureFindRunsGeneralSearch(CompiledPattern pattern)
     {
-        return pattern.startAnchoredScanPlan() == null && !pattern.hasAnchoredSubmatchRoute() && (pattern.flags() & Regexp.RUST_SEARCH) == 0;
+        return pattern.startAnchoredScanPlan() == null &&
+                !pattern.hasAnchoredSubmatchRoute() &&
+                (pattern.flags() & Regexp.RUST_SEARCH) == 0 &&
+                emptyMatchFilter(pattern, (pattern.flags() & Regexp.LATIN1) != 0) == 0;
     }
 
     /// Whether the first [#findGeneral] since reset over all of `input` fails on the checks it
@@ -373,7 +401,10 @@ public final class RegexpMatcher
     private boolean findAnchoredSubmatch()
     {
         if (nextFindStart != 0 || groups.length == 2 || isPartialRegion()) {
-            return rustSearch ? findRust() : findGeneral();
+            if (rustSearch) {
+                return findRust();
+            }
+            return emptyMatchFilter != 0 ? findFilteredEmptyMatches() : findGeneral();
         }
         if (!pattern.matchAnchoredSubmatch(input, groups, this)) {
             return failFind();
@@ -397,12 +428,45 @@ public final class RegexpMatcher
         return false;
     }
 
+    /// Filters RE2 empty matches when UTF-8 empty-match boundaries or empty-match-after-match
+    /// suppression is enabled, preserving RE2's region assertion context and retry position.
+    private boolean findFilteredEmptyMatches()
+    {
+        int savedRetryStart = retryStart;
+        boolean skipEmptyAfterMatch = (emptyMatchFilter & EMPTY_MATCH_FILTER_SKIP_AFTER_MATCH) != 0;
+        boolean utf8EmptyMatchBoundaries = (emptyMatchFilter & EMPTY_MATCH_FILTER_UTF8_BOUNDARIES) != 0;
+        while (findGeneral()) {
+            int matchStart = groups[0];
+            int matchEnd = groups[1];
+            if (matchStart != matchEnd) {
+                previousMatchEnd = matchEnd;
+                return true;
+            }
+            if (skipEmptyAfterMatch && matchEnd == previousMatchEnd) {
+                continue;
+            }
+            if (utf8EmptyMatchBoundaries && !Utf8.isCharacterBoundary(input, regionStart, regionEnd, regionStart + matchEnd)) {
+                continue;
+            }
+            previousMatchEnd = matchEnd;
+            return true;
+        }
+        retryStart = savedRetryStart;
+        if (nextFindStart <= regionLength()) {
+            nextFindStart = savedRetryStart;
+        }
+        return false;
+    }
+
     /// Hands a span search's find to the program, creating the candidate cursor on the first such
     /// find. It is out of line so that [#findSpanSearch] stays small enough for C2 to inline.
     private boolean findOnProgramFromSpanSearch()
     {
         createLongSearchCandidateStartCursor();
-        return rustSearch ? findRust() : findGeneral();
+        if (rustSearch) {
+            return findRust();
+        }
+        return emptyMatchFilter != 0 ? findFilteredEmptyMatches() : findGeneral();
     }
 
     /// Creates the candidate cursor the first time a span search hands a find to the program:
@@ -861,6 +925,7 @@ public final class RegexpMatcher
             return false;
         }
         setMatchAndAdvance(groups[0], groups[1]);
+        previousMatchEnd = groups[1];
         return true;
     }
 
