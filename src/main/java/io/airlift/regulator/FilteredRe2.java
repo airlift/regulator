@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
@@ -33,8 +34,11 @@ import static java.util.Objects.requireNonNull;
 /// canonicalized input returned by [#canonicalizeText(Slice)] for the byte strings in [#atoms()],
 /// then supplies the IDs of the atoms found in the input. Either way, the prefilter rejects
 /// impossible patterns before the remaining candidates are verified by RE2. When the atom search
-/// exceeds the budget set by [Builder#setAtomSearchMaxMemory(long)], the collection builds without
-/// it, and only the methods taking found atom IDs match.
+/// with its many-match DFA exceeds the budget set by [Builder#setAtomSearchMaxMemory(long)], the
+/// collection keeps its program alone, within the same budget, and searches it with the NFA, which
+/// finds the same atoms more slowly. When even the program exceeds the budget or the compiler's
+/// instruction limit, the collection builds without an atom search, and only the methods taking
+/// found atom IDs match.
 public final class FilteredRe2
 {
     /// A pattern ID and the match that pattern finds.
@@ -58,14 +62,17 @@ public final class FilteredRe2
     private final List<Slice> atoms;
     private final Re2.Options.Encoding encoding;
     private final long atomSearchMaxMemory;
-    // A FIND set whose member ID is each atom's index in atoms, or null when there are no atoms or
-    // the set exceeded atomSearchMaxMemory. Null with atoms means the methods that search the atoms
-    // themselves cannot run.
+    // A FIND set whose member ID is each atom's index in atoms, searched with the NFA alone when
+    // the set with its many-match DFA exceeds atomSearchMaxMemory but its program does not, or null
+    // when there are no atoms or the program exceeds atomSearchMaxMemory or the compiler's
+    // instruction limit. Null with atoms means the methods that search the atoms themselves cannot
+    // run.
     private final Re2Set atomSearch;
-    // The lower bound on the budget an atom search that exceeded atomSearchMaxMemory needs, as its
-    // compile proved it; ATOM_SEARCH_FITS_NO_BUDGET when its program exceeds the compiler's
-    // instruction limit, which no budget lifts; or 0 when no bound is known or the atom search was
-    // built. Only the number is kept: the failed compile's exception can hold compiler state.
+    // The lower bound on the budget the atom search with its many-match DFA needs, as the set
+    // reported it for its missing DFA or the failed set build proved it for a rejected program;
+    // ATOM_SEARCH_FITS_NO_BUDGET when its program exceeds the compiler's instruction limit, which
+    // no budget lifts; or 0 when no bound is known or the DFA was built. Only the number is kept:
+    // the failed build's exception can hold compiler state.
     private final long atomSearchRequiredMaxMemory;
     // The hash of the minimum atom length, the atom search budget, and the patterns, which decide
     // equality, computed when the collection compiles.
@@ -164,6 +171,19 @@ public final class FilteredRe2
             size += atom.getRetainedSize();
         }
         return size;
+    }
+
+    /// Returns a lower bound on the budget a rebuilt collection needs for its atom search's
+    /// many-match DFA, exact when the atom search's program fit and only the DFA did not, for a
+    /// collection whose atom search did not fit [Builder#setAtomSearchMaxMemory(long)] with its
+    /// DFA. Such a collection searches the atoms with the NFA alone, or, when even the program did
+    /// not fit, has no atom search; in that case the figure counts the program alone, as
+    /// [RegexpCompileMemoryLimitException#requiredMaxMemoryBytes()] describes. It is empty when the
+    /// atom search was built with its DFA, when there are no atoms, and when no figure is known, as
+    /// for an atom search past the compiler's instruction limit, which no budget lifts.
+    public OptionalLong atomSearchRequiredMaxMemoryBytes()
+    {
+        return atomSearchRequiredMaxMemory > 0 ? OptionalLong.of(atomSearchRequiredMaxMemory) : OptionalLong.empty();
     }
 
     /// Returns the encoding shared by every pattern in this collection.
@@ -279,7 +299,8 @@ public final class FilteredRe2
     /// candidates the prefilter accepts are verified against `text` itself, as
     /// [#matchingPatternIds(Slice,int\[\])] verifies them.
     ///
-    /// @throws IllegalStateException if the collection's atom search exceeded its budget
+    /// @throws IllegalStateException if even the atom search's program exceeded its budget or the
+    ///         compiler's instruction limit, so the collection has none
     public int[] matchingPatternIds(Slice text)
     {
         return matchingPatternIds(text, matchedAtomIds(text));
@@ -292,7 +313,8 @@ public final class FilteredRe2
     /// candidates the prefilter accepts are searched in `text` itself, each once; the winner's
     /// [Re2#findResult(Slice)] is the returned match.
     ///
-    /// @throws IllegalStateException if the collection's atom search exceeded its budget
+    /// @throws IllegalStateException if even the atom search's program exceeded its budget or the
+    ///         compiler's instruction limit, so the collection has none
     public PatternMatch firstMatchResult(Slice text)
     {
         for (int patternId : potentialPatternIds(matchedAtomIds(text))) {
@@ -323,7 +345,8 @@ public final class FilteredRe2
         return atomSearch.matchingPatternIds(canonicalizeText(text));
     }
 
-    // The atom search, or null when there are no atoms or it exceeded its budget.
+    // The atom search, or null when there are no atoms or its program exceeds its budget or the
+    // compiler's instruction limit.
     Re2Set atomSearchForDiagnostics()
     {
         return atomSearch;
@@ -409,11 +432,16 @@ public final class FilteredRe2
         /// Sets the positive compilation and DFA-cache memory budget, in bytes, of the atom search
         /// that [FilteredRe2#matchingPatternIds(Slice)] and [FilteredRe2#firstMatchResult(Slice)]
         /// run. The default is [Re2.Options#DEFAULT_MAX_MEMORY], a pattern's default budget. When
-        /// the atom search exceeds this budget, the collection still builds without it, and the
-        /// methods taking found atom IDs still work, but [FilteredRe2#matchingPatternIds(Slice)]
-        /// and [FilteredRe2#firstMatchResult(Slice)] throw [IllegalStateException]. Rebuilding
-        /// the collection with a larger budget repairs that, unless the atom search exceeds the
-        /// compiler's instruction limit, which no budget lifts.
+        /// the atom search with its many-match DFA exceeds this budget, the collection drops the
+        /// DFA and keeps the atom search's program alone, within the same budget, searched with
+        /// the NFA: it finds the same atoms, more slowly. When even the program exceeds this
+        /// budget or the compiler's instruction limit, the collection builds without an atom
+        /// search, and the methods taking found atom IDs still work, but
+        /// [FilteredRe2#matchingPatternIds(Slice)] and [FilteredRe2#firstMatchResult(Slice)] throw
+        /// [IllegalStateException], naming the budget needed, when one is known. Whether the
+        /// collection fell back to the NFA or has no atom search,
+        /// [FilteredRe2#atomSearchRequiredMaxMemoryBytes()] reports a lower bound on the budget a
+        /// rebuild needs for the atom search's DFA, when one is known.
         public Builder setAtomSearchMaxMemory(long bytes)
         {
             requireNotBuilt();
@@ -425,11 +453,12 @@ public final class FilteredRe2
         }
 
         /// Compiles an immutable collection, with the atom search over its atoms, and invalidates
-        /// this builder. When the atom search exceeds the budget set by
-        /// [#setAtomSearchMaxMemory(long)], the collection builds without it: the methods taking
-        /// found atom IDs still work, and the methods that search the atoms themselves throw
-        /// [IllegalStateException]. Rebuilding the collection with a larger budget repairs that,
-        /// unless the atom search exceeds the compiler's instruction limit, which no budget lifts.
+        /// this builder. When the atom search with its many-match DFA exceeds the budget set by
+        /// [#setAtomSearchMaxMemory(long)], the collection keeps the atom search's program alone,
+        /// searched with the NFA, if it fits that budget and the compiler's instruction limit, and
+        /// otherwise builds without an atom search: the methods taking found atom IDs still work,
+        /// and the methods that search the atoms themselves throw [IllegalStateException].
+        /// [#setAtomSearchMaxMemory(long)] describes both outcomes.
         public FilteredRe2 build()
         {
             requireNotBuilt();
@@ -438,22 +467,29 @@ public final class FilteredRe2
             List<Slice> atoms = prefilterTreeBuilder.atoms();
             Re2.Options.Encoding collectionEncoding =
                     encoding == null ? Re2.Options.Encoding.UTF8 : encoding;
+            // A set whose program fits its budget and whose DFA does not is searched with the NFA,
+            // which needs no DFA beside the program, and reports the budget its DFA needs.
             Re2Set atomSearch = null;
             long atomSearchRequiredMaxMemory = 0;
             try {
                 atomSearch = buildAtomSearch(atoms, collectionEncoding);
+                if (atomSearch != null) {
+                    atomSearchRequiredMaxMemory = atomSearch.dfaRequiredMaxMemory();
+                }
             }
             catch (RegexpCompileMemoryLimitException e) {
-                // The methods taking found atom IDs need no atom search, so the collection builds
+                // The program does not fit the budget or the compiler's instruction limit. The
+                // methods taking found atom IDs need no atom search, so the collection builds
                 // without it. Any other compile failure of quoted atoms is a bug, and propagates.
                 atomSearchRequiredMaxMemory = e.fitsNoBudget() ? ATOM_SEARCH_FITS_NO_BUDGET : e.requiredMaxMemoryBytes().orElse(0);
             }
             return new FilteredRe2(minimumAtomLength, patterns, prefilterTree, atoms, collectionEncoding, atomSearchMaxMemory, atomSearch, atomSearchRequiredMaxMemory);
         }
 
-        // A FIND set with each atom, quoted, as the member whose ID is the atom's index. The
-        // atoms are canonical bytes matched literally: a Latin-1 set reads each byte as one
-        // character, and a UTF-8 atom holds only whole code points, which a UTF-8 set reads as
+        // A FIND set with each atom, quoted, as the member whose ID is the atom's index, searched
+        // with the NFA alone when its many-match DFA does not fit, or null when there are no
+        // atoms. The atoms are canonical bytes matched literally: a Latin-1 set reads each byte as
+        // one character, and a UTF-8 atom holds only whole code points, which a UTF-8 set reads as
         // their bytes.
         private Re2Set buildAtomSearch(List<Slice> atoms, Re2.Options.Encoding collectionEncoding)
         {
@@ -465,7 +501,7 @@ public final class FilteredRe2
             for (Slice atom : atoms) {
                 builder.add(Re2.quote(atom));
             }
-            return builder.build();
+            return builder.buildFallingBackToNfa();
         }
 
         private void requireNotBuilt()

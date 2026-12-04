@@ -310,10 +310,18 @@ builds no program.
 `FilteredRe2.Builder.add` compiles each pattern as its own `Re2` with its own
 budget and builds its prefilter (`Prefilter.fromRegexp`). `build` compiles the
 `PrefilterTree`, which keeps atoms of at least the minimum atom length (3 by
-default), and builds the atom search: an `Re2Set` in `FIND` mode over the
-quoted atoms, with its own budget
-(`FilteredRe2.Builder.setAtomSearchMaxMemory`, 24 MiB by default). If the atom
-search does not fit, the collection still builds without it.
+default), and builds the atom search: an `Re2Set` in `FIND` mode over the quoted
+atoms, with its own budget (`FilteredRe2.Builder.setAtomSearchMaxMemory`, 24 MiB
+by default), built by `Re2Set.Builder.buildFallingBackToNfa`. That compiles the
+set program once, as `build` does, and if the program fits the budget but its
+many-match DFA does not, keeps the program alone, with no many-match DFA, within
+the same budget, as an NFA-only atom search. The program charge covers the NFA
+tables, which it builds during compilation rather than at the first search, and
+the set records the budget its DFA needs. If the program does not fit the
+budget, or exceeds the compiler's instruction limit, the collection builds
+without an atom search. Either way, the collection keeps the required budget the
+set build reported, for `FilteredRe2.atomSearchRequiredMaxMemoryBytes` and,
+without an atom search, for its exception.
 
 ## Decision flow per operation
 
@@ -549,8 +557,9 @@ as constants.
 
 ### Re2Set and FilteredRe2 matching
 
-`Re2Set.matchesAny` and `Re2Set.matchingPatternIds` run only the
-[many-match DFA](#many-match-dfa); there is no NFA, scan, or prefix route.
+`Re2Set.matchesAny` and `Re2Set.matchingPatternIds` on a set
+`Re2Set.Builder.build` built run only the [many-match DFA](#many-match-dfa);
+there is no scan or prefix route, and no NFA fallback during a search.
 `matchesAny` runs the generic DFA search loop (`Dfa.searchMany` with no match
 set, which calls `Dfa.search` in `MANY_MATCH` mode), and `matchingPatternIds`
 runs its own loop (`Dfa.searchMany` with a match set). As in upstream RE2, both
@@ -565,11 +574,23 @@ compute the next transition, or the start state unallocatable, has hit a failed
 internal invariant and throws `RegexpMatchMemoryLimitException` with no partial
 result.
 
+An NFA-only set, which `Re2Set.Builder.buildFallingBackToNfa` builds for a
+`FilteredRe2` atom search whose many-match DFA does not fit its budget, runs
+`Nfa.searchMany` instead: a Pike simulation of the set program that records
+every match instruction it reaches and reports the IDs the many-match DFA would.
+It goes on until the text ends or no thread is left, with no bail, except that
+`matchesAny` returns at the first match. The program's start holds every member,
+which the search re-enters at each text byte, so its work per byte grows with
+the member count. Its thread queues, sized to the program, which the budget
+bounds, are allocated for each search, as an ordinary NFA search without a
+workspace allocates them.
+
 `FilteredRe2` methods that take atom IDs use the caller's; `matchingPatternIds`
-and `firstMatchResult` with only the text run the atom search on the text
-after case canonicalization, and throw `IllegalStateException` when the
-collection has atoms but its atom search was not built. A collection with no
-atoms has no atom search and goes straight to the candidates.
+and `firstMatchResult` with only the text run the atom search on the text after
+case canonicalization, and throw `IllegalStateException` when the collection has
+atoms but no atom search, because even its program exceeds the atom search
+budget or the compiler's instruction limit. A collection with no atoms has no
+atom search and goes straight to the candidates.
 
 `PrefilterTree.regexpMatches` returns only the patterns with no kept prefilter
 when no atom matched or the collection has no atoms, adds the matched atoms'
@@ -1009,8 +1030,10 @@ the program and text position.
 
 RE2's NFA simulation (`Nfa`), the last resort, which can always answer.
 `Nfa.searchGroupZero` serves group-zero searches; `Nfa.search` serves capture
-and boolean searches; and `Nfa.searchTagged` serves the tagged alternation
-program. Its capture passes are planned at compile time within the forward
+and boolean searches; `Nfa.searchTagged` serves the tagged alternation
+program; and `Nfa.searchMany` serves an NFA-only set
+([Re2Set and FilteredRe2 matching](#re2set-and-filteredre2-matching)). Its
+capture passes are planned at compile time within the forward
 share (`Nfa.planCaptureSearches`): one pass when its slots fit, otherwise
 bounded passes, and compilation fails if even four-slot passes do not fit.
 [OnePass, BitState, and NFA](OPTIMIZATION_CATALOG.md#onepass-bitstate-and-nfa),

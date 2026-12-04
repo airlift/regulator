@@ -489,6 +489,24 @@ final class Nfa
         }
     }
 
+    /// Adds to `matches` the ID of every member of `prog`, a program [Compiler#compileSet]
+    /// compiled, that matches `text`, and returns whether any matched: the IDs the many-match DFA's
+    /// [Dfa#searchMany] reports for the same program and text. With `matches` null, it returns at
+    /// the first match, as that search does without a match set. Like that search, it never gives
+    /// up early: it goes on until the text ends or no thread is left. It ignores the program's
+    /// anchor flags, which describe DFA set execution: it starts only at the beginning of `text`,
+    /// and an unanchored set's program begins with its own loop. Its working memory is allocated
+    /// for each search, as an ordinary search without a [Workspace] allocates it.
+    static boolean searchMany(Prog prog, Slice text, SparseSet matches)
+    {
+        requireNonNull(prog, "prog is null");
+        requireNonNull(text, "text is null");
+        if (prog.start() == 0) {
+            return false;
+        }
+        return new ManyMatchNfaImpl(prog, text, matches).search();
+    }
+
     /// Anchored full match (equivalent to RE2 `ANCHOR_BOTH`): the regexp must match
     /// starting at the beginning of `text` and ending at the end of `text`.
     public static boolean fullMatch(Prog prog, Slice text)
@@ -1233,6 +1251,174 @@ final class Nfa
                 flags &= ~EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
             }
             return flags;
+        }
+    }
+
+    // A Pike simulation that records every match instruction it reaches rather than the leftmost
+    // match. It walks each list as NoSubmatchNfaImpl does, with the same byte-range hints, so only
+    // the byte ranges that match the next byte carry a thread in a queue, and it follows an
+    // ALT_MATCH into its list, as the many-match DFA does, rather than taking the match it
+    // promises.
+    private static final class ManyMatchNfaImpl
+    {
+        // InstOp ordinals encoded as literals so they can be used in switch labels.
+        private static final byte OP_ALT = 0;
+        private static final byte OP_ALT_MATCH = 1;
+        private static final byte OP_BYTE_RANGE = 2;
+        private static final byte OP_CAPTURE = 3;
+        private static final byte OP_EMPTY_WIDTH = 4;
+        private static final byte OP_MATCH = 5;
+        private static final byte OP_NOP = 6;
+        private static final byte OP_FAIL = 7;
+
+        private final Prog prog;
+        private final byte[] bytes;
+        private final int textBegin;
+        private final int textEnd;
+        // Null when the search stops at the first match.
+        private final SparseSet matches;
+
+        private final byte[] op;
+        private final int[] out;
+        private final int[] out1;
+        private final int[] hint;
+        private final int[] lo;
+        private final int[] hi;
+        private final int[] empty;
+        private final int[] outLast;
+        private final boolean[] foldCase;
+        private final int[] addIdStack;
+
+        private boolean matched;
+
+        private ManyMatchNfaImpl(Prog prog, Slice text, SparseSet matches)
+        {
+            this.prog = prog;
+            this.bytes = text.byteArray();
+            this.textBegin = text.byteArrayOffset();
+            this.textEnd = textBegin + text.length();
+            this.matches = matches;
+
+            Prog.NoSubmatchTables tables = prog.getOrCreateNoSubmatchTables();
+            this.op = tables.op();
+            this.out = tables.out();
+            this.out1 = tables.out1();
+            this.hint = tables.hint();
+            this.lo = tables.lo();
+            this.hi = tables.hi();
+            this.empty = tables.empty();
+            this.outLast = tables.outLast();
+            this.foldCase = tables.foldCase();
+            this.addIdStack = new int[tables.addStackSize()];
+        }
+
+        private boolean search()
+        {
+            int programSize = op.length;
+            NfaThreadQueue runQueue = new NfaThreadQueue(programSize);
+            NfaThreadQueue nextQueue = new NfaThreadQueue(programSize);
+            if (addToThreadq(runQueue, prog.start(), textBegin)) {
+                return true;
+            }
+            for (int position = textBegin; position < textEnd && !runQueue.isEmpty(); position++) {
+                // Every entry with a thread is a byte range that matches the byte at position.
+                for (int index = 0; index < runQueue.size(); index++) {
+                    if (runQueue.denseThreadAt(index) != 0 && addToThreadq(nextQueue, out[runQueue.denseIdAt(index)], position + 1)) {
+                        return true;
+                    }
+                }
+                NfaThreadQueue temporary = runQueue;
+                runQueue = nextQueue;
+                nextQueue = temporary;
+                nextQueue.clear();
+            }
+            return matched;
+        }
+
+        // Adds the threads that id0 reaches at position and records the matches it reaches there.
+        // Returns whether the search stops, at its first match when it keeps no match set.
+        @SuppressFBWarnings(value = "SF_SWITCH_NO_DEFAULT", justification = "The switch exhaustively handles encoded instruction opcodes")
+        private boolean addToThreadq(NfaThreadQueue queue, int id0, int position)
+        {
+            if (id0 == 0) {
+                return false;
+            }
+            int c = position < textEnd ? bytes[position] & 0xFF : -1;
+            int emptyFlags = Integer.MIN_VALUE;
+            int stackPointer = 0;
+            pushAddState(id0, stackPointer++);
+            while (stackPointer > 0) {
+                int id = addIdStack[--stackPointer];
+                while (id != 0) {
+                    int queuePosition = queue.markVisitedIfAbsent(id);
+                    if (queuePosition < 0) {
+                        break;
+                    }
+                    int outLastValue = outLast[id];
+                    boolean last = (outLastValue & 1) != 0;
+                    switch (op[id]) {
+                        case OP_FAIL -> id = 0;
+                        case OP_ALT_MATCH -> id = last ? 0 : id + 1;
+                        case OP_NOP, OP_CAPTURE -> {
+                            if (!last) {
+                                pushAddState(id + 1, stackPointer++);
+                            }
+                            id = outLastValue >>> 1;
+                        }
+                        case OP_BYTE_RANGE -> {
+                            if (!matchesByteRange(id, c)) {
+                                id = last ? 0 : id + 1;
+                                break;
+                            }
+                            queue.setThreadAtPos(queuePosition, 1);
+                            int nextHint = hint[id];
+                            id = nextHint == 0 ? 0 : id + nextHint;
+                        }
+                        case OP_MATCH -> {
+                            matched = true;
+                            if (matches == null) {
+                                return true;
+                            }
+                            matches.insert(Prog.instMatchId(prog.word(id)));
+                            id = last ? 0 : id + 1;
+                        }
+                        case OP_EMPTY_WIDTH -> {
+                            if (!last) {
+                                pushAddState(id + 1, stackPointer++);
+                            }
+                            if (emptyFlags == Integer.MIN_VALUE) {
+                                emptyFlags = EmptyOp.contextFlags(bytes, textBegin, textEnd, position, prog.textDependentAssertions());
+                            }
+                            id = (empty[id] & ~emptyFlags) == 0 ? outLastValue >>> 1 : 0;
+                        }
+                        case OP_ALT -> {
+                            pushAddState(out1[id], stackPointer++);
+                            id = out[id];
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private boolean matchesByteRange(int id, int c)
+        {
+            if (c < 0) {
+                return false;
+            }
+            int b = c;
+            if (foldCase[id] && 'A' <= b && b <= 'Z') {
+                b += 'a' - 'A';
+            }
+            return lo[id] <= b && b <= hi[id];
+        }
+
+        private void pushAddState(int id, int pos)
+        {
+            if (pos >= addIdStack.length) {
+                throw new IllegalStateException("AddToThreadq stack overflow (pos=" + pos + " capacity=" + addIdStack.length + ")");
+            }
+            addIdStack[pos] = id;
         }
     }
 
