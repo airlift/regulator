@@ -129,7 +129,7 @@ exclude it.
 
 | # | Route | Admitted when | Rule |
 |---|---|---|---|
-| 1 | [Compact class counter](#class-run-counter) | Not longest-match; a large Unicode class repeat, or a class-run alternation with captures (`CP.compactRouteRegexp`, `BoundedCharacterClassCounter.analyzeCompactRoute`); counter plus a placeholder program within the forward share. Returns at once with shape `CLASS_RUN` | fits |
+| 1 | [Compact class counter](#class-run-counter) | Not longest-match; a large Unicode class repeat, a pattern that is one group around such a repeat, or a class-run alternation with captures (`CP.compactRouteRegexp`, `BoundedCharacterClassCounter.analyzeCompactRoute`); counter plus a placeholder program within the forward share. Returns at once with shape `CLASS_RUN` | fits |
 | 2 | [Required prefix](#required-prefix) | The pattern is a concatenation of one or more start-of-text anchors followed directly by a literal (`Regexp.requiredPrefix`); a multiline `^` or a capture before the literal gives none, and a Trino full-case-fold literal qualifies only if its folds stay within ASCII | — |
 | 3 | Forward program | Always, from the suffix after any required prefix (`Compiler.compileNormalized`); prefix acceleration and the folded prefix run are configured on it, and the required prefix stays on the pattern (`CP.requiredPrefix`) | throws if it does not fit |
 | 4 | Final-line OnePass tables released | The program is one-pass only because of a Java or Trino final-line end; restored later if they yield | — |
@@ -676,7 +676,7 @@ zero serve only a matcher that keeps no groups beyond it:
 |---|---|
 | [Single-byte table](#single-byte-table-and-byte-run) | Group zero; the pattern has one |
 | Span search | Group zero; `CP.groupZeroSpanSearch` (a `GroupZeroSpanSearch`): none with a single-byte table or class counter; else the first of the exact literal, literal alternation, literal set, dot-star literal, and fixed width |
-| [Class counter](#class-run-counter) | `CP.classMatchCounter`, for group zero or a matcher that keeps the groups of a class-run alternation |
+| [Class counter](#class-run-counter) | `CP.classMatchCounter`, for group zero or a matcher that keeps the groups of a class-run alternation or of a pattern that is one group around a run |
 | [Candidate start cursor](#candidate-start-cursor) | Group zero; none of the three above, and `CP.createCandidateStartCursor` builds one |
 | [Group-zero forward cursor](#group-zero-forward-cursor) | No class counter, and the matcher keeps only group zero or the pattern has a tagged alternation program; built on first use |
 | Start-anchored [scan plan](#scan-plans) | Any matcher; no single-byte table and the plan is start-anchored |
@@ -1337,9 +1337,11 @@ one, else the DFA. A group-zero matcher uses the table with fewer than
 One pass over runs of a character class, cut by the repeat bounds
 (`BoundedCharacterClassCounter`).
 
-- **Compact route:** a large Unicode class repeat, or a class-run alternation
-  with captures (`ClassRunAlternationCaptures`, which writes the groups from
-  the run length), compiles with no real program and takes `CLASS_RUN`.
+- **Compact route:** a large Unicode class repeat, a pattern that is one group
+  around such a repeat, or a class-run alternation with captures
+  (`ClassRunAlternationCaptures`, which writes an alternation's groups from the
+  run length and copies group zero into the one group), compiles with no real
+  program and takes `CLASS_RUN`.
 - **Matcher route:** a single large Unicode class or a greedy class repeat
   with no captures; serves group-zero matcher finds and counts.
 - **Count route:** built on first use from the class repeat when neither is

@@ -156,11 +156,13 @@ The crate rejects a pattern whose compiled program exceeds its 10 MiB
 `size_limit`, such as `\w{1000}`. Regulator does not reproduce that estimate.
 It accepts such a pattern unless compiling it exceeds `maxMemory`, which throws
 `RegexpCompileMemoryLimitException` rather than a parse error. A pattern the
-crate refuses as too large has no crate result to differ from. Regulator can
-also reject a pattern the crate accepts: at the default `maxMemory`, it
-rejects `\w{n}x` for n from 124, which needs just over 24 MiB, to 209, the
-longest the crate accepts, which needs about 41 MiB, and `(?:\w+\s){122}`,
-which also needs just over 24 MiB.
+crate refuses as too large has no crate result to differ from. A long run of
+one large class, such as `\w{1000}`, compiles to a class counter of about
+116 KB in place of a program, and so does a pattern that is one group around
+such a run, `(\w{1000})`. Regulator can also reject a pattern the crate
+accepts: at the default `maxMemory`, it rejects `\w{n}x` for n from 124, which
+needs just over 24 MiB, to 209, the longest the crate accepts, which needs about
+41 MiB, and `(?:\w+\s){122}`, which also needs just over 24 MiB.
 
 Repetition counts above 1,000 are accepted, as in the crate, and so are nested
 counts whose product exceeds 1,000. As in every language, the budget counts a

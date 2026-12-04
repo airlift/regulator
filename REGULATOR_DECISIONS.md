@@ -4782,45 +4782,54 @@ on r9g and 0.47 to 0.49 on r8i.
 
 Two counters are instead built at compile time and charged against the pattern's
 memory budget. The compact counter serves a large Unicode class repeated many
-times, or repeated without a fixed count, and an
-[alternation of groups around runs of such a class](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures),
-whose captures its count decides; it is charged against the forward budget, and
-a budget too small for it compiles the pattern's program instead, as for any
-other pattern. Compact count and boolean find can use it. A compact pattern
-once also kept a count DFA for sparse counts of 1 MiB or more; it was removed,
-since it bought only synthetic Greek code-point counts, which take 2.0 times as
-long without it on Graviton and 1.5 times on Intel. The matcher counter
-serves a pattern that is one large Unicode class, such as `\pL` or `\p{Greek}`,
-or a greedy repeat of any class with a minimum of at least one, such as `\w+` or
+times or without a fixed count, a pattern that is one group around such a
+repeat, and an [alternation of groups around runs of such a
+class](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures).
+The counter decides the captures of the last two: one group spans the match, and
+an alternation's group comes from the run's member count. A grouped run thereby
+gives up the DFA its program builds at 96 MiB: no-match `(\w{200})` over English
+text takes 3.0 times as long on the counter as on that DFA on Graviton and 3.7
+times on Intel, because the counter reads each word run to its end before
+rejecting it as too short, where the DFA takes one table step per byte. Plain
+`\w{200}` already runs this way, and the program at 48 MiB, with no DFA, takes
+40 to 46 times as long as the counter. It is charged against the forward budget,
+and a budget too small for it compiles the pattern's program instead, as for any
+other pattern. Compact count and boolean find can use it. A compact pattern once
+also kept a count DFA for sparse counts of 1 MiB or more; it was removed, since
+it bought only synthetic Greek code-point counts, which take 2.0 times as long
+without it on Graviton and 1.5 times on Intel. The matcher counter serves a
+pattern that is one large Unicode class, such as `\pL` or `\p{Greek}`, or a
+greedy repeat of any class with a minimum of at least one, such as `\w+` or
 `[0-9]{2,3}`, except a repeat that RE2 or Trino case-folds; Java and Rust fold a
 class while parsing it, so theirs stay eligible. A pattern with a capture keeps
-the DFA, as on the compact route, where only the class-run alternation decides
-captures. The matcher counter is charged against the DFA budget before any DFA
-can snapshot it, and a budget too small for it keeps the DFA. Both counters find
-group-zero matches for a matcher, which would otherwise restart the DFA at every
-match; the matcher counter cuts each run at the repeat's maximum, which gives
-the leftmost-first matches, and a repeat compiled for longest match keeps the
-DFA. Count keeps its counting algorithm and reuses the matcher counter when one
-is retained for a class repeat, or for a single member as below; boolean find
-keeps its separate route. Planes 4 through 13 hold no characters, so only a
-Unicode class with members at or past U+40000 before its tail, such as `\p{Mn}`
-or Unicode `\w`, needs a bitset past them; such a class keeps the DFA on the
-matcher route rather than retain up to 136 KiB. A class with a tail stays
-eligible when the range before its tail ends below U+40000, since its bitset
-ends at that range, as for `\PL`, Rust's `\D`, or a class of every non-ASCII
-character. A counter's span search skips bytes that cannot begin a member before
-decoding, with one table load per byte or, for a sparse class, a vector scan
-after a short scalar prefix. A Latin-1 or byte-mode class, or a UTF-8 class of
-only ASCII members, marks exactly its members as start bytes, so the search
-reads its run on that table, one load per byte, cut at the repeat's maximum. In
-an unbounded repeat of a UTF-8 class of every character, such as `(?s:.)+`, only
-a byte that begins no character under the lenient read ends a run, so once the
-run reaches the minimum the search skips to that byte without decoding. A class
-of every scalar value, as in Rust's `(?s:.)+` in bytes mode, reads strictly
-instead, so its run skip checks each character's UTF-8 form, ASCII eight bytes
-at a time, and stops at a malformed or truncated sequence or an encoded
-surrogate. A dot that matches newline counts as a class of every character, so
-count and Trino's class-span functions also take its repeats.
+the DFA, as on the compact route, where the counter decides captures only for a
+pattern that is one group around a run or a class-run alternation. The matcher
+counter is charged against the DFA budget before any DFA can snapshot it, and a
+budget too small for it keeps the DFA. Both counters find group-zero matches for
+a matcher, which would otherwise restart the DFA at every match; the matcher
+counter cuts each run at the repeat's maximum, which gives the leftmost-first
+matches, and a repeat compiled for longest match keeps the DFA. Count keeps its
+counting algorithm and reuses the matcher counter when one is retained for a
+class repeat, or for a single member as below; boolean find keeps its separate
+route. Planes 4 through 13 hold no characters, so only a Unicode class with
+members at or past U+40000 before its tail, such as `\p{Mn}` or Unicode `\w`,
+needs a bitset past them; such a class keeps the DFA on the matcher route rather
+than retain up to 136 KiB. A class with a tail stays eligible when the range
+before its tail ends below U+40000, since its bitset ends at that range, as for
+`\PL`, Rust's `\D`, or a class of every non-ASCII character. A counter's span
+search skips bytes that cannot begin a member before decoding, with one table
+load per byte or, for a sparse class, a vector scan after a short scalar prefix.
+A Latin-1 or byte-mode class, or a UTF-8 class of only ASCII members, marks
+exactly its members as start bytes, so the search reads its run on that table,
+one load per byte, cut at the repeat's maximum. In an unbounded repeat of a
+UTF-8 class of every character, such as `(?s:.)+`, only a byte that begins no
+character under the lenient read ends a run, so once the run reaches the minimum
+the search skips to that byte without decoding. A class of every scalar value,
+as in Rust's `(?s:.)+` in bytes mode, reads strictly instead, so its run skip
+checks each character's UTF-8 form, ASCII eight bytes at a time, and stops at a
+malformed or truncated sequence or an encoded surrogate. A dot that matches
+newline counts as a class of every character, so count and Trino's class-span
+functions also take its repeats.
 
 Count also takes a pattern of one member, a class, any character, or any byte,
 such as `(?s:.)`, `.`, `[^\n]`, `\w`, or `\pL`, as a repeat of exactly one, in
