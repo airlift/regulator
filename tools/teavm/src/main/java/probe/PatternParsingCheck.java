@@ -44,6 +44,11 @@ public final class PatternParsingCheck
 
         checkInfo("RE2", Re2.parse(view("(?i)(?P<letter>\\pL)(b)?")), 2, Map.of("letter", 1));
         checkInfo("RE2 options", Re2.parse(utf8Slice("(a)"), Re2.Options.defaults().setLiteral(true)), 0, Map.of());
+        checkInfo(
+                "RE2 extended Unicode",
+                Re2.parse(utf8Slice("(?<ws>\\p{White_Space})(?<gr>\\p{Script=Greek})"), Re2.Options.defaults().setExtendedUnicodeProperties(true)),
+                2,
+                Map.of("ws", 1, "gr", 2));
         checkError("RE2", () -> Re2.parse(utf8Slice("é[a")), 4, "[a");
 
         checkInfo("Java", JavaRegexp.parse(view("(?iu)(?<letter>\\p{L})(b)?\\N{LATIN SMALL LETTER A}")), 2, Map.of("letter", 1));

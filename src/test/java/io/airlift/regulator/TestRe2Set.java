@@ -291,6 +291,15 @@ public class TestRe2Set
         assertThat(buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FULL, "foo", "ba+r")).isNotEqualTo(set);
         assertThat(buildSet(Re2.Options.defaults().setCaseSensitive(false), Re2Set.MatchMode.FIND, "foo", "ba+r")).isNotEqualTo(set);
         assertThat(buildSet(Re2.Options.defaults().setMaxMemory(16 << 20), Re2Set.MatchMode.FIND, "foo", "ba+r")).isNotEqualTo(set);
+
+        // The extended Unicode properties option takes part too: it widens \pC to the unassigned
+        // code points, and a set resolves names such as White_Space only with it
+        Re2Set unextended = buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FIND, "\\pC");
+        Re2Set extended = buildSet(Re2.Options.defaults().setExtendedUnicodeProperties(true), Re2Set.MatchMode.FIND, "\\pC");
+        assertThat(extended).isNotEqualTo(unextended);
+        assertThat(unextended.matchingPatternIds(toSlice("\u0378"))).isEmpty();
+        assertThat(extended.matchingPatternIds(toSlice("\u0378"))).containsExactly(0);
+        assertThat(buildSet(Re2.Options.defaults().setExtendedUnicodeProperties(true), Re2Set.MatchMode.FIND, "\\p{White_Space}").matchingPatternIds(toSlice("a\u00A0b"))).containsExactly(0);
     }
 
     @Test

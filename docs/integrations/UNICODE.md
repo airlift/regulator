@@ -12,8 +12,11 @@ data, as `REGULATOR_DECISIONS.md` records.
 The database holds Unicode data only. Each language layers its own names on
 it:
 
-- RE2 property groups are the database's General_Category and Script values,
-  named and grouped by the rule of upstream's generator.
+- RE2 property groups default to the database's General_Category and Script
+  values, named and grouped by the rule of upstream's generator. With
+  `Re2.Options.setExtendedUnicodeProperties(true)`, RE2 resolves property
+  names as the Rust language does, while keeping RE2's `\p{Cs}` group and
+  `\p{^...}` negation.
 - Java properties follow `java.util.regex.Pattern` and
   `java.lang.Character`. Their categories, scripts, blocks, binary properties,
   and `java...` properties are the database's values combined as the JDK's
@@ -159,10 +162,12 @@ with a comment citing the JDK.
 Property-name parsing is language metadata rather than Unicode data. Java
 spellings resolve through `JavaUnicodeProperties.lookup`;
 `RegexpParser.lookupUnicodeGroup` applies RE2's exact category and long script
-name rules using the registry's raw values. Trino names other than its POSIX
-names come from `TrinoUnicodeProperties`, and Rust names from
-`RustUnicodePropertyTables`. Each is built from the database's property and
-value aliases by the naming rules of its language's table generator, pinned
+name rules using the registry's raw values; with
+`Re2.Options.setExtendedUnicodeProperties(true)`, RE2 resolves its names
+through `RustUnicodeProperties` instead, keeping its `Cs` group. Trino names
+other than its POSIX names come from `TrinoUnicodeProperties`, and Rust names
+from `RustUnicodePropertyTables`. Each is built from the database's property
+and value aliases by the naming rules of its language's table generator, pinned
 jcodings' for Trino and the crate's for Rust, because both languages accept
 hundreds of Unicode aliases.
 
@@ -319,7 +324,10 @@ folding from the pinned database:
    same class for each script and block spelling, and a name the JDK rejects,
    such as a script Unicode added since, must hold no character the JDK
    assigns. RE2's accepted group names and syntax are
-   checked against upstream's rule.
+   checked against upstream's rule. With
+   `Re2.Options.setExtendedUnicodeProperties(true)`, RE2's property names and
+   sets are checked against the pinned crate's property fixtures and against
+   `RustRegexp`.
 2. Canonical aliases are checked for identity, and unsupported names are
    rejected. Every character name is checked against `Character.getName` and
    `Character.codePointOf` at every code point the running JDK's Unicode

@@ -34,9 +34,18 @@ import static java.util.Objects.requireNonNull;
 
 final class RegexpParser
 {
+    // RE2 syntax options outside the parse flags. They change only what the parser accepts and
+    // how it resolves a name, so no parse node carries them.
+    static final byte EXTENDED_UNICODE_PROPERTIES = 1;
+
     private RegexpParser() {}
 
     public static ParseResult parse(Slice pattern, int parseFlags)
+    {
+        return parse(pattern, parseFlags, (byte) 0);
+    }
+
+    static ParseResult parse(Slice pattern, int parseFlags, byte syntaxOptions)
     {
         requireNonNull(pattern, "pattern is null");
         if ((parseFlags & Regexp.LATIN1) == 0) {
@@ -46,7 +55,7 @@ final class RegexpParser
             }
         }
 
-        Parser parser = new Parser(pattern, parseFlags, CaseFolding.RE2);
+        Parser parser = new Parser(pattern, parseFlags, syntaxOptions, CaseFolding.RE2);
         Regexp parsedRegexp = parser.parseRegexp();
         if (!parser.atEnd()) {
             // Unconsumed input at the top-level is typically a stray ')'.
@@ -76,6 +85,7 @@ final class RegexpParser
         private final int start;
         private final int end;
         private final CaseFolding caseFolding;
+        private final boolean extendedUnicodeProperties;
         private int index;
 
         private int flags;
@@ -86,12 +96,13 @@ final class RegexpParser
         // found none. A later lookahead would search the same exhausted suffix.
         private int posixTerminatorAbsentFrom = Integer.MAX_VALUE;
 
-        Parser(Slice pattern, int flags, CaseFolding caseFolding)
+        Parser(Slice pattern, int flags, byte syntaxOptions, CaseFolding caseFolding)
         {
             this.bytes = pattern.byteArray();
             this.start = pattern.byteArrayOffset();
             this.end = start + pattern.length();
             this.caseFolding = caseFolding;
+            this.extendedUnicodeProperties = (syntaxOptions & EXTENDED_UNICODE_PROPERTIES) != 0;
             this.index = start;
             this.flags = flags;
 
@@ -1178,7 +1189,27 @@ final class RegexpParser
                 }
 
                 String name = new String(bytes, nameStart, nameEnd - nameStart, StandardCharsets.UTF_8);
-                CharClass group = lookupUnicodeGroup(name);
+                CharClass group;
+                if (extendedUnicodeProperties) {
+                    // As RustRegexpParser splits it: `!=` first, then the first `:`, then the first `=`.
+                    int separator = name.indexOf("!=");
+                    if (separator >= 0) {
+                        sign = -sign;
+                        group = RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 2), true).charClass();
+                    }
+                    else {
+                        separator = name.indexOf(':');
+                        if (separator < 0) {
+                            separator = name.indexOf('=');
+                        }
+                        group = separator >= 0
+                                ? RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 1), true).charClass()
+                                : RustUnicodeProperties.resolveName(name, true).charClass();
+                    }
+                }
+                else {
+                    group = lookupUnicodeGroup(name);
+                }
                 if (group == null) {
                     throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                 }
@@ -1190,7 +1221,7 @@ final class RegexpParser
             readRune(parseFlags);
 
             String name = new String(bytes, nameStart, index - nameStart, StandardCharsets.UTF_8);
-            CharClass group = lookupUnicodeGroup(name);
+            CharClass group = extendedUnicodeProperties ? RustUnicodeProperties.resolveName(name, true).charClass() : lookupUnicodeGroup(name);
             if (group == null) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
             }

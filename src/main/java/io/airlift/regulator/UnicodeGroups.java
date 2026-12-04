@@ -26,8 +26,9 @@ import static java.util.Objects.requireNonNull;
 
 /// Builds Unicode property classes from the pinned [UnicodeDatabase] and caches them as
 /// immutable range sets. These are the Unicode lookups every language shares; each language
-/// resolves its own property names to them. RE2 reads the raw property values of the database,
-/// [JavaUnicodeProperties] resolves the Java property names, [TrinoUnicodeProperties]
+/// resolves its own property names to them. RE2 reads the raw property values of the database
+/// by default, and with `Re2.Options.setExtendedUnicodeProperties` resolves its names as Rust
+/// does. [JavaUnicodeProperties] resolves the Java property names, [TrinoUnicodeProperties]
 /// resolves the Trino property names other than the POSIX names, which [TrinoRegexpParser]
 /// resolves itself, and [RustUnicodeProperties] resolves the Rust names to the raw values of
 /// the database's binary properties, Age, Script_Extensions, and break properties. Java and
