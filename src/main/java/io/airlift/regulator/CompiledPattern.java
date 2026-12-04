@@ -661,8 +661,9 @@ abstract sealed class CompiledPattern
 
     /// Returns the expression the compact route reads for the pattern `entireRegexp`, or `null`
     /// where the pattern keeps its program: the pattern itself where it has no captures, or the
-    /// run expression of an [alternation of class runs][ClassRunAlternationCaptures], the only
-    /// capture shape the route takes. A pattern that compiles for longest match keeps its program.
+    /// run expression of an [alternation of class runs][ClassRunAlternationCaptures] or of a
+    /// pattern that is one group around a run, the only capture shapes the route takes. A pattern
+    /// that compiles for longest match keeps its program.
     private static Regexp compactRouteRegexp(Regexp entireRegexp, int capturingGroupCount, boolean longestMatch)
     {
         if (longestMatch) {
@@ -844,7 +845,8 @@ abstract sealed class CompiledPattern
         BoundedCharacterClassCounter compactBoundedCharacterClass = compactRegexp == null ? null : BoundedCharacterClassCounter.analyzeCompactRoute(compactRegexp);
         // A budget too small for the counter compiles the program instead, as for any pattern.
         if (compactBoundedCharacterClass != null && compactRouteMemory(compactBoundedCharacterClass) <= forwardMemory) {
-            // An alternation of class runs compiles as its run expression.
+            // An alternation of class runs, or a pattern that is one group around a run, compiles
+            // as its run expression.
             entireRegexp = compactRegexp;
             long counterMemory = compactBoundedCharacterClass.estimatedRetainedSize();
             ExpressionAnalysis expressionAnalysis = ExpressionAnalysis.analyzeNormalized(entireRegexp, caseFolding);
@@ -1271,12 +1273,12 @@ abstract sealed class CompiledPattern
                 case CONTAINS, EQUALS, STARTS_WITH, ENDS_WITH, EQUALS_FINAL_LINE, ENDS_WITH_FINAL_LINE, ORDERED_LITERALS -> Shape.LITERAL_KERNEL;
             };
         }
-        // A pattern with a capture keeps the engine, as on the compact route, where only an
-        // [alternation of class runs][ClassRunAlternationCaptures] decides captures on the
-        // counter. A pattern can retain the counter beside a fixed-width matcher that does not
-        // yield to it, such as [0-9]{4} or [jqxz]{3}, and both are charged: full-Slice find and
-        // count take the matcher, while the group-zero find of RegexpMatcher stays on the counter
-        // (see groupZeroSpanSearch).
+        // A pattern with a capture keeps the engine, as on the compact route, where the counter
+        // decides captures only for an [alternation of class runs][ClassRunAlternationCaptures]
+        // or a pattern that is one group around a run. A pattern can retain the counter beside a
+        // fixed-width matcher that does not yield to it, such as [0-9]{4} or [jqxz]{3}, and both
+        // are charged: full-Slice find and count take the matcher, while the group-zero find of
+        // RegexpMatcher stays on the counter (see groupZeroSpanSearch).
         BoundedCharacterClassCounter matcherClass = requiredPrefix == null && compactBoundedCharacterClass == null && capturingGroupCount == 0
                 ? BoundedCharacterClassCounter.analyzeMatcherRoute(suffixRegexp, longestMatch)
                 : null;
@@ -4231,8 +4233,9 @@ abstract sealed class CompiledPattern
         return true;
     }
 
-    /// Whether the class counter decides this pattern's captures, an
-    /// [alternation of class runs][ClassRunAlternationCaptures].
+    /// Whether the class counter decides this pattern's captures, those of an
+    /// [alternation of class runs][ClassRunAlternationCaptures] or of a pattern that is one group
+    /// around a run.
     final boolean capturesOnClassRun()
     {
         return capturingGroupCount > 0 && usesCompactBoundedCharacterClassForDiagnostics();
@@ -4242,11 +4245,19 @@ abstract sealed class CompiledPattern
     /// in `text`, for a pattern whose [class counter decides them][#capturesOnClassRun].
     final void writeClassRunCaptures(Slice text, int contextStart, int[] groups)
     {
-        if (groups.length > 2) {
-            BoundedCharacterClassCounter counter = boundedCharacterClassCounter;
-            int members = counter.countMembers(text, contextStart + groups[0], contextStart + groups[1]);
-            ClassRunAlternationCaptures.materialize(counter.maximum(), members, groups[0], groups[1], groups);
+        if (groups.length <= 2) {
+            return;
         }
+        // The group of a pattern that is one group around a run spans the whole match. An
+        // alternation, which always has two or more groups, takes its group from the number of
+        // members the run holds.
+        if (capturingGroupCount == 1) {
+            ClassRunAlternationCaptures.materialize(1, groups);
+            return;
+        }
+        BoundedCharacterClassCounter counter = boundedCharacterClassCounter;
+        int members = counter.countMembers(text, contextStart + groups[0], contextStart + groups[1]);
+        ClassRunAlternationCaptures.materialize(counter.maximum() - members + 1, groups);
     }
 
     /// Returns an immutable snapshot of the first match, or `null` when no match exists.
@@ -4350,7 +4361,8 @@ abstract sealed class CompiledPattern
 
     /// The [#matchInternal] route of a pattern that the compact class counter answers: every
     /// call of the forward program runs the counter, whose match also decides the captures of an
-    /// [alternation of class runs][ClassRunAlternationCaptures].
+    /// [alternation of class runs][ClassRunAlternationCaptures] or of a pattern that is one group
+    /// around a run.
     final boolean matchInternalOnClassRun(Prog prog, Slice text, int contextStart, int contextEnd, int start, int end, Anchor anchor, int[] groupOffsets, MatchWorkspaces workspaces)
     {
         if (prog == partialProg) {

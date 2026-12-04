@@ -244,8 +244,6 @@ public class TestBoundedCharacterClassCounter
                 .usesCompactBoundedCharacterClassForDiagnostics()).isFalse();
         assertThat(Re2.compile(utf8Slice("[a-z]{256}"))
                 .usesCompactBoundedCharacterClassForDiagnostics()).isFalse();
-        assertThat(Re2.compile(utf8Slice("(\\p{L}{32})"))
-                .usesCompactBoundedCharacterClassForDiagnostics()).isFalse();
         assertThat(Re2.compile(utf8Slice("\\p{L}+?"))
                 .usesCompactBoundedCharacterClassForDiagnostics()).isFalse();
         assertThat(Re2.compile(utf8Slice("\\p{L}+"), Re2.Options.defaults().setLongestMatch(true))
@@ -297,7 +295,7 @@ public class TestBoundedCharacterClassCounter
 
         // The matrix above calls the engine directly, which bypasses the Trino matcher wrapper.
         TrinoRegexpMatcher trino = TrinoRegexp.compile(utf8Slice("\\p{L}")).matcher(input, 0);
-        TrinoRegexpMatcher trinoOrdinary = TrinoRegexp.compile(utf8Slice("(\\p{L})")).matcher(input, 0);
+        TrinoRegexpMatcher trinoOrdinary = TrinoRegexp.compile(engineReference("\\p{L}")).matcher(input, 0);
         while (trinoOrdinary.find()) {
             assertThat(trino.find()).isTrue();
             assertThat(trino.start()).isEqualTo(trinoOrdinary.start());
@@ -427,8 +425,9 @@ public class TestBoundedCharacterClassCounter
             assertThat(RustRegexp.compile(utf8Slice(pattern)).classMatchCounter()).as(pattern).isNull();
         }
         // A lazy repeat, a repeat compiled for longest match, and a pattern with a capture build no
-        // counter and keep the engine, as on the compact route apart from an alternation of class
-        // runs (see TestClassRunAlternationCaptures).
+        // counter and keep the engine. Only the compact route decides captures on the counter, for
+        // an alternation of class runs or a pattern that is one group around a run (see
+        // TestClassRunAlternationCaptures); a run inside two groups keeps the engine.
         Slice words = utf8Slice("the quiet tea");
         for (Re2 re2 : List.of(Re2.compile(utf8Slice("\\w+?")), Re2.compile(utf8Slice("\\w+"), Re2.Options.defaults().setLongestMatch(true)), Re2.compile(utf8Slice("(\\w)+")), Re2.compile(utf8Slice("(?<w>\\w)+")))) {
             assertThat(re2.classMatchCounter()).as(re2.pattern().toStringUtf8()).isNull();
@@ -536,7 +535,7 @@ public class TestBoundedCharacterClassCounter
         // one DFA search per match. Each language's reading of malformed UTF-8 carries over: RE2's
         // dot reads a lenient sequence as one character, Rust's bytes-mode dot and classes with
         // Unicode enabled accept only scalar values, and Java's dot leaves out its line
-        // terminators. A capture keeps the reference count on the ordinary engine.
+        // terminators. The reference count runs on the ordinary engine.
         byte[] text = "ab1 éж€中𝐀😀-Zя\r\n\u0085   the Éclair\r, Жук and quiet tea\n".getBytes(UTF_8);
         byte[] malformed = {
                 (byte) 0xC0, (byte) 0x80, 'q', (byte) 0xE0, (byte) 0x80, (byte) 0x80, (byte) 0xED, (byte) 0xA0, (byte) 0x80,
@@ -574,7 +573,7 @@ public class TestBoundedCharacterClassCounter
         // Trino's own count reads the same counter.
         Slice input = Slices.wrappedBuffer(bytes);
         TrinoRegexp trino = TrinoRegexp.compile(utf8Slice("(?s:.)"));
-        assertThat(trino.count(input)).isEqualTo(countWithGeneralMatcher(TrinoRegexp.compile(utf8Slice("((?s:.))")).re2(), input));
+        assertThat(trino.count(input)).isEqualTo(countWithGeneralMatcher(TrinoRegexp.compile(engineReference("(?s:.)")).re2(), input));
         assertThat(trino.re2().boundedCharacterClassCounterIfComputedForDiagnostics()).isNotNull().isNotSameAs(BoundedCharacterClassCounter.unsupported());
         assertThat(trino.re2().forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
 
@@ -596,7 +595,7 @@ public class TestBoundedCharacterClassCounter
         System.arraycopy(malformed, 0, russian, 1000, malformed.length);
         Slice english = utf8Slice("the quiet tea and clear air over the long road home ".repeat(80));
         for (Function<Slice, CompiledPattern> compiler : List.<Function<Slice, CompiledPattern>>of(Re2::compile, JavaRegexp::compile, source -> RustRegexp.compile(source, RustRegexp.Options.bytes().setUnicode(false)))) {
-            CompiledPattern reference = compiler.apply(utf8Slice("(\\w)"));
+            CompiledPattern reference = compiler.apply(engineReference("\\w"));
             CompiledPattern sparse = compiler.apply(utf8Slice("\\w"));
             assertThat(sparse.count(Slices.wrappedBuffer(russian))).isEqualTo(countWithGeneralMatcher(reference, Slices.wrappedBuffer(russian)));
             assertThat(sparse.forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNotNull();
@@ -617,7 +616,7 @@ public class TestBoundedCharacterClassCounter
     {
         String description = language + " " + pattern;
         CompiledPattern counted = compiler.apply(utf8Slice(pattern));
-        CompiledPattern reference = compiler.apply(utf8Slice("(" + pattern + ")"));
+        CompiledPattern reference = compiler.apply(engineReference(pattern));
         for (Slice input : inputs) {
             assertThat(counted.count(input))
                     .as("%s on %s", description, HexFormat.of().formatHex(input.getBytes()))
@@ -631,7 +630,7 @@ public class TestBoundedCharacterClassCounter
     {
         String description = language + " " + pattern;
         CompiledPattern sparse = compiler.apply(utf8Slice(pattern));
-        assertThat(sparse.count(input)).as(description).isEqualTo(countWithGeneralMatcher(compiler.apply(utf8Slice("(" + pattern + ")")), input));
+        assertThat(sparse.count(input)).as(description).isEqualTo(countWithGeneralMatcher(compiler.apply(engineReference(pattern)), input));
         assertThat(sparse.forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).as(description).isNotNull();
     }
 
@@ -652,7 +651,7 @@ public class TestBoundedCharacterClassCounter
         // at the end of the input.
         for (String pattern : List.of("[a-z]{2,5}", "[a-z]{3,}", "[a-z]+", "\\p{L}{2,5}", "\\p{L}{3,}")) {
             BoundedCharacterClassCounter counter = Re2.compile(utf8Slice(pattern)).createBoundedCharacterClassCounter();
-            Re2 reference = Re2.compile(utf8Slice("(" + pattern + ")"));
+            Re2 reference = Re2.compile(engineReference(pattern));
             String member = counter.readsBytesForDiagnostics() ? "a" : "ж";
             for (int offset = 0; offset <= Long.SIZE; offset++) {
                 for (int runLength = 0; runLength <= 70; runLength++) {
@@ -695,7 +694,7 @@ public class TestBoundedCharacterClassCounter
         for (Function<Slice, CompiledPattern> compiler : compilers) {
             for (String source : List.of("[A-Za-z]{8,13}", "\\p{L}{8,13}", "\\s{2,}")) {
                 CompiledPattern pattern = compiler.apply(utf8Slice(source));
-                CompiledPattern reference = compiler.apply(utf8Slice("(" + source + ")"));
+                CompiledPattern reference = compiler.apply(engineReference(source));
                 for (Slice input : List.of(words, letters)) {
                     assertThat(pattern.count(input)).as(source).isEqualTo(countWithGeneralMatcher(reference, input));
                 }
@@ -722,13 +721,13 @@ public class TestBoundedCharacterClassCounter
         record Case(CompiledPattern counted, CompiledPattern reference, byte member, byte nonmember) {}
 
         List<Case> cases = List.of(
-                new Case(Re2.compile(utf8Slice("\\s+")), Re2.compile(utf8Slice("(\\s+)")), (byte) ' ', (byte) 'a'),
-                new Case(JavaRegexp.compile(utf8Slice("\\s+")), JavaRegexp.compile(utf8Slice("(\\s+)")), (byte) '\t', (byte) 'a'),
-                new Case(TrinoRegexp.compile(utf8Slice("\\s+")).re2(), TrinoRegexp.compile(utf8Slice("(\\s+)")).re2(), (byte) '\n', (byte) 'a'),
-                new Case(RustRegexp.compile(utf8Slice("[\\t\\n\\f\\r ]+")), RustRegexp.compile(utf8Slice("([\\t\\n\\f\\r ]+)")), (byte) '\r', (byte) 'a'),
-                new Case(Re2.compile(utf8Slice("[a-z]+")), Re2.compile(utf8Slice("([a-z]+)")), (byte) 'q', (byte) ' '),
-                new Case(Re2.compile(utf8Slice("[\\x{80}-\\x{FF}]+"), Re2.Options.latin1()), Re2.compile(utf8Slice("([\\x{80}-\\x{FF}]+)"), Re2.Options.latin1()), (byte) 0xE9, (byte) 'e'),
-                new Case(RustRegexp.compile(utf8Slice("(?-u:[\\x80-\\xFF])+"), RustRegexp.Options.bytes()), RustRegexp.compile(utf8Slice("((?-u:[\\x80-\\xFF])+)"), RustRegexp.Options.bytes()), (byte) 0x80, (byte) 'e'));
+                new Case(Re2.compile(utf8Slice("\\s+")), Re2.compile(engineReference("\\s+")), (byte) ' ', (byte) 'a'),
+                new Case(JavaRegexp.compile(utf8Slice("\\s+")), JavaRegexp.compile(engineReference("\\s+")), (byte) '\t', (byte) 'a'),
+                new Case(TrinoRegexp.compile(utf8Slice("\\s+")).re2(), TrinoRegexp.compile(engineReference("\\s+")).re2(), (byte) '\n', (byte) 'a'),
+                new Case(RustRegexp.compile(utf8Slice("[\\t\\n\\f\\r ]+")), RustRegexp.compile(engineReference("[\\t\\n\\f\\r ]+")), (byte) '\r', (byte) 'a'),
+                new Case(Re2.compile(utf8Slice("[a-z]+")), Re2.compile(engineReference("[a-z]+")), (byte) 'q', (byte) ' '),
+                new Case(Re2.compile(utf8Slice("[\\x{80}-\\x{FF}]+"), Re2.Options.latin1()), Re2.compile(engineReference("[\\x{80}-\\x{FF}]+"), Re2.Options.latin1()), (byte) 0xE9, (byte) 'e'),
+                new Case(RustRegexp.compile(utf8Slice("(?-u:[\\x80-\\xFF])+"), RustRegexp.Options.bytes()), RustRegexp.compile(engineReference("(?-u:[\\x80-\\xFF])+"), RustRegexp.Options.bytes()), (byte) 0x80, (byte) 'e'));
         for (Case testCase : cases) {
             String description = testCase.counted().pattern().toStringUtf8();
             BoundedCharacterClassCounter counter = testCase.counted().createBoundedCharacterClassCounter();
@@ -773,7 +772,7 @@ public class TestBoundedCharacterClassCounter
     {
         for (String pattern : List.of("[a-z]{2,4}", "[0-9]{1,3}", "\\p{L}{2,5}", "[^x]{3,7}", "\\p{L}+", "[a-z]{2,}", "(?s:.){2,3}")) {
             Re2 re2 = Re2.compile(utf8Slice(pattern));
-            Re2 reference = Re2.compile(utf8Slice("(" + pattern + ")"));
+            Re2 reference = Re2.compile(engineReference(pattern));
             BoundedCharacterClassCounter matcher = re2.createBoundedCharacterClassCounter();
             assertThat(matcher).as(pattern).isNotNull();
             for (String input : List.of("", "a", "abc12defgh", "абв гдеёж 123", "xxxxxxxx")) {
@@ -796,14 +795,14 @@ public class TestBoundedCharacterClassCounter
                 (byte) 0xED, (byte) 0xBF, (byte) 0xBF, (byte) 0x80, (byte) 0xFF, 'b',
         });
         // Classes of every non-ASCII character, of some including all the surrogates, of only some
-        // of the surrogates, and of some excluding them. A capture keeps the reference count on the
-        // ordinary engine; without one, a class of 32 or more ranges counts through the compact
+        // of the surrogates, and of some excluding them. The reference count runs on the ordinary
+        // engine; without its groups, a class of 32 or more ranges counts through the compact
         // counter under test.
         for (String pattern : List.of("[^x]{1,3}", "[^\\x{100}]{1,3}", "[\\x{D800}-\\x{DBFF}]{1,3}", "\\p{L}{1,3}")) {
             BoundedCharacterClassCounter counter = Re2.compile(utf8Slice(pattern)).createBoundedCharacterClassCounter();
             assertThat(counter.count(malformed))
                     .as(pattern)
-                    .isEqualTo(countWithGeneralMatcher(Re2.compile(utf8Slice("(" + pattern + ")")), malformed));
+                    .isEqualTo(countWithGeneralMatcher(Re2.compile(engineReference(pattern)), malformed));
         }
 
         // A bare continuation byte that begins a block's second chunk, after a first chunk ending in
@@ -814,14 +813,14 @@ public class TestBoundedCharacterClassCounter
         chunkBoundary[1 + 32] = (byte) 0x80;
         Slice continuationAfterChunk = Slices.wrappedBuffer(chunkBoundary, 1, 64);
         assertThat(Re2.compile(utf8Slice("\\p{L}+")).createBoundedCharacterClassCounter().count(continuationAfterChunk))
-                .isEqualTo(countWithGeneralMatcher(Re2.compile(utf8Slice("(\\p{L}+)")), continuationAfterChunk))
+                .isEqualTo(countWithGeneralMatcher(Re2.compile(engineReference("\\p{L}+")), continuationAfterChunk))
                 .isEqualTo(2);
 
         // An encoded surrogate cut off by the end of the input, though its backing bytes continue.
         Slice truncatedSurrogate = Slices.wrappedBuffer(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80}, 0, 2);
         BoundedCharacterClassCounter surrogateCounter = Re2.compile(utf8Slice("[^\\x{100}]{1,3}")).createBoundedCharacterClassCounter();
         assertThat(surrogateCounter.count(truncatedSurrogate))
-                .isEqualTo(countWithGeneralMatcher(Re2.compile(utf8Slice("([^\\x{100}]{1,3})")), truncatedSurrogate))
+                .isEqualTo(countWithGeneralMatcher(Re2.compile(engineReference("[^\\x{100}]{1,3}")), truncatedSurrogate))
                 .isZero();
 
         // The compact route's class holds the surrogates. Pinned native RE2 also counts two matches
@@ -830,7 +829,7 @@ public class TestBoundedCharacterClassCounter
         assertThat(compact.usesCompactBoundedCharacterClassForDiagnostics()).isTrue();
         assertThat(compact.count(malformed)).isEqualTo(2);
         RegexpMatcher compactMatcher = compact.matcher(malformed, 0);
-        RegexpMatcher ordinaryMatcher = Re2.compile(utf8Slice("(\\P{L}+)")).groupZeroMatcher(malformed, null);
+        RegexpMatcher ordinaryMatcher = Re2.compile(engineReference("\\P{L}+")).groupZeroMatcher(malformed, null);
         while (ordinaryMatcher.find()) {
             assertThat(compactMatcher.find()).isTrue();
             assertThat(compactMatcher.start()).isEqualTo(ordinaryMatcher.start());
@@ -874,7 +873,7 @@ public class TestBoundedCharacterClassCounter
         // unbounded.
         for (String pattern : List.of("\\p{L}{2,5}", "[а-яё]{2,4}", "[^x]{3,7}", "\\p{L}+", ALL_NON_ASCII_CLASS + "{1,3}", "[^\\x{100}]{2,4}")) {
             BoundedCharacterClassCounter counter = Re2.compile(utf8Slice(pattern)).createBoundedCharacterClassCounter();
-            Re2 reference = Re2.compile(utf8Slice("(" + pattern + ")"));
+            Re2 reference = Re2.compile(engineReference(pattern));
             for (byte[] insert : inserts) {
                 for (int position = 0; position <= text.length; position++) {
                     // A leading continuation byte outside the slice keeps the backing array's offset nonzero.
@@ -905,7 +904,7 @@ public class TestBoundedCharacterClassCounter
         String latin = ("the quick brown fox jumps over the lazy dog, then naps in the sun all afternoon " + "😀").repeat(40);
         for (String pattern : List.of("\\p{L}{2,5}", "\\p{L}+", "[^x]{3,7}")) {
             BoundedCharacterClassCounter counter = Re2.compile(utf8Slice(pattern)).createBoundedCharacterClassCounter();
-            Re2 reference = Re2.compile(utf8Slice("(" + pattern + ")"));
+            Re2 reference = Re2.compile(engineReference(pattern));
             List<String> texts = List.of(cjk + cyrillic, latin, cyrillic + cjk + latin);
             for (int textIndex = 0; textIndex < texts.size(); textIndex++) {
                 for (int offset = 0; offset < 4; offset++) {
@@ -1005,12 +1004,12 @@ public class TestBoundedCharacterClassCounter
         assertThat(latin1Matcher.findSpan(latin1, 0, latin1.length(), 2)).isEqualTo(packSpan(3, 4));
     }
 
-    // A capture keeps the reference matcher on the engine.
+    // The reference matcher runs on the engine.
     private static void assertCounterMatcherAgrees(String language, Function<Slice, CompiledPattern> compiler, String pattern, boolean compact, List<Slice> inputs)
     {
         String description = language + " " + pattern;
         CompiledPattern counted = compiler.apply(utf8Slice(pattern));
-        CompiledPattern reference = compiler.apply(utf8Slice("(" + pattern + ")"));
+        CompiledPattern reference = compiler.apply(engineReference(pattern));
         assertThat(counted.classMatchCounter()).as(description).isNotNull();
         assertThat(counted.usesCompactBoundedCharacterClassForDiagnostics()).as(description).isEqualTo(compact);
         assertThat(reference.classMatchCounter()).as(description).isNull();
@@ -1116,6 +1115,14 @@ public class TestBoundedCharacterClassCounter
         BoundedCharacterClassCounter matcher = Re2.compile(utf8Slice(pattern)).createBoundedCharacterClassCounter();
         assertThat(matcher).isNotNull();
         assertThat(matcher.count(utf8Slice(input))).isEqualTo(expected);
+    }
+
+    // The pattern inside two groups, which keep it on the ordinary engine: the class counter
+    // decides the captures of a pattern that is one group around a run, but not of a group inside
+    // another.
+    private static Slice engineReference(String pattern)
+    {
+        return utf8Slice("((" + pattern + "))");
     }
 
     private static long countWithGeneralMatcher(CompiledPattern compiledPattern, Slice input)
