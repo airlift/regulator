@@ -383,7 +383,7 @@ final class WindowLiteralSearch
             if (depth >= MAX_RECURSIVE_DEPTH) {
                 return UNBOUNDED;
             }
-            int flags = regexp.parseFlags();
+            long flags = regexp.parseFlags();
             boolean latin1Node = (flags & Regexp.LATIN1) != 0;
             return switch (regexp.op()) {
                 case EMPTY_MATCH, BEGIN_LINE, END_LINE, WORD_BOUNDARY, NO_WORD_BOUNDARY, BEGIN_TEXT, END_TEXT -> 0;

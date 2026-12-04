@@ -114,7 +114,7 @@ final class SingleByteMatcher
         };
     }
 
-    private static boolean supportsLiteral(int rune, int parseFlags, CaseFolding caseFolding)
+    private static boolean supportsLiteral(int rune, long parseFlags, CaseFolding caseFolding)
     {
         boolean latin1 = (parseFlags & Regexp.LATIN1) != 0;
         if (latin1) {
@@ -135,7 +135,7 @@ final class SingleByteMatcher
         return true;
     }
 
-    private static boolean supportsCharacterClass(CharClass characterClass, int parseFlags)
+    private static boolean supportsCharacterClass(CharClass characterClass, long parseFlags)
     {
         if (characterClass.isEmpty()) {
             return false;
@@ -214,7 +214,7 @@ final class SingleByteMatcher
         };
     }
 
-    private static Analysis literalString(int[] runes, int parseFlags, CaseFolding caseFolding)
+    private static Analysis literalString(int[] runes, long parseFlags, CaseFolding caseFolding)
     {
         if (runes.length == 0) {
             return EMPTY;
@@ -225,7 +225,7 @@ final class SingleByteMatcher
         return literal(runes[0], parseFlags, caseFolding);
     }
 
-    private static Analysis literal(int rune, int parseFlags, CaseFolding caseFolding)
+    private static Analysis literal(int rune, long parseFlags, CaseFolding caseFolding)
     {
         boolean latin1 = (parseFlags & Regexp.LATIN1) != 0;
         if (latin1) {
@@ -247,7 +247,7 @@ final class SingleByteMatcher
         return analysis.withLength(1);
     }
 
-    private static Analysis latin1Literal(int rune, int parseFlags)
+    private static Analysis latin1Literal(int rune, long parseFlags)
     {
         // Latin-1 folds only ASCII letters, as upstream RE2 does; any other rune matches itself.
         if (rune > 0xFF) {
@@ -261,7 +261,7 @@ final class SingleByteMatcher
         return analysis.withLength(1);
     }
 
-    private static Analysis characterClass(CharClass characterClass, int parseFlags)
+    private static Analysis characterClass(CharClass characterClass, long parseFlags)
     {
         boolean latin1 = (parseFlags & Regexp.LATIN1) != 0;
         long[] bits = new long[4];

@@ -291,7 +291,7 @@ public class TestUpstreamDfa
     public void testTextContextSeparation()
     {
         String pattern = "^abc";
-        int flags = Regexp.LIKE_PERL & ~Regexp.ONE_LINE; // Multi-line mode
+        long flags = Regexp.LIKE_PERL & ~Regexp.ONE_LINE; // Multi-line mode
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(UTF_8)), flags);
 
         Prog prog = Compiler.compile(parsed.regexp(), false, 0);

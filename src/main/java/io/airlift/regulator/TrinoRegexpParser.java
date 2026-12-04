@@ -42,7 +42,7 @@ final class TrinoRegexpParser
 {
     private TrinoRegexpParser() {}
 
-    public static ParseResult parse(Slice pattern, int parseFlags)
+    public static ParseResult parse(Slice pattern, long parseFlags)
     {
         requireNonNull(pattern, "pattern is null");
         if ((parseFlags & Regexp.LATIN1) == 0) {
@@ -90,7 +90,7 @@ final class TrinoRegexpParser
         private final CaseFolding caseFolding;
         private int index;
 
-        private int flags;
+        private long flags;
         // Incremented at each change of case-insensitivity; a literal run never spans two scopes.
         private int foldCaseScope;
         private int capturingGroupCount;
@@ -104,7 +104,7 @@ final class TrinoRegexpParser
         private int failedPosixBracketScanStart;
         private int failedPosixBracketScanStop = -1;
 
-        Parser(Slice pattern, int flags, CaseFolding caseFolding)
+        Parser(Slice pattern, long flags, CaseFolding caseFolding)
         {
             this.bytes = pattern.byteArray();
             this.start = pattern.byteArrayOffset();
@@ -297,23 +297,23 @@ final class TrinoRegexpParser
             private final Sequence sequence;
             private final int elementMark;
             private final int runeMark;
-            private final int expressionFlags;
-            private int concatenationFlags;
+            private final long expressionFlags;
+            private long concatenationFlags;
             private List<Regexp> alternatives;
 
-            ExpressionBuilder(int flags)
+            ExpressionBuilder(long flags)
             {
                 this(new Sequence(), flags);
             }
 
             // A noncapturing group shares the enclosing sequence and marks where its content
             // begins.
-            ExpressionBuilder(ExpressionBuilder enclosing, int flags)
+            ExpressionBuilder(ExpressionBuilder enclosing, long flags)
             {
                 this(enclosing.sequence, flags);
             }
 
-            private ExpressionBuilder(Sequence sequence, int flags)
+            private ExpressionBuilder(Sequence sequence, long flags)
             {
                 this.sequence = sequence;
                 this.elementMark = sequence.elementCount();
@@ -334,7 +334,7 @@ final class TrinoRegexpParser
                 return alternatives != null;
             }
 
-            void nextAlternative(int flags)
+            void nextAlternative(long flags)
             {
                 if (alternatives == null) {
                     alternatives = new ArrayList<>();
@@ -369,7 +369,7 @@ final class TrinoRegexpParser
             // Each rune keeps the flags of the literal it came from. Kept as plain arrays so
             // accumulating a long literal does not box each rune.
             private int[] runes = new int[16];
-            private int[] runeFlags = new int[16];
+            private long[] runeFlags = new long[16];
             private int runeCount;
 
             int elementCount()
@@ -417,7 +417,7 @@ final class TrinoRegexpParser
 
             // Removes the elements and runes written since the marks into one node. A literal run
             // that crosses the rune mark keeps its earlier runes.
-            Regexp removeFrom(int elementMark, int runeMark, int concatenationFlags)
+            Regexp removeFrom(int elementMark, int runeMark, long concatenationFlags)
             {
                 List<Regexp> removed = new ArrayList<>(elements.size() - elementMark + 1);
                 int crossing = elementMark - 1;
@@ -451,7 +451,7 @@ final class TrinoRegexpParser
                 return Regexp.literalString(runeFlags[start], Arrays.copyOfRange(runes, start, end));
             }
 
-            private void appendRune(int rune, int flags)
+            private void appendRune(int rune, long flags)
             {
                 if (runeCount == runes.length) {
                     runes = Arrays.copyOf(runes, runeCount * 2);
@@ -463,7 +463,7 @@ final class TrinoRegexpParser
             }
 
             // Within one fold-case scope, only full-fold literals may ignore other flag changes.
-            private static boolean sameLiteralFlags(int runFlags, int atomFlags)
+            private static boolean sameLiteralFlags(long runFlags, long atomFlags)
             {
                 return runFlags == atomFlags || (runFlags & atomFlags & Regexp.FULL_CASE_FOLD) != 0;
             }
@@ -471,14 +471,14 @@ final class TrinoRegexpParser
 
         private record GroupFrame(
                 ExpressionBuilder expression,
-                int restoreFlags,
-                int groupFlags,
+                long restoreFlags,
+                long groupFlags,
                 boolean capturing,
                 int captureIndex,
                 Slice name,
                 boolean isolatedOption)
         {
-            static GroupFrame root(int flags)
+            static GroupFrame root(long flags)
             {
                 return new GroupFrame(new ExpressionBuilder(flags), flags, flags, false, -1, null, false);
             }
@@ -650,7 +650,7 @@ final class TrinoRegexpParser
                 atom = grouping.build();
             }
 
-            int nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
+            long nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
 
             Regexp repetition = switch (repetitionOperator) {
                 case STAR -> Regexp.rawUnary(RegexpOp.STAR, nodeFlags, atom);
@@ -750,9 +750,9 @@ final class TrinoRegexpParser
             };
         }
 
-        private static Regexp unary(RegexpOp operator, int flags, boolean reluctant, Regexp child)
+        private static Regexp unary(RegexpOp operator, long flags, boolean reluctant, Regexp child)
         {
-            int normalizedFlags = reluctant ? flags | Regexp.NON_GREEDY : flags & ~Regexp.NON_GREEDY;
+            long normalizedFlags = reluctant ? flags | Regexp.NON_GREEDY : flags & ~Regexp.NON_GREEDY;
             return Regexp.rawUnary(operator, normalizedFlags, child);
         }
 
@@ -903,7 +903,7 @@ final class TrinoRegexpParser
 
         private GroupFrame parseGroupStart(ExpressionBuilder enclosing)
         {
-            int groupFlags = flags;
+            long groupFlags = flags;
             int groupStart = index;
             consumeByte('(');
             boolean capturing = (flags & Regexp.NEVER_CAPTURE) == 0;
@@ -950,7 +950,7 @@ final class TrinoRegexpParser
                 }
                 else {
                     // Inline flags like (?m), (?-m), (?s:...), (?U:...), ...
-                    int saved = flags;
+                    long saved = flags;
                     setFlags(parseInlineFlags(saved, groupStart));
 
                     if (atEnd()) {
@@ -979,9 +979,9 @@ final class TrinoRegexpParser
             return new GroupFrame(expression, groupFlags, groupFlags, capturing, captureIndex, name, false);
         }
 
-        private int parseInlineFlags(int base, int groupStart)
+        private long parseInlineFlags(long base, int groupStart)
         {
-            int inlineFlags = base;
+            long inlineFlags = base;
             boolean clearing = false;
 
             while (!atEnd()) {
@@ -1010,7 +1010,7 @@ final class TrinoRegexpParser
             return inlineFlags;
         }
 
-        private void setFlags(int newFlags)
+        private void setFlags(long newFlags)
         {
             if (((flags ^ newFlags) & Regexp.FOLD_CASE) != 0) {
                 foldCaseScope++;
@@ -1077,8 +1077,8 @@ final class TrinoRegexpParser
 
         private Regexp parseCharClass()
         {
-            int nodeFlags = flags;
-            int classFlags = nodeFlags & ~(Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD);
+            long nodeFlags = flags;
+            long classFlags = nodeFlags & ~(Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD);
             int classStart = index;
             consumeByte('[');
             boolean negated = !atEnd() && peekByte() == '^';
@@ -1121,7 +1121,7 @@ final class TrinoRegexpParser
         // Parses the members and intersections of a class through its closing bracket. Nested
         // classes keep their state on an explicit stack, as groups do in parseExpression, so
         // nesting depth is not limited by the Java stack.
-        private CharClassBuilder parseClassBody(int classFlags, int classStart)
+        private CharClassBuilder parseClassBody(long classFlags, int classStart)
         {
             Deque<ClassFrame> classes = new ArrayDeque<>();
             // The root frame is not negated: parseCharClass negates the class after folding it.
@@ -1177,7 +1177,7 @@ final class TrinoRegexpParser
 
         // Adds members to the frame's current union until the union ends, or returns true at the
         // '[' of a nested class.
-        private boolean parseClassUnion(int classFlags, ClassFrame frame)
+        private boolean parseClassUnion(long classFlags, ClassFrame frame)
         {
             CharClassBuilder characterClassBuilder = frame.union;
             while (!atEnd()) {
@@ -1301,7 +1301,7 @@ final class TrinoRegexpParser
         // sequence's single-character sources, which the caller's base alternative handles. Folds
         // are at most three runes long, so the expansion is bounded. See
         // Compiler.fullCaseFoldLiteral for the corresponding literal expansion.
-        private Regexp foldSpellings(int[] folded, int position, int nodeFlags, int classFlags)
+        private Regexp foldSpellings(int[] folded, int position, long nodeFlags, long classFlags)
         {
             List<Regexp> branches = new ArrayList<>();
             branches.add(spellingStep(caseFolding.simpleFoldClass(folded[position]), folded, position + 1, nodeFlags, classFlags));
@@ -1317,7 +1317,7 @@ final class TrinoRegexpParser
                     : Regexp.alternate(nodeFlags, branches);
         }
 
-        private Regexp spellingStep(CharClass characters, int[] folded, int next, int nodeFlags, int classFlags)
+        private Regexp spellingStep(CharClass characters, int[] folded, int next, long nodeFlags, long classFlags)
         {
             Regexp step = Regexp.charClass(classFlags, characters);
             if (next == folded.length) {
@@ -1418,7 +1418,7 @@ final class TrinoRegexpParser
             };
         }
 
-        private boolean tryParseClassEscape(int nodeFlags, CharClassBuilder characterClassBuilder)
+        private boolean tryParseClassEscape(long nodeFlags, CharClassBuilder characterClassBuilder)
         {
             if (!isClassEscape()) {
                 return false;
@@ -1473,7 +1473,7 @@ final class TrinoRegexpParser
             return captureNameClassBuilder.toCharClass();
         }
 
-        private boolean tryParsePosixCharClass(int parseFlags, CharClassBuilder characterClassBuilder)
+        private boolean tryParsePosixCharClass(long parseFlags, CharClassBuilder characterClassBuilder)
         {
             if (peekByte() != '[' || index + 1 >= end || bytes[index + 1] != ':') {
                 return false;
@@ -1595,7 +1595,7 @@ final class TrinoRegexpParser
             });
         }
 
-        private int parseClassAtomRune(int flags)
+        private int parseClassAtomRune(long flags)
         {
             if (atEnd()) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_CLASS, null);
@@ -1729,7 +1729,7 @@ final class TrinoRegexpParser
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
                     // Joni does not fold a property outside brackets: (?i)\p{Lu} rejects a.
-                    int classFlags = flags & ~Regexp.FOLD_CASE;
+                    long classFlags = flags & ~Regexp.FOLD_CASE;
                     CharClassBuilder characterClassBuilder = new CharClassBuilder();
                     parseUnicodeGroupInto(characterClassBuilder, (escapedByte == 'P') ? -1 : 1, classFlags, index - 2);
                     characterClassBuilder.removeAbove(Regexp.maxRune(flags));
@@ -1765,7 +1765,7 @@ final class TrinoRegexpParser
             };
         }
 
-        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, int parseFlags, int sequenceStart)
+        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, long parseFlags, int sequenceStart)
         {
             // Supports \pL and \p{...}; inside a character class only braced names reach here. Joni
             // has no caret inversion, so \p^ and any braced name containing ^ are unknown property
@@ -1816,7 +1816,7 @@ final class TrinoRegexpParser
             return posixClass != null ? posixClass : TrinoUnicodeProperties.lookup(key);
         }
 
-        private int parseTrinoHexEscape(int flags, int sequenceStart)
+        private int parseTrinoHexEscape(long flags, int sequenceStart)
         {
             boolean braced = !atEnd() && peekByte() == '{';
             if (braced) {
@@ -1843,7 +1843,7 @@ final class TrinoRegexpParser
             return rune;
         }
 
-        private int parseTrinoUnicodeEscape(int flags, int sequenceStart)
+        private int parseTrinoUnicodeEscape(long flags, int sequenceStart)
         {
             int rune = 0;
             int digits = 0;
@@ -1929,7 +1929,7 @@ final class TrinoRegexpParser
             return parseTrinoOctalEscape(firstDigit, sequenceStart);
         }
 
-        private int parseControlEscape(int flags, int sequenceStart)
+        private int parseControlEscape(long flags, int sequenceStart)
         {
             // Joni maps an unescaped \c? to DEL and otherwise keeps bits 7 and 0-4 of the next whole
             // character, so a non-ASCII character becomes a code point below U+00A0. It decodes an escaped
@@ -1975,7 +1975,7 @@ final class TrinoRegexpParser
             return escapedByte < 0x80 && !Character.isDigit((char) escapedByte);
         }
 
-        private Regexp perlDigits(int flags, boolean negate)
+        private Regexp perlDigits(long flags, boolean negate)
         {
             if (!negate) {
                 return Regexp.charClass(flags & ~Regexp.FOLD_CASE, PERL_DIGITS_CLASS);
@@ -1983,28 +1983,28 @@ final class TrinoRegexpParser
             return perlCharClass(flags, negate, perlDigitsCharClass(flags, false));
         }
 
-        private Regexp perlSpaces(int flags, boolean negate)
+        private Regexp perlSpaces(long flags, boolean negate)
         {
             return perlCharClass(flags, negate, perlSpacesCharClass(flags, false));
         }
 
-        private Regexp perlWord(int flags, boolean negate)
+        private Regexp perlWord(long flags, boolean negate)
         {
             return perlCharClass(flags, negate, perlWordCharClass(flags, false));
         }
 
         // Joni does not fold a class escape outside brackets: (?i)\w rejects the long s and
         // Kelvin sign.
-        private Regexp perlCharClass(int flags, boolean negate, CharClass group)
+        private Regexp perlCharClass(long flags, boolean negate, CharClass group)
         {
-            int classFlags = flags & ~Regexp.FOLD_CASE;
+            long classFlags = flags & ~Regexp.FOLD_CASE;
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             addGroup(characterClassBuilder, group, negate ? -1 : 1, classFlags, caseFolding);
             characterClassBuilder.removeAbove(Regexp.maxRune(flags));
             return Regexp.charClass(classFlags, characterClassBuilder.toCharClass());
         }
 
-        private static CharClass perlDigitsCharClass(int flags, boolean negate)
+        private static CharClass perlDigitsCharClass(long flags, boolean negate)
         {
             if (!negate) {
                 return PERL_DIGITS_CLASS;
@@ -2025,7 +2025,7 @@ final class TrinoRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private static CharClass perlSpacesCharClass(int flags, boolean negate)
+        private static CharClass perlSpacesCharClass(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange(' ', ' ');
@@ -2037,7 +2037,7 @@ final class TrinoRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private static CharClass perlWordCharClass(int flags, boolean negate)
+        private static CharClass perlWordCharClass(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange('0', '9');
@@ -2051,7 +2051,7 @@ final class TrinoRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private int parseHexEscape(int flags, int sequenceStart)
+        private int parseHexEscape(long flags, int sequenceStart)
         {
             // Supports \xNN and \x{...} with any number of hex digits (>= 1).
             int runeMax = Regexp.maxRune(flags);
@@ -2137,7 +2137,7 @@ final class TrinoRegexpParser
             return Regexp.literal(flags, rune);
         }
 
-        private int readRune(int flags)
+        private int readRune(long flags)
         {
             if ((flags & Regexp.LATIN1) != 0) {
                 return consumeByte() & 0xFF;

@@ -42,8 +42,8 @@ final class ScanPlanRun
     static final int SEVERAL_STOP_BYTES = -2;
 
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(ScanPlanRun.class);
-    private static final int UNSUPPORTED_ATOM_FLAGS = Regexp.LATIN1;
-    private static final int UNSUPPORTED_FLAGS = UNSUPPORTED_ATOM_FLAGS | Regexp.NON_GREEDY;
+    private static final long UNSUPPORTED_ATOM_FLAGS = Regexp.LATIN1;
+    private static final long UNSUPPORTED_FLAGS = UNSUPPORTED_ATOM_FLAGS | Regexp.NON_GREEDY;
 
     private final boolean[] members;
     private final long members0;

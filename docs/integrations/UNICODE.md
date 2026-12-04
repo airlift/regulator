@@ -12,8 +12,11 @@ data, as `REGULATOR_DECISIONS.md` records.
 The database holds Unicode data only. Each language layers its own names on
 it:
 
-- RE2 property groups are the database's General_Category and Script values,
-  named and grouped by the rule of upstream's generator.
+- RE2 property groups default to the database's General_Category and Script
+  values, named and grouped by the rule of upstream's generator. With
+  `Re2.Options.setExtendedUnicodeProperties(true)`, RE2 uses the same pinned
+  Unicode 18.0 property set and loose alias matching as `RustRegexp` while
+  keeping RE2's `\p{Cs}` and `\p{^...}` negation.
 - Java properties follow `java.util.regex.Pattern` and
   `java.lang.Character`. Their categories, scripts, blocks, binary properties,
   and `java...` properties are the database's values combined as the JDK's

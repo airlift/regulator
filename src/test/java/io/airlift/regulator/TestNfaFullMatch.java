@@ -25,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Project-authored direct coverage for the NFA full-match entry point.
 public class TestNfaFullMatch
 {
-    private record FullMatchCase(String pattern, String text, int flags, boolean expected) {}
+    private record FullMatchCase(String pattern, String text, long flags, boolean expected) {}
 
     @Test
     public void testFullMatch()
@@ -56,7 +56,7 @@ public class TestNfaFullMatch
         }
     }
 
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.ISO_8859_1)), flags);
         Prog program = Compiler.compile(parsed.regexp(), false, 0);

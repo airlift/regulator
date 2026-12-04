@@ -390,9 +390,8 @@ public final class FilteredRe2
             }
 
             Slice patternCopy = pattern.copy();
-            int parseFlags = options.parseFlags();
-            ParseResult parsed = RegexpParser.parse(patternCopy, parseFlags);
-            Re2 compiledPattern = Re2.compileParsed(patternCopy, parsed, parseFlags, options);
+            ParseResult parsed = RegexpParser.parse(patternCopy, options.parseFlags());
+            Re2 compiledPattern = Re2.compileParsed(patternCopy, parsed, options);
             Prefilter prefilter = Prefilter.fromRegexp(parsed.regexp());
 
             int patternId = patterns.size();

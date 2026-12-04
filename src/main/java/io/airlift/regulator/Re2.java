@@ -18,6 +18,8 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 
+import java.util.Arrays;
+
 import static java.util.Objects.requireNonNull;
 
 /// A compiled RE2 pattern.
@@ -68,6 +70,10 @@ public sealed class Re2
         private boolean perlClasses;
         private boolean wordBoundary;
         private boolean oneLine;
+        private boolean extendedUnicodeProperties;
+        private boolean anyByteEscape = true;
+        private boolean utf8EmptyMatchBoundaries;
+        private boolean emptyMatchAfterMatch = true;
 
         private Options() {}
 
@@ -111,6 +117,10 @@ public sealed class Re2
             copy.perlClasses = perlClasses;
             copy.wordBoundary = wordBoundary;
             copy.oneLine = oneLine;
+            copy.extendedUnicodeProperties = extendedUnicodeProperties;
+            copy.anyByteEscape = anyByteEscape;
+            copy.utf8EmptyMatchBoundaries = utf8EmptyMatchBoundaries;
+            copy.emptyMatchAfterMatch = emptyMatchAfterMatch;
             return copy;
         }
 
@@ -243,9 +253,69 @@ public sealed class Re2
             return this;
         }
 
-        int parseFlags()
+        /// Enables extended Unicode property classes in `\p` and `\P` expressions using
+        /// Regulator's pinned Unicode 18.0 database. When enabled, property lookup supports
+        /// General_Category (including `Cn`, `Assigned`, `ASCII`, `Any`, `LC`, and `Cs`),
+        /// `Script`, `Script_Extensions`, `Age`, `Grapheme_Cluster_Break`, `Word_Break`,
+        /// `Sentence_Break`, binary properties such as `White_Space` and `Emoji`, loose alias
+        /// matching, and `name=value`, `name:value`, and `name!=value` forms in addition to
+        /// RE2's `\p{^...}` negation. Has no effect when POSIX syntax disables Unicode groups.
+        /// Disabled by default for upstream RE2 compatibility.
+        public Options setExtendedUnicodeProperties(boolean extendedUnicodeProperties)
         {
-            int flags = Regexp.CLASS_NEWLINE;
+            this.extendedUnicodeProperties = extendedUnicodeProperties;
+            return this;
+        }
+
+        /// Controls whether RE2's `\C` single-byte escape is accepted. Disabling this rejects `\C`
+        /// as an invalid escape in both UTF-8 and Latin-1 modes, preventing non-empty matches from
+        /// consuming raw bytes inside multi-byte UTF-8 characters. Pair with
+        /// [#setUtf8EmptyMatchBoundaries(boolean)] to also keep zero-width matches such as `\B` on
+        /// UTF-8 character boundaries. Has no effect when POSIX syntax already rejects `\C`.
+        /// Enabled by default for upstream RE2 compatibility.
+        public Options setAnyByteEscape(boolean anyByteEscape)
+        {
+            this.anyByteEscape = anyByteEscape;
+            return this;
+        }
+
+        /// Controls whether zero-width matches in UTF-8 mode must fall on UTF-8 character
+        /// boundaries within the search context (the whole Slice for one-shot searches, or the
+        /// matcher's logical region for [RegexpMatcher]). When enabled, empty matches that would
+        /// split a valid multi-byte UTF-8 character (such as `\B` inside a multi-byte character)
+        /// are filtered after match selection: skipped in unanchored searches and rejected in
+        /// anchored searches. Has no effect in Latin-1 mode. Pair with
+        /// [#setAnyByteEscape(boolean)] disabled so no match on valid UTF-8 input can split a
+        /// multi-byte character (with `\C` left enabled, a filtered empty alternative can shadow a
+        /// `\C` alternative at the same non-boundary offset).
+        /// Disabled by default for upstream RE2 compatibility.
+        public Options setUtf8EmptyMatchBoundaries(boolean utf8EmptyMatchBoundaries)
+        {
+            this.utf8EmptyMatchBoundaries = utf8EmptyMatchBoundaries;
+            return this;
+        }
+
+        boolean utf8EmptyMatchBoundaries()
+        {
+            return utf8EmptyMatchBoundaries;
+        }
+
+        /// Controls whether repeated searches via [RegexpMatcher#find()], [#count(Slice)], and
+        /// [#forEachMatch(Slice,MatchSpanConsumer)] return an empty match at the end offset of
+        /// the previous match (such as the trailing empty match of `a*` on `"a"`). Disabling this
+        /// skips such empty matches in both UTF-8 and Latin-1 modes, matching [#replaceAll]'s
+        /// empty-match suppression (while preserving each API's existing advancement on malformed
+        /// UTF-8).
+        /// Enabled by default for upstream RE2 compatibility.
+        public Options setEmptyMatchAfterMatch(boolean emptyMatchAfterMatch)
+        {
+            this.emptyMatchAfterMatch = emptyMatchAfterMatch;
+            return this;
+        }
+
+        long parseFlags()
+        {
+            long flags = Regexp.CLASS_NEWLINE;
             if (encoding == Encoding.LATIN1) {
                 flags |= Regexp.LATIN1;
             }
@@ -276,6 +346,24 @@ public sealed class Re2
             if (oneLine) {
                 flags |= Regexp.ONE_LINE;
             }
+            if (extendedUnicodeProperties) {
+                flags |= Regexp.EXTENDED_UNICODE_PROPERTIES;
+            }
+            if (!anyByteEscape) {
+                flags |= Regexp.NO_ANY_BYTE;
+            }
+            return flags;
+        }
+
+        long compileFlags()
+        {
+            long flags = parseFlags();
+            if (utf8EmptyMatchBoundaries) {
+                flags |= Regexp.UTF8_EMPTY_MATCH_BOUNDARIES;
+            }
+            if (!emptyMatchAfterMatch) {
+                flags |= Regexp.NO_EMPTY_AFTER_MATCH;
+            }
             return flags;
         }
     }
@@ -286,7 +374,7 @@ public sealed class Re2
     /// Each shape class and generated class keeps the inputs of the compile that built it, which
     /// adds this object of about 40 bytes to what a pattern retains, and for equality also keeps
     /// alive a custom [ByteFrequencies] distribution, a table of 256 doubles of about 2 KB.
-    private record CompileInputs(Slice pattern, int parseFlags, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
+    private record CompileInputs(Slice pattern, long compileFlags, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
 
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the pattern compiles.
@@ -345,7 +433,7 @@ public sealed class Re2
         return compile(pattern, Options.defaults());
     }
 
-    static Re2 compile(Slice pattern, int flags)
+    static Re2 compile(Slice pattern, long flags)
     {
         requireNonNull(pattern, "pattern is null");
         return compile(pattern.copy(), flags, Options.DEFAULT_MAX_MEMORY, ByteFrequencies.uniform(), false, ScanPlanMode.DEFAULT);
@@ -379,23 +467,23 @@ public sealed class Re2
 
     private static Re2 compile(Slice pattern, Options options, ScanPlanMode scanPlanMode)
     {
-        int parseFlags = options.parseFlags();
-        return compileParsed(pattern, RegexpParser.parse(pattern, parseFlags), parseFlags, options, scanPlanMode);
+        return compileParsed(pattern, RegexpParser.parse(pattern, options.parseFlags()), options, scanPlanMode);
     }
 
-    /// Compiles `parsed`, the parse of `pattern` under `parseFlags`, as
+    /// Compiles `parsed`, the parse of `pattern` under `options.parseFlags()`, as
     /// [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not keep its parse
     /// tree, so FilteredRe2 parses the pattern itself and builds its prefilter from the tree. The
     /// caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, Options options)
     {
-        return compileParsed(pattern, parsed, parseFlags, options, ScanPlanMode.DEFAULT);
+        return compileParsed(pattern, parsed, options, ScanPlanMode.DEFAULT);
     }
 
-    private static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
+    private static Re2 compileParsed(Slice pattern, ParseResult parsed, Options options, ScanPlanMode scanPlanMode)
     {
-        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
+        long compileFlags = options.compileFlags();
+        CompileInputs inputs = new CompileInputs(pattern, compileFlags, options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
+        Re2 compiled = create(build(pattern, parsed, compileFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
         if (inputs.generateBytecode()) {
             Re2 generated = CompiledScanRe2.create(compiled);
             if (generated != null) {
@@ -447,6 +535,52 @@ public sealed class Re2
         return RetainedSizes.COMPILE_INPUTS_INSTANCE_SIZE +
                 (compileInputs.pattern() == compiledPattern ? 0 : compileInputs.pattern().getRetainedSize()) +
                 compileInputs.byteFrequencies().estimatedRetainedSize();
+    }
+
+    @Override
+    public boolean find(Slice input)
+    {
+        if (!utf8EmptyMatchBoundaries()) {
+            return super.find(input);
+        }
+        requireNonNull(input, "input is null");
+        return matchInto(input, 0, input.length(), Anchor.UNANCHORED, null, null, null, null);
+    }
+
+    @Override
+    boolean matchInto(
+            Slice text,
+            int start,
+            int end,
+            Anchor anchor,
+            int[] groups,
+            OnePass.Workspace onePassWorkspace,
+            BitState.Workspace bitStateWorkspace,
+            Nfa.Workspace nfaWorkspace)
+    {
+        if (!utf8EmptyMatchBoundaries()) {
+            return super.matchInto(text, start, end, anchor, groups, onePassWorkspace, bitStateWorkspace, nfaWorkspace);
+        }
+        int[] span = groups == null ? new int[2] : groups;
+        int searchStart = start;
+        while (super.matchInto(text, searchStart, end, anchor, span, onePassWorkspace, bitStateWorkspace, nfaWorkspace)) {
+            if (span[0] != span[1] || Utf8.isCharacterBoundary(text, 0, text.length(), span[0])) {
+                return true;
+            }
+            if (anchor != Anchor.UNANCHORED || span[0] == end) {
+                if (groups != null) {
+                    Arrays.fill(groups, -1);
+                }
+                return false;
+            }
+            searchStart = span[0] + 1;
+        }
+        return false;
+    }
+
+    private boolean utf8EmptyMatchBoundaries()
+    {
+        return (flags() & (Regexp.UTF8_EMPTY_MATCH_BOUNDARIES | Regexp.LATIN1)) == Regexp.UTF8_EMPTY_MATCH_BOUNDARIES && canMatchEmpty();
     }
 
     /// Replaces the first match using RE2 rewrite syntax (`\0` through `\9`).
@@ -518,7 +652,7 @@ public sealed class Re2
         while (position <= end) {
             int start = position - base;
             nearScans = nearRequiredLiteralScansInLoop(text, start, searchEnd, nearScans);
-            if (nearScans < 0 || !matchIntoAfterLoopCheck(text, start, searchEnd, groupOffsets)) {
+            if (nearScans < 0 || !matchIntoForReplaceAll(text, start, searchEnd, groupOffsets)) {
                 break;
             }
 
@@ -554,6 +688,24 @@ public sealed class Re2
             appendBytes(out, bytes, position, end - position);
         }
         return new ReplaceAllResult(count, out.slice());
+    }
+
+    private boolean matchIntoForReplaceAll(Slice text, int start, int end, int[] groupOffsets)
+    {
+        if (!utf8EmptyMatchBoundaries()) {
+            return matchIntoAfterLoopCheck(text, start, end, groupOffsets);
+        }
+        int searchStart = start;
+        while (matchIntoAfterLoopCheck(text, searchStart, end, groupOffsets)) {
+            if (groupOffsets[0] != groupOffsets[1] || Utf8.isCharacterBoundary(text, 0, text.length(), groupOffsets[0])) {
+                return true;
+            }
+            if (groupOffsets[0] == end) {
+                return false;
+            }
+            searchStart = groupOffsets[0] + 1;
+        }
+        return false;
     }
 
     /// Expands an RE2 rewrite against the first match, or returns `null` when no match exists.
@@ -636,7 +788,7 @@ public sealed class Re2
         return out.slice();
     }
 
-    private static Re2 compile(Slice pattern, int flags, long maxMemory, ByteFrequencies byteFrequencies, boolean longestMatch, ScanPlanMode scanPlanMode)
+    private static Re2 compile(Slice pattern, long flags, long maxMemory, ByteFrequencies byteFrequencies, boolean longestMatch, ScanPlanMode scanPlanMode)
     {
         requireNonNull(pattern, "pattern is null");
         ParseResult parsed = RegexpParser.parse(pattern, flags);
@@ -644,19 +796,19 @@ public sealed class Re2
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags)
     {
         return compileParsed(pattern, parsed, flags, Options.DEFAULT_MAX_MEMORY);
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags, long maxMemory)
     {
         return compileParsed(pattern, parsed, flags, maxMemory, ByteFrequencies.uniform());
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags, long maxMemory, ByteFrequencies byteFrequencies)
     {
         return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
     }

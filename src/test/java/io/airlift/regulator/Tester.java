@@ -43,7 +43,7 @@ public final class Tester
         FULL_MATCH,
     }
 
-    public record Config(int[] parseFlags, MatchKind[] kinds, boolean includeBacktrack, boolean includeOnePass, boolean includeDfa, boolean includePublicApi)
+    public record Config(long[] parseFlags, MatchKind[] kinds, boolean includeBacktrack, boolean includeOnePass, boolean includeDfa, boolean includePublicApi)
     {
         public Config
         {
@@ -54,7 +54,7 @@ public final class Tester
         public static Config fullMatrix()
         {
             return new Config(
-                    new int[] {
+                    new long[] {
                             SINGLE_LINE,
                             SINGLE_LINE | Regexp.LATIN1,
                             MULTI_LINE,
@@ -73,12 +73,12 @@ public final class Tester
         }
     }
 
-    private record ParseMode(int parseFlags, String desc) {}
+    private record ParseMode(long parseFlags, String desc) {}
 
-    private static final int SINGLE_LINE = Regexp.LIKE_PERL;
-    private static final int MULTI_LINE = Regexp.LIKE_PERL & ~Regexp.ONE_LINE;
+    private static final long SINGLE_LINE = Regexp.LIKE_PERL;
+    private static final long MULTI_LINE = Regexp.LIKE_PERL & ~Regexp.ONE_LINE;
 
-    private static String formatMode(int flags)
+    private static String formatMode(long flags)
     {
         if (flags == SINGLE_LINE) {
             return "single-line";
@@ -124,7 +124,7 @@ public final class Tester
         this.regexpBase64 = Base64.getEncoder().encodeToString(b);
         this.instances = new ArrayList<>();
         for (MatchKind kind : config.kinds()) {
-            for (int flags : config.parseFlags()) {
+            for (long flags : config.parseFlags()) {
                 instances.add(new TestInstance(kind, new ParseMode(flags, formatMode(flags))));
             }
         }

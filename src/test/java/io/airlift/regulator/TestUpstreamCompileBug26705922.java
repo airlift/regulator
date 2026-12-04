@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Ported from upstream RE2: re2/testing/compile_test.cc.
 public class TestUpstreamCompileBug26705922
 {
-    private static Prog compile(String pattern, int flags, boolean reversed)
+    private static Prog compile(String pattern, long flags, boolean reversed)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 

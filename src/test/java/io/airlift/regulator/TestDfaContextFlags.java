@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestDfaContextFlags
 {
-    private static final int MULTI_LINE = Regexp.LIKE_PERL & ~Regexp.ONE_LINE;
+    private static final long MULTI_LINE = Regexp.LIKE_PERL & ~Regexp.ONE_LINE;
 
     @Test
     public void testBeginLineStateUsesContextByteBeforeText()
@@ -77,7 +77,7 @@ public class TestDfaContextFlags
                 .isEqualTo(3);
     }
 
-    private static void assertEndBoundaryAgrees(String pattern, int flags, Slice text, Slice context, boolean anchored)
+    private static void assertEndBoundaryAgrees(String pattern, long flags, Slice text, Slice context, boolean anchored)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(UTF_8)), flags);
 

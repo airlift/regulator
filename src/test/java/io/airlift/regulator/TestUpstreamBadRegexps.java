@@ -110,7 +110,7 @@ public class TestUpstreamBadRegexps
         return new RawBytesPattern(b, debug);
     }
 
-    private static void assertInvalid(Pattern pattern, int flags)
+    private static void assertInvalid(Pattern pattern, long flags)
     {
         assertThatThrownBy(() -> RegexpParser.parse(pattern.bytes(), flags))
                 .as("expected invalid pattern %s with flags 0x%x", pattern.debugString(), flags)

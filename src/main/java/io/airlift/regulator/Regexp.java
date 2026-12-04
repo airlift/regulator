@@ -38,54 +38,59 @@ final class Regexp
 {
     // Parse flags (re2/regexp.h). Keep bit values in sync with pinned upstream.
     // Single-bit flags.
-    static final int FOLD_CASE = 1 << 0;
-    static final int LITERAL = 1 << 1;
-    static final int CLASS_NEWLINE = 1 << 2;
-    static final int DOT_MATCHES_NEWLINE = 1 << 3;
-    static final int ONE_LINE = 1 << 4;
-    static final int LATIN1 = 1 << 5;
-    static final int NON_GREEDY = 1 << 6;
-    static final int PERL_CLASSES = 1 << 7;
-    static final int PERL_WORD_BOUNDARY = 1 << 8;
-    static final int PERL_EXTENSIONS = 1 << 9;
-    static final int UNICODE_GROUPS = 1 << 10;
-    static final int NEVER_NEWLINE = 1 << 11;
-    static final int NEVER_CAPTURE = 1 << 12;
+    static final long FOLD_CASE = 1L << 0;
+    static final long LITERAL = 1L << 1;
+    static final long CLASS_NEWLINE = 1L << 2;
+    static final long DOT_MATCHES_NEWLINE = 1L << 3;
+    static final long ONE_LINE = 1L << 4;
+    static final long LATIN1 = 1L << 5;
+    static final long NON_GREEDY = 1L << 6;
+    static final long PERL_CLASSES = 1L << 7;
+    static final long PERL_WORD_BOUNDARY = 1L << 8;
+    static final long PERL_EXTENSIONS = 1L << 9;
+    static final long UNICODE_GROUPS = 1L << 10;
+    static final long NEVER_NEWLINE = 1L << 11;
+    static final long NEVER_CAPTURE = 1L << 12;
 
     // ASCII-only case folding, used by the Java parser and by alternation merging. This is not an
     // upstream RE2 flag.
-    static final int ASCII_FOLD_CASE = 1 << 14;
-    static final int WAS_DOLLAR = 1 << 15;
-    static final int FINAL_LINE_END = 1 << 16;
-    static final int UNICODE_WORD_BOUNDARY = 1 << 17;
-    static final int FULL_CASE_FOLD = 1 << 18;
-    static final int JAVA_UNIX_LINES = 1 << 19;
-    static final int JAVA_UNICODE_CASE = 1 << 20;
-    static final int JAVA_UNICODE_CHARACTER_CLASS = 1 << 21;
-    static final int JAVA_COMMENTS = 1 << 22;
-    static final int JAVA_FINAL_END = 1 << 23;
-    static final int JAVA_LINE = 1 << 24;
-    static final int JAVA_WORD_BOUNDARY = 1 << 25;
-    static final int TRINO_LINE = 1 << 26;
+    static final long ASCII_FOLD_CASE = 1L << 14;
+    static final long WAS_DOLLAR = 1L << 15;
+    static final long FINAL_LINE_END = 1L << 16;
+    static final long UNICODE_WORD_BOUNDARY = 1L << 17;
+    static final long FULL_CASE_FOLD = 1L << 18;
+    static final long JAVA_UNIX_LINES = 1L << 19;
+    static final long JAVA_UNICODE_CASE = 1L << 20;
+    static final long JAVA_UNICODE_CHARACTER_CLASS = 1L << 21;
+    static final long JAVA_COMMENTS = 1L << 22;
+    static final long JAVA_FINAL_END = 1L << 23;
+    static final long JAVA_LINE = 1L << 24;
+    static final long JAVA_WORD_BOUNDARY = 1L << 25;
+    static final long TRINO_LINE = 1L << 26;
     // Pattern-level Rust crate search semantics: a matcher region keeps the whole input as
     // assertion context, an empty match that splits a UTF-8 character is skipped, and iteration
     // skips an empty match ending where the previous match ended. With LATIN1, which is the
     // crate's bytes API, an empty match may split a character.
-    static final int RUST_SEARCH = 1 << 27;
+    static final long RUST_SEARCH = 1L << 27;
     // Rust crate assertions. On BEGIN_LINE and END_LINE, RUST_ASSERTION selects the crate's
     // CRLF multi-line anchors. On WORD_BOUNDARY it selects the crate's start boundary, or with
     // RUST_WORD_END its end boundary; RUST_WORD_HALF checks only that boundary's non-word side.
     // JAVA_UNICODE_CHARACTER_CLASS selects Unicode word characters. With JAVA_WORD_BOUNDARY,
-    // RUST_ASSERTION selects the crate's Unicode \b and \B instead. Bit 13 is now the only free
-    // parse-flag bit; CompiledPattern uses bit 31 for the compiler dialect.
-    static final int RUST_ASSERTION = 1 << 28;
-    static final int RUST_WORD_END = 1 << 29;
-    static final int RUST_WORD_HALF = 1 << 30;
+    // RUST_ASSERTION selects the crate's Unicode \b and \B instead. CompiledPattern reserves bit
+    // 63 for the compiler dialect.
+    static final long RUST_ASSERTION = 1L << 28;
+    static final long RUST_WORD_END = 1L << 29;
+    static final long RUST_WORD_HALF = 1L << 30;
+    static final long EXTENDED_UNICODE_PROPERTIES = 1L << 31;
+    static final long NO_ANY_BYTE = 1L << 32;
+    // RE2 search-behavior flags (applied at compile time, not passed to RegexpParser).
+    static final long UTF8_EMPTY_MATCH_BOUNDARIES = 1L << 33;
+    static final long NO_EMPTY_AFTER_MATCH = 1L << 34;
 
     // Composite flag groups and masks.
-    static final int MATCH_NEWLINE = CLASS_NEWLINE | DOT_MATCHES_NEWLINE;
-    static final int LIKE_PERL = CLASS_NEWLINE | ONE_LINE | PERL_CLASSES | PERL_WORD_BOUNDARY | PERL_EXTENSIONS | UNICODE_GROUPS;
-    static final int ALL_PARSE_FLAGS = (1 << 31) - 1;
+    static final long MATCH_NEWLINE = CLASS_NEWLINE | DOT_MATCHES_NEWLINE;
+    static final long LIKE_PERL = CLASS_NEWLINE | ONE_LINE | PERL_CLASSES | PERL_WORD_BOUNDARY | PERL_EXTENSIONS | UNICODE_GROUPS;
+    static final long ALL_PARSE_FLAGS = (1L << 33) - 1;
 
     // util/utf.h Runemax
     static final int RUNEMAX = 0x10FFFF;
@@ -93,7 +98,7 @@ final class Regexp
     private static final Regexp[] NO_CHILDREN = new Regexp[0];
 
     private final RegexpOp op;
-    private final int parseFlags;
+    private final long parseFlags;
     // Never mutated, and shared with the nodes built from this node's children() view.
     private final Regexp[] children;
 
@@ -136,7 +141,7 @@ final class Regexp
 
     private Regexp(
             RegexpOp op,
-            int parseFlags,
+            long parseFlags,
             List<Regexp> children,
             int rune,
             int[] runes,
@@ -165,7 +170,7 @@ final class Regexp
         return op;
     }
 
-    int parseFlags()
+    long parseFlags()
     {
         return parseFlags;
     }
@@ -543,7 +548,7 @@ final class Regexp
     /// `s`, whose fold orbits leave ASCII, so every ASCII literal qualifies. An ASCII letter
     /// pair such as `[Kk]` simplifies to that form. With full case folding the compiler
     /// matches the whole orbit, which [#supportsAsciiFold] checks.
-    static boolean foldsAsAsciiPairs(int parseFlags, int[] literalRunes, CaseFolding caseFolding)
+    static boolean foldsAsAsciiPairs(long parseFlags, int[] literalRunes, CaseFolding caseFolding)
     {
         if ((parseFlags & FULL_CASE_FOLD) != 0) {
             return supportsAsciiFold(literalRunes, caseFolding);
@@ -819,73 +824,73 @@ final class Regexp
         return matchId;
     }
 
-    static Regexp noMatch(int parseFlags)
+    static Regexp noMatch(long parseFlags)
     {
         return new Regexp(RegexpOp.NO_MATCH, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp emptyMatch(int parseFlags)
+    static Regexp emptyMatch(long parseFlags)
     {
         return new Regexp(RegexpOp.EMPTY_MATCH, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp anyChar(int parseFlags)
+    static Regexp anyChar(long parseFlags)
     {
         return new Regexp(RegexpOp.ANY_CHAR, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp anyByte(int parseFlags)
+    static Regexp anyByte(long parseFlags)
     {
         return new Regexp(RegexpOp.ANY_BYTE, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp beginLine(int parseFlags)
+    static Regexp beginLine(long parseFlags)
     {
         return new Regexp(RegexpOp.BEGIN_LINE, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp endLine(int parseFlags)
+    static Regexp endLine(long parseFlags)
     {
         return new Regexp(RegexpOp.END_LINE, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp wordBoundary(int parseFlags)
+    static Regexp wordBoundary(long parseFlags)
     {
         return new Regexp(RegexpOp.WORD_BOUNDARY, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp noWordBoundary(int parseFlags)
+    static Regexp noWordBoundary(long parseFlags)
     {
         return new Regexp(RegexpOp.NO_WORD_BOUNDARY, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp beginText(int parseFlags)
+    static Regexp beginText(long parseFlags)
     {
         return new Regexp(RegexpOp.BEGIN_TEXT, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp endText(int parseFlags)
+    static Regexp endText(long parseFlags)
     {
         return new Regexp(RegexpOp.END_TEXT, parseFlags, List.of(), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp literal(int parseFlags, int rune)
+    static Regexp literal(long parseFlags, int rune)
     {
         return new Regexp(RegexpOp.LITERAL, parseFlags, List.of(), rune, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp literalString(int parseFlags, int[] runes)
+    static Regexp literalString(long parseFlags, int[] runes)
     {
         requireNonNull(runes, "runes is null");
         return new Regexp(RegexpOp.LITERAL_STRING, parseFlags, List.of(), 0, runes.clone(), null, 0, null, 0, 0, 0);
     }
 
-    static Regexp charClass(int parseFlags, CharClass charClass)
+    static Regexp charClass(long parseFlags, CharClass charClass)
     {
         return new Regexp(RegexpOp.CHAR_CLASS, parseFlags, List.of(), 0, null, requireNonNull(charClass, "charClass is null"), 0, null, 0, 0, 0);
     }
 
-    static Regexp capture(int parseFlags, Regexp child, int captureIndex, Slice name)
+    static Regexp capture(long parseFlags, Regexp child, int captureIndex, Slice name)
     {
         requireNonNull(child, "child is null");
         if (captureIndex <= 0) {
@@ -894,19 +899,19 @@ final class Regexp
         return new Regexp(RegexpOp.CAPTURE, parseFlags, List.of(child), 0, null, null, captureIndex, name, 0, 0, 0);
     }
 
-    static Regexp star(int parseFlags, Regexp child)
+    static Regexp star(long parseFlags, Regexp child)
     {
         requireNonNull(child, "child is null");
         return starPlusOrQuest(RegexpOp.STAR, parseFlags, child);
     }
 
-    static Regexp plus(int parseFlags, Regexp child)
+    static Regexp plus(long parseFlags, Regexp child)
     {
         requireNonNull(child, "child is null");
         return starPlusOrQuest(RegexpOp.PLUS, parseFlags, child);
     }
 
-    static Regexp quest(int parseFlags, Regexp child)
+    static Regexp quest(long parseFlags, Regexp child)
     {
         requireNonNull(child, "child is null");
         return starPlusOrQuest(RegexpOp.QUEST, parseFlags, child);
@@ -917,7 +922,7 @@ final class Regexp
     /// This is needed for fidelity with upstream `simplify.cc`, which builds unary
     /// regexps directly (instead of calling `Regexp::Star/Plus/Quest`) so that
     /// simplification preserves forms like `(?:a+)*` rather than rewriting them to `a*`.
-    static Regexp rawUnary(RegexpOp operator, int parseFlags, Regexp child)
+    static Regexp rawUnary(RegexpOp operator, long parseFlags, Regexp child)
     {
         requireNonNull(operator, "operator is null");
         requireNonNull(child, "child is null");
@@ -927,7 +932,7 @@ final class Regexp
         return new Regexp(operator, parseFlags, List.of(child), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    private static Regexp starPlusOrQuest(RegexpOp operator, int parseFlags, Regexp child)
+    private static Regexp starPlusOrQuest(RegexpOp operator, long parseFlags, Regexp child)
     {
         // Squash **, ++ and ??.
         if (operator == child.op() && parseFlags == child.parseFlags()) {
@@ -948,7 +953,7 @@ final class Regexp
         return new Regexp(operator, parseFlags, List.of(child), 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp repeat(int parseFlags, Regexp child, int min, int max)
+    static Regexp repeat(long parseFlags, Regexp child, int min, int max)
     {
         requireNonNull(child, "child is null");
         if (min < 0) {
@@ -960,7 +965,7 @@ final class Regexp
         return new Regexp(RegexpOp.REPEAT, parseFlags, List.of(child), 0, null, null, 0, null, min, max, 0);
     }
 
-    static Regexp concat(int parseFlags, List<Regexp> children)
+    static Regexp concat(long parseFlags, List<Regexp> children)
     {
         requireNonNull(children, "children is null");
         if (children.size() < 2) {
@@ -969,7 +974,7 @@ final class Regexp
         return new Regexp(RegexpOp.CONCAT, parseFlags, children, 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp alternate(int parseFlags, List<Regexp> children)
+    static Regexp alternate(long parseFlags, List<Regexp> children)
     {
         requireNonNull(children, "children is null");
         if (children.size() < 2) {
@@ -978,7 +983,7 @@ final class Regexp
         return new Regexp(RegexpOp.ALTERNATE, parseFlags, children, 0, null, null, 0, null, 0, 0, 0);
     }
 
-    static Regexp haveMatch(int parseFlags, int matchId)
+    static Regexp haveMatch(long parseFlags, int matchId)
     {
         if (matchId < 0) {
             throw new IllegalArgumentException("matchId must be >= 0");
@@ -988,7 +993,7 @@ final class Regexp
 
     static final int MAX_REPEAT = 1000;
 
-    static int maxRune(int parseFlags)
+    static int maxRune(long parseFlags)
     {
         return (parseFlags & LATIN1) == 0 ? RUNEMAX : 0xFF;
     }
@@ -1025,7 +1030,7 @@ final class Regexp
     @Override
     public int hashCode()
     {
-        int result = 31 * op.hashCode() + equalityFlags();
+        int result = 31 * op.hashCode() + Long.hashCode(equalityFlags());
 
         return switch (op) {
             case NO_MATCH, EMPTY_MATCH, ANY_CHAR, ANY_BYTE, BEGIN_LINE, END_LINE, WORD_BOUNDARY, NO_WORD_BOUNDARY, BEGIN_TEXT, END_TEXT -> result;
@@ -1048,7 +1053,7 @@ final class Regexp
         };
     }
 
-    private int equalityFlags()
+    private long equalityFlags()
     {
         return switch (op) {
             case BEGIN_LINE -> {

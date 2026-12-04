@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 public class TestRe2Api
 {
-    private static final int DEFAULT_FLAGS = LIKE_PERL;
+    private static final long DEFAULT_FLAGS = LIKE_PERL;
 
     @Test
     public void testFindAndMatches()

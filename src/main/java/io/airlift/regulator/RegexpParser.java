@@ -36,7 +36,7 @@ final class RegexpParser
 {
     private RegexpParser() {}
 
-    public static ParseResult parse(Slice pattern, int parseFlags)
+    public static ParseResult parse(Slice pattern, long parseFlags)
     {
         requireNonNull(pattern, "pattern is null");
         if ((parseFlags & Regexp.LATIN1) == 0) {
@@ -78,7 +78,7 @@ final class RegexpParser
         private final CaseFolding caseFolding;
         private int index;
 
-        private int flags;
+        private long flags;
         private int capturingGroupCount;
         private boolean hasCaptureNames;
         private boolean inQuote;
@@ -86,7 +86,7 @@ final class RegexpParser
         // found none. A later lookahead would search the same exhausted suffix.
         private int posixTerminatorAbsentFrom = Integer.MAX_VALUE;
 
-        Parser(Slice pattern, int flags, CaseFolding caseFolding)
+        Parser(Slice pattern, long flags, CaseFolding caseFolding)
         {
             this.bytes = pattern.byteArray();
             this.start = pattern.byteArrayOffset();
@@ -216,17 +216,17 @@ final class RegexpParser
 
         private static final class ExpressionBuilder
         {
-            private final int expressionFlags;
-            private int concatenationFlags;
+            private final long expressionFlags;
+            private long concatenationFlags;
             private final List<Regexp> alternatives = new ArrayList<>();
             private final List<Regexp> concatenation = new ArrayList<>();
             // Pending literal runes, flushed into one literal string node. Kept as a plain
             // array so accumulating a long literal does not box each rune.
             private int[] literalRunes = new int[16];
             private int literalRuneCount;
-            private int literalFlags;
+            private long literalFlags;
 
-            ExpressionBuilder(int flags)
+            ExpressionBuilder(long flags)
             {
                 this.expressionFlags = flags;
                 this.concatenationFlags = flags;
@@ -252,7 +252,7 @@ final class RegexpParser
                 concatenation.add(atom);
             }
 
-            void nextAlternative(int flags)
+            void nextAlternative(long flags)
             {
                 alternatives.add(buildConcatenation());
                 concatenationFlags = flags;
@@ -296,13 +296,13 @@ final class RegexpParser
 
         private record GroupFrame(
                 ExpressionBuilder expression,
-                int restoreFlags,
-                int groupFlags,
+                long restoreFlags,
+                long groupFlags,
                 boolean capturing,
                 int captureIndex,
                 Slice name)
         {
-            static GroupFrame root(int flags)
+            static GroupFrame root(long flags)
             {
                 return new GroupFrame(new ExpressionBuilder(flags), flags, flags, false, -1, null);
             }
@@ -455,7 +455,7 @@ final class RegexpParser
                 nonGreedy = greedyByDefault;
             }
 
-            int nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
+            long nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
 
             return switch (repetitionOperator) {
                 case STAR -> Regexp.star(nodeFlags, atom);
@@ -603,7 +603,7 @@ final class RegexpParser
 
         private GroupFrame parseGroupStart()
         {
-            int groupFlags = flags;
+            long groupFlags = flags;
             int groupStart = index;
             consumeByte('(');
             boolean capturing = (flags & Regexp.NEVER_CAPTURE) == 0;
@@ -649,7 +649,7 @@ final class RegexpParser
                 }
                 else {
                     // Inline flags like (?m), (?-m), (?s:...), (?U:...), ...
-                    int saved = flags;
+                    long saved = flags;
                     flags = parseInlineFlags(saved, groupStart);
 
                     if (atEnd()) {
@@ -675,9 +675,9 @@ final class RegexpParser
             return new GroupFrame(new ExpressionBuilder(flags), groupFlags, groupFlags, capturing, captureIndex, name);
         }
 
-        private int parseInlineFlags(int base, int groupStart)
+        private long parseInlineFlags(long base, int groupStart)
         {
-            int inlineFlags = base;
+            long inlineFlags = base;
             boolean negated = false;
             boolean sawFlags = false;
 
@@ -771,7 +771,7 @@ final class RegexpParser
 
         private Regexp parseCharClass()
         {
-            int nodeFlags = flags;
+            long nodeFlags = flags;
             int classStart = index;
             consumeByte('[');
             boolean negate = false;
@@ -918,7 +918,7 @@ final class RegexpParser
             return captureNameClassBuilder.toCharClass();
         }
 
-        private boolean tryParsePosixCharClass(int parseFlags, CharClassBuilder characterClassBuilder)
+        private boolean tryParsePosixCharClass(long parseFlags, CharClassBuilder characterClassBuilder)
         {
             if (peekByte() != '[' || index + 1 >= end || bytes[index + 1] != ':') {
                 return false;
@@ -1021,7 +1021,7 @@ final class RegexpParser
             return next != ']';
         }
 
-        private int parseClassAtomRune(int flags)
+        private int parseClassAtomRune(long flags)
         {
             if (atEnd()) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_CLASS, null);
@@ -1075,7 +1075,7 @@ final class RegexpParser
                     yield Regexp.endText(flags);
                 }
                 case 'C' -> {
-                    if ((flags & Regexp.PERL_EXTENSIONS) == 0) {
+                    if ((flags & Regexp.PERL_EXTENSIONS) == 0 || (flags & Regexp.NO_ANY_BYTE) != 0) {
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
                     yield Regexp.anyByte(flags);
@@ -1157,8 +1157,9 @@ final class RegexpParser
             };
         }
 
-        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, int parseFlags, int sequenceStart)
+        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, long parseFlags, int sequenceStart)
         {
+            boolean extended = (parseFlags & Regexp.EXTENDED_UNICODE_PROPERTIES) != 0;
             // Supports \pL and \p{...}. Only a braced name takes a leading '^' to invert; a bare
             // \p^ names the unknown group ^.
             if (!atEnd() && peekByte() == '{') {
@@ -1178,7 +1179,29 @@ final class RegexpParser
                 }
 
                 String name = new String(bytes, nameStart, nameEnd - nameStart, StandardCharsets.UTF_8);
-                CharClass group = lookupUnicodeGroup(name);
+                CharClass group;
+                if (extended) {
+                    int separator = name.indexOf("!=");
+                    if (separator >= 0) {
+                        sign = -sign;
+                        group = RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 2), true).charClass();
+                    }
+                    else {
+                        separator = name.indexOf(':');
+                        if (separator < 0) {
+                            separator = name.indexOf('=');
+                        }
+                        if (separator >= 0) {
+                            group = RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 1), true).charClass();
+                        }
+                        else {
+                            group = RustUnicodeProperties.resolveName(name, true).charClass();
+                        }
+                    }
+                }
+                else {
+                    group = lookupUnicodeGroup(name);
+                }
                 if (group == null) {
                     throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                 }
@@ -1190,7 +1213,9 @@ final class RegexpParser
             readRune(parseFlags);
 
             String name = new String(bytes, nameStart, index - nameStart, StandardCharsets.UTF_8);
-            CharClass group = lookupUnicodeGroup(name);
+            CharClass group = extended
+                    ? RustUnicodeProperties.resolveName(name, true).charClass()
+                    : lookupUnicodeGroup(name);
             if (group == null) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
             }
@@ -1219,7 +1244,7 @@ final class RegexpParser
             return UnicodeGroups.script(name);
         }
 
-        private Regexp perlDigits(int flags, boolean negate)
+        private Regexp perlDigits(long flags, boolean negate)
         {
             if (!negate) {
                 return Regexp.charClass(flags & ~Regexp.FOLD_CASE, PERL_DIGITS_CLASS);
@@ -1227,17 +1252,17 @@ final class RegexpParser
             return perlCharClass(flags, negate, PERL_DIGITS_CLASS);
         }
 
-        private Regexp perlSpaces(int flags, boolean negate)
+        private Regexp perlSpaces(long flags, boolean negate)
         {
             return perlCharClass(flags, negate, PERL_SPACES_CLASS);
         }
 
-        private Regexp perlWord(int flags, boolean negate)
+        private Regexp perlWord(long flags, boolean negate)
         {
             return perlCharClass(flags, negate, PERL_WORD_CLASS);
         }
 
-        private Regexp perlCharClass(int flags, boolean negate, CharClass group)
+        private Regexp perlCharClass(long flags, boolean negate, CharClass group)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             addGroup(characterClassBuilder, group, negate ? -1 : 1, flags, caseFolding);
@@ -1273,7 +1298,7 @@ final class RegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private int parseHexEscape(int flags, int sequenceStart)
+        private int parseHexEscape(long flags, int sequenceStart)
         {
             // Supports \xNN and \x{...} with any number of hex digits (>= 1).
             int runeMax = Regexp.maxRune(flags);
@@ -1321,7 +1346,7 @@ final class RegexpParser
             return value;
         }
 
-        private int parseOctalEscape(int firstDigit, int flags, int sequenceStart)
+        private int parseOctalEscape(int firstDigit, long flags, int sequenceStart)
         {
             // A single non-zero octal digit would be a backreference (unsupported here),
             // so require at least one more octal digit for '1'..'7'.
@@ -1391,7 +1416,7 @@ final class RegexpParser
             return Regexp.literal(flags, rune);
         }
 
-        private int readRune(int flags)
+        private int readRune(long flags)
         {
             if ((flags & Regexp.LATIN1) != 0) {
                 return consumeByte() & 0xFF;

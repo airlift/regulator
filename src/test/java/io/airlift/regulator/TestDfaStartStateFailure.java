@@ -280,7 +280,7 @@ public class TestDfaStartStateFailure
 
     private static Prog compile(String pattern, boolean latin1, boolean reversed)
     {
-        int flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
+        long flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
         ParseResult parsed = RegexpParser.parse(utf8Slice(pattern), flags);
         Prog program = Compiler.compile(parsed.regexp(), reversed, 0);
         program.setDfaMemory(64L << 20);

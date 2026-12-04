@@ -218,7 +218,7 @@ public class TestUpstreamSimplifyToString
                 new Case("(?:(?:a){0,1}){0,}", "a*"),
                 new Case("(?:(?:a){0,1}){1,}", "a*"));
 
-        int flags = Regexp.MATCH_NEWLINE | (Regexp.LIKE_PERL & ~Regexp.ONE_LINE);
+        long flags = Regexp.MATCH_NEWLINE | (Regexp.LIKE_PERL & ~Regexp.ONE_LINE);
 
         for (Case c : cases) {
             ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(c.pattern().getBytes(StandardCharsets.UTF_8)), flags);

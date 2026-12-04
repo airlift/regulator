@@ -36,7 +36,7 @@ public class TestCompilerDotRegression
         assertCompilesQuickly("^.........$", Regexp.LIKE_PERL, Duration.ofSeconds(1));
     }
 
-    private static void assertCompilesQuickly(String regexp, int parseFlags, Duration timeout)
+    private static void assertCompilesQuickly(String regexp, long parseFlags, Duration timeout)
     {
         Slice bytes = Slices.wrappedBuffer(regexp.getBytes(UTF_8));
         ParseResult parsed = RegexpParser.parse(bytes, parseFlags);

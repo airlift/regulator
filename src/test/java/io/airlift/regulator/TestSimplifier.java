@@ -59,7 +59,7 @@ public class TestSimplifier
     @Test
     public void testFullClassUsesAnyCharWithoutChangingDotFlags()
     {
-        for (int flags : List.of(Regexp.LIKE_PERL, Regexp.LIKE_PERL | Regexp.DOT_MATCHES_NEWLINE)) {
+        for (long flags : List.of(Regexp.LIKE_PERL, Regexp.LIKE_PERL | Regexp.DOT_MATCHES_NEWLINE)) {
             Regexp parsed = RegexpParser.parse(utf8Slice("[\\s\\S]"), flags).regexp();
             assertThat(parsed.op()).isEqualTo(RegexpOp.CHAR_CLASS);
             Regexp simplified = Simplifier.simplify(parsed, CaseFolding.RE2);

@@ -25,7 +25,7 @@ public class TestCharClassNewlinePolicy
     @Test
     public void testNegatedCharClassExcludesNewlineWhenClassNlIsOff()
     {
-        int flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1;
+        long flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1;
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer("[^ab]".getBytes(StandardCharsets.UTF_8)), flags);
 
         assertThat(RegexpDump.dump(parsed.regexp())).isEqualTo("cc{0-0x9 0xb-0x60 0x63-0xff}");
@@ -34,7 +34,7 @@ public class TestCharClassNewlinePolicy
     @Test
     public void testNegatedCharClassIncludesNewlineWhenClassNlIsOn()
     {
-        int flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1 | Regexp.CLASS_NEWLINE;
+        long flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1 | Regexp.CLASS_NEWLINE;
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer("[^ab]".getBytes(StandardCharsets.UTF_8)), flags);
 
         assertThat(RegexpDump.dump(parsed.regexp())).isEqualTo("cc{0-0x60 0x63-0xff}");

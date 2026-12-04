@@ -99,7 +99,7 @@ abstract sealed class CompiledPattern
 
     // Internal construction metadata, stored outside the parser flag range to preserve the
     // pattern's compact object layout. It is consulted only by lazy reverse-program compilation.
-    private static final int TRINO_COMPILER_DIALECT_FLAG = 1 << 31;
+    private static final long TRINO_COMPILER_DIALECT_FLAG = 1L << 63;
     // The forward share of the largest budget; no budget's share is larger.
     private static final long LARGEST_FORWARD_MEMORY = Long.MAX_VALUE - Long.MAX_VALUE / 3;
 
@@ -204,7 +204,7 @@ abstract sealed class CompiledPattern
     ///         literal that its candidate cursor searches for instead, whose memory is reserved, or
     ///         `null`
     record Analysis(
-            int flags,
+            long flags,
             long maxMemory,
             Compiler.Dialect compilerDialect,
             boolean longestMatch,
@@ -240,7 +240,7 @@ abstract sealed class CompiledPattern
         }
     }
 
-    private final int flags;
+    private final long flags;
     private final long maxMemory;
     private final Slice pattern;
     private final ExpressionAnalysis expressionAnalysis;
@@ -446,7 +446,7 @@ abstract sealed class CompiledPattern
     /// dialect, a Rust pattern in the Rust dialect, and an RE2 pattern in the RE2 dialect. The
     /// caller passes a private snapshot that it never mutates. `scanPlanMode` decides whether the
     /// scan plan of an eligible shape is built, and how it runs.
-    static Analysis analyzeParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies, Compiler.Dialect compilerDialect, ScanPlanMode scanPlanMode)
+    static Analysis analyzeParsed(Slice pattern, ParseResult parsed, long flags, long maxMemory, ByteFrequencies byteFrequencies, Compiler.Dialect compilerDialect, ScanPlanMode scanPlanMode)
     {
         requireNonNull(pattern, "pattern is null");
         requireNonNull(parsed, "parsed is null");
@@ -459,7 +459,7 @@ abstract sealed class CompiledPattern
 
     /// Analyzes a pattern parsed by the Trino frontend. The caller passes a private snapshot that
     /// it never mutates. `scanPlanMode` selects the scan plan to build.
-    static Analysis analyzeParsedForTrino(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies, ScanPlanMode scanPlanMode)
+    static Analysis analyzeParsedForTrino(Slice pattern, ParseResult parsed, long flags, long maxMemory, ByteFrequencies byteFrequencies, ScanPlanMode scanPlanMode)
     {
         requireNonNull(pattern, "pattern is null");
         requireNonNull(parsed, "parsed is null");
@@ -535,7 +535,7 @@ abstract sealed class CompiledPattern
             Regexp normalizedRegexp,
             CaseFolding caseFolding,
             FixedWidthByteSpanMatcher fixedWidthMatcher,
-            int flags,
+            long flags,
             long maxMemory)
     {
         long forwardMemory = forwardMemory(maxMemory);
@@ -603,7 +603,7 @@ abstract sealed class CompiledPattern
     static Analysis build(
             Slice pattern,
             ParseResult parsed,
-            int flags,
+            long flags,
             long maxMemory,
             ByteFrequencies byteFrequencies,
             boolean longestMatch,
@@ -639,7 +639,7 @@ abstract sealed class CompiledPattern
     static RegexpCompileMemoryLimitException withRequiredTrinoBudget(
             RegexpCompileMemoryLimitException rejection,
             ParseResult parsed,
-            int flags,
+            long flags,
             long maxMemory,
             LiteralAlternationSpanMatcher literalAlternationMatcher)
     {
@@ -704,7 +704,7 @@ abstract sealed class CompiledPattern
     /// compiles the pattern, or [Compiler#NO_BUDGET] where no budget does. The set's tries and
     /// extending literals take what the placeholder program leaves of the forward budget; the
     /// check that the set is the shape's route is left out, which only lowers the bound.
-    private static long requiredLiteralSetWithoutProgramBudget(ParseResult parsed, int flags, long maxMemory, Compiler.Dialect compilerDialect)
+    private static long requiredLiteralSetWithoutProgramBudget(ParseResult parsed, long flags, long maxMemory, Compiler.Dialect compilerDialect)
     {
         long setMemory = LiteralSetSpanMatcher.leastMemoryWithExtendingLiterals(parsed.regexp(), forwardMemory(maxMemory));
         if (setMemory == Compiler.NO_BUDGET) {
@@ -716,7 +716,7 @@ abstract sealed class CompiledPattern
     /// Returns the least forward budget with which the placeholder program, a no-match that holds
     /// only the program's own instructions, compiles and leaves `routeMemory` of its DFA
     /// allowance for the route that takes it.
-    private static long placeholderProgramMemory(int flags, Compiler.Dialect compilerDialect, CaseFolding caseFolding, long routeMemory)
+    private static long placeholderProgramMemory(long flags, Compiler.Dialect compilerDialect, CaseFolding caseFolding, long routeMemory)
     {
         Prog placeholderProgram = Compiler.compileNormalized(Regexp.noMatch(flags), false, 0, compilerDialect, caseFolding);
         return Math.max(Compiler.unflattenedProgramMemory(Compiler.PROGRAM_INSTRUCTIONS), Compiler.estimatedProgramMemory(placeholderProgram) + routeMemory);
@@ -767,7 +767,7 @@ abstract sealed class CompiledPattern
     /// The pattern keeps no reverse expression and no required bytes, and its placeholder program
     /// has no DFA memory, so no DFA or cursor of it ever runs; every call of it runs the set (see
     /// [#matchInternalOnLiteralSet]).
-    private static Analysis analyzeLiteralSetWithoutProgram(Slice pattern, ParseResult parsed, int flags, long maxMemory, Compiler.Dialect compilerDialect)
+    private static Analysis analyzeLiteralSetWithoutProgram(Slice pattern, ParseResult parsed, long flags, long maxMemory, Compiler.Dialect compilerDialect)
     {
         long forwardMemory = forwardMemory(maxMemory);
         Regexp entireRegexp = parsed.regexp();
@@ -827,7 +827,7 @@ abstract sealed class CompiledPattern
     private static Analysis buildWithProgram(
             Slice pattern,
             ParseResult parsed,
-            int flags,
+            long flags,
             long maxMemory,
             ByteFrequencies byteFrequencies,
             boolean longestMatch,
@@ -1227,7 +1227,7 @@ abstract sealed class CompiledPattern
     /// budget, with `positionNfa` reserved between them from `partialProg`'s budget and
     /// configured on it, all before any DFA can snapshot a budget, and builds the table.
     private static Analysis selectRoutes(
-            int flags,
+            long flags,
             long maxMemory,
             Compiler.Dialect compilerDialect,
             boolean longestMatch,
@@ -1617,7 +1617,7 @@ abstract sealed class CompiledPattern
         return OrderedLiteralMatcher.analyze(analysis);
     }
 
-    int flags()
+    long flags()
     {
         return flags & ~TRINO_COMPILER_DIALECT_FLAG;
     }
@@ -1627,8 +1627,7 @@ abstract sealed class CompiledPattern
         if ((flags & TRINO_COMPILER_DIALECT_FLAG) != 0) {
             return Compiler.Dialect.TRINO;
         }
-        // Every Java pattern is a JavaRegexp, a sealed root, so Java's dialect needs no flag bit;
-        // the only free parse-flag bit stays free.
+        // Every Java pattern is a JavaRegexp, a sealed root, so Java's dialect needs no flag bit.
         return this instanceof JavaRegexp ? Compiler.Dialect.JAVA : Compiler.Dialect.RE2;
     }
 

@@ -32,7 +32,7 @@ public class TestUpstreamCompileByteMap
             assertThat(obj.getBoolean("ok")).as("ok: %s", obj).isTrue();
             String pattern = obj.getString("pattern");
             String expected = obj.getString("bytemap");
-            int flags = Integer.decode(obj.getString("flags"));
+            long flags = Long.decode(obj.getString("flags"));
 
             ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 

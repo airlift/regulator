@@ -20,8 +20,9 @@ while (matcher.find()) {
 
 Use `pattern.find(input)` to check for a match, and `pattern.count(input)` to
 count non-overlapping matches. Counting includes empty matches and
-advances exactly as `matcher.find()` does: one UTF-8 code point after an empty
-match, or one byte in Latin-1 mode. These operations avoid retrieving captures
+advances as `matcher.find()` does: one UTF-8 code point after an empty
+match, or one byte in Latin-1 mode, honoring `setUtf8EmptyMatchBoundaries`
+and `setEmptyMatchAfterMatch` when configured. These operations avoid retrieving captures
 and can use more specialized paths than matcher iteration.
 `pattern.forEachMatch(input, consumer)` passes each match's boundaries, the
 ones `matcher.find()` finds, to a consumer; see
@@ -49,7 +50,7 @@ Compare the complete operation on your workload.
 Counted repetitions reject minimum or maximum counts above 1,000. Unbounded
 forms such as `x*` and `x{3,}` remain supported.
 
-Unicode property groups are upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
+Unicode property groups default to upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
 `\PL`, and `\P{Name}` name a General_Category value, the union of a major
 class such as `L`, a script under its long name such as `Greek`, or `Any`, with
 an exact, case-sensitive match. Unassigned code points are in no group except
@@ -58,7 +59,14 @@ data from Regulator's pinned database on every JVM, where upstream's tables are
 Unicode 15.1 data, so scripts and characters added since then, such as Garay,
 match only in Regulator, and code points Unicode has reclassified since then,
 such as U+0295 from `Ll` to `Lo` and U+1171E from `Mn` to `Mc`, are in
-different groups. Case-insensitive matching uses Unicode 18.0 simple case
+different groups. Setting `Re2.Options.setExtendedUnicodeProperties(true)`
+extends `\p` and `\P` lookup to Regulator's pinned Unicode 18.0 property set
+used by `RustRegexp` — General_Category (including `Cn`, `Assigned`, `ASCII`,
+`Any`, `LC`, and `C` including `Cn`), `Script`, `Script_Extensions`, `Age`,
+`Grapheme_Cluster_Break`, `Word_Break`, `Sentence_Break`, binary properties
+such as `White_Space` and `Emoji`, loose alias matching, and `name=value`,
+`name:value`, and `name!=value` forms — while preserving RE2's `\p{Cs}` and
+`\p{^...}` negation. Case-insensitive matching uses Unicode 18.0 simple case
 folding, upstream RE2's rule, on every JVM:
 `(?i)k` matches the Kelvin sign, but `(?i)i` matches neither dotted capital `İ`
 nor dotless small `ı`. Upstream's tables are Unicode 15.1 data, so characters
@@ -82,6 +90,27 @@ literal parsing, newline behavior, captures, case sensitivity, Perl classes,
 word boundaries, one-line mode, and leftmost-longest matching.
 `setNeverCapture` makes every group non-capturing, named groups included,
 where upstream RE2's parser keeps named groups capturing.
+`setExtendedUnicodeProperties` extends `\p` and `\P` beyond upstream RE2's
+category and script names to the supported Unicode 18.0 property families
+listed above, loose alias matching, and `name=value` / `name:value` /
+`name!=value` syntax while keeping `\p{Cs}` and `\p{^...}`.
+`setAnyByteEscape(false)` rejects RE2's `\C` single-byte escape in both UTF-8
+and Latin-1 modes, preventing non-empty matches from consuming raw bytes inside
+multi-byte UTF-8 characters.
+`setUtf8EmptyMatchBoundaries(true)` keeps zero-width matches in UTF-8 mode (such
+as `\B`) on UTF-8 character boundaries within the search context (the whole
+Slice for one-shot searches, or the matcher's logical region for
+`RegexpMatcher`), filtering mid-character empty matches after match selection
+(skipping them in unanchored searches and rejecting them in anchored searches).
+In UTF-8 encoding, pair with `setAnyByteEscape(false)` so no match on valid
+UTF-8 input within the search context can split a multi-byte character (with
+`\C` left enabled, a filtered empty alternative can shadow a `\C` alternative
+at the same non-boundary offset). `Re2Set` in `FIND` mode rejects this option
+in UTF-8 encoding, while `FilteredRe2` honors it during candidate verification.
+`setEmptyMatchAfterMatch(false)` skips an empty match at the end offset of the
+previous match in `RegexpMatcher.find()`, `count()`, and `forEachMatch()`,
+matching `replaceAll()`'s empty-match suppression while keeping each API's
+existing advancement on malformed UTF-8. `Re2Set` ignores this option.
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans

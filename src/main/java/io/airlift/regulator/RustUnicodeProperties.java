@@ -54,6 +54,11 @@ final class RustUnicodeProperties
     /// Resolves a one-letter (`\pL`) or bare-name (`\p{Greek}`) class.
     static Resolution resolveName(String name)
     {
+        return resolveName(name, false);
+    }
+
+    static Resolution resolveName(String name, boolean allowSurrogates)
+    {
         String normalized = normalize(name);
         // The crate treats these abbreviations as general categories, not as the properties they also abbreviate.
         if (!normalized.equals("cf") && !normalized.equals("sc") && !normalized.equals("lc")) {
@@ -66,7 +71,7 @@ final class RustUnicodeProperties
         }
         String generalCategory = canonicalGeneralCategory(normalized);
         if (generalCategory != null) {
-            return generalCategory(generalCategory);
+            return generalCategory(generalCategory, allowSurrogates);
         }
         String script = RustUnicodePropertyTables.SCRIPT.get(normalized);
         if (script != null) {
@@ -78,6 +83,11 @@ final class RustUnicodeProperties
     /// Resolves a `\p{name=value}` or `\p{name:value}` class.
     static Resolution resolveValue(String name, String value)
     {
+        return resolveValue(name, value, false);
+    }
+
+    static Resolution resolveValue(String name, String value, boolean allowSurrogates)
+    {
         String property = RustUnicodePropertyTables.PROPERTY_NAMES.get(normalize(name));
         if (property == null) {
             return PROPERTY_NOT_FOUND;
@@ -85,7 +95,7 @@ final class RustUnicodeProperties
         String normalizedValue = normalize(value);
         if (property.equals("General_Category")) {
             String generalCategory = canonicalGeneralCategory(normalizedValue);
-            return generalCategory == null ? PROPERTY_VALUE_NOT_FOUND : generalCategory(generalCategory);
+            return generalCategory == null ? PROPERTY_VALUE_NOT_FOUND : generalCategory(generalCategory, allowSurrogates);
         }
         if (property.equals("Script")) {
             String script = RustUnicodePropertyTables.SCRIPT.get(normalizedValue);
@@ -122,14 +132,16 @@ final class RustUnicodeProperties
         };
     }
 
-    private static Resolution generalCategory(String generalCategory)
+    private static Resolution generalCategory(String generalCategory, boolean allowSurrogates)
     {
         return switch (generalCategory) {
             case "Any" -> Resolution.found(UnicodeGroups.any());
             case "ASCII" -> Resolution.found(ASCII);
             case "Assigned" -> Resolution.found(UnicodeGroups.assigned());
-            // The crate leaves out surrogates, which a Rust char cannot hold.
-            case "Surrogate" -> PROPERTY_VALUE_NOT_FOUND;
+            // The crate leaves out surrogates, which a Rust char cannot hold; RE2 includes Cs.
+            case "Surrogate" -> allowSurrogates
+                    ? Resolution.found(requireNonNull(UnicodeGroups.generalCategory(generalCategory), "missing General_Category Surrogate"))
+                    : PROPERTY_VALUE_NOT_FOUND;
             default -> Resolution.found(requireNonNull(UnicodeGroups.generalCategory(generalCategory), () -> "missing General_Category " + generalCategory));
         };
     }

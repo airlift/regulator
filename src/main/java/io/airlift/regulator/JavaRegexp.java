@@ -159,9 +159,9 @@ public sealed class JavaRegexp
             return this;
         }
 
-        int parseFlags()
+        long parseFlags()
         {
-            int flags = Regexp.LIKE_PERL;
+            long flags = Regexp.LIKE_PERL;
             if (unixLines) {
                 flags |= Regexp.JAVA_UNIX_LINES;
             }
@@ -195,7 +195,7 @@ public sealed class JavaRegexp
     /// the memory budget, so that a cache keyed on patterns never returns one compiled differently.
     /// The parse flags carry every syntax option. Each shape class and generated class keeps the
     /// inputs of the compile that built it.
-    private record CompileInputs(Slice pattern, int parseFlags, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
+    private record CompileInputs(Slice pattern, long parseFlags, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
 
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the pattern compiles.

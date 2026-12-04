@@ -1184,7 +1184,7 @@ final class InnerLiteralSearch
     // literals of an alternation with it.
     static int appendFoldedElement(Regexp element, byte[] bytes, byte[] masks, int length)
     {
-        int flags = element.parseFlags();
+        long flags = element.parseFlags();
         if ((flags & Regexp.FULL_CASE_FOLD) != 0) {
             return -1;
         }
@@ -1710,7 +1710,7 @@ final class InnerLiteralSearch
     // two ASCII runes outside a case pair and no ASCII rune has a multi-character fold. A folded
     // non-ASCII rune can fold to ASCII, as the Kelvin sign does to k, so it is assumed to consume
     // any byte.
-    private static boolean runeCanConsumeByte(int rune, int flags, byte value)
+    private static boolean runeCanConsumeByte(int rune, long flags, byte value)
     {
         if ((flags & (Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD)) == 0) {
             return rune == value;

@@ -82,7 +82,7 @@ public class TestWordRunMatcher
     public void testRetainedPlanUsesForwardBudget()
     {
         Slice pattern = utf8Slice("\\b\\w+\\b");
-        int flags = JavaRegexp.Options.defaults().parseFlags();
+        long flags = JavaRegexp.Options.defaults().parseFlags();
         ParseResult parsed = JavaRegexpParser.parse(pattern, flags);
         long maxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         Prog control = Compiler.compile(parsed.regexp(), false, maxMemory - maxMemory / 3);

@@ -55,11 +55,11 @@ final class RustRegexpParser
     private static final int ALL_SYNTAX_FLAGS = (1 << 9) - 1;
 
     static final int DEFAULT_NEST_LIMIT = 250;
-    private static final int NODE_FLAGS = Regexp.LIKE_PERL;
+    private static final long NODE_FLAGS = Regexp.LIKE_PERL;
     // A byte construct that can match a byte above 0x7F; an ASCII one is the same as a character.
-    private static final int BYTE_NODE_FLAGS = NODE_FLAGS | Regexp.LATIN1;
+    private static final long BYTE_NODE_FLAGS = NODE_FLAGS | Regexp.LATIN1;
     // A word boundary is RE2's in ASCII mode and the crate's Unicode boundary otherwise.
-    private static final int UNICODE_WORD_BOUNDARY_FLAGS = NODE_FLAGS | Regexp.JAVA_WORD_BOUNDARY | Regexp.JAVA_UNICODE_CHARACTER_CLASS | Regexp.RUST_ASSERTION;
+    private static final long UNICODE_WORD_BOUNDARY_FLAGS = NODE_FLAGS | Regexp.JAVA_WORD_BOUNDARY | Regexp.JAVA_UNICODE_CHARACTER_CLASS | Regexp.RUST_ASSERTION;
 
     // The crate folds case with simple case folding, as RE2 does.
     private static final CaseFolding CASE_FOLDING = CaseFolding.RE2;
@@ -1634,9 +1634,9 @@ final class RustRegexpParser
             };
         }
 
-        private Regexp rustWordBoundary(int kind)
+        private Regexp rustWordBoundary(long kind)
         {
-            int nodeFlags = NODE_FLAGS | Regexp.RUST_ASSERTION | kind;
+            long nodeFlags = NODE_FLAGS | Regexp.RUST_ASSERTION | kind;
             return Regexp.wordBoundary(enabled(UNICODE) ? nodeFlags | Regexp.JAVA_UNICODE_CHARACTER_CLASS : nodeFlags);
         }
 
@@ -1657,7 +1657,7 @@ final class RustRegexpParser
                 return child;
             }
             boolean greedy = repetition.greedy() != enabled(SWAP_GREED);
-            int nodeFlags = greedy ? NODE_FLAGS : NODE_FLAGS | Regexp.NON_GREEDY;
+            long nodeFlags = greedy ? NODE_FLAGS : NODE_FLAGS | Regexp.NON_GREEDY;
             if (max < 0 && min <= 1) {
                 return unaryRepetition(min == 0 ? RegexpOp.STAR : RegexpOp.PLUS, nodeFlags, child);
             }
@@ -1681,7 +1681,7 @@ final class RustRegexpParser
         /// the nesting; the forward program's loop roots keep it near its own size either way.
         /// A translation for testing keeps every repetition of a repetition nested, as the
         /// crate's HIR does.
-        private Regexp unaryRepetition(RegexpOp op, int nodeFlags, Regexp child)
+        private Regexp unaryRepetition(RegexpOp op, long nodeFlags, Regexp child)
         {
             boolean optionalMeetsLoop = op == RegexpOp.QUEST ? child.op() == RegexpOp.PLUS : child.op() == RegexpOp.QUEST;
             if (keepNestedRepetitions || (optionalMeetsLoop && (nodeFlags & Regexp.NON_GREEDY) != 0)) {

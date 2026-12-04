@@ -141,7 +141,7 @@ final class MatchLength
         return -minimum - 1;
     }
 
-    private static int literalString(int[] runes, int parseFlags, CaseFolding caseFolding)
+    private static int literalString(int[] runes, long parseFlags, CaseFolding caseFolding)
     {
         if ((parseFlags & Regexp.FULL_CASE_FOLD) != 0) {
             UnicodeFullCaseFold.ByteLength length = caseFolding.byteLength(runes);
@@ -155,7 +155,7 @@ final class MatchLength
         return result;
     }
 
-    private static int literal(int rune, int parseFlags, CaseFolding caseFolding)
+    private static int literal(int rune, long parseFlags, CaseFolding caseFolding)
     {
         if ((parseFlags & Regexp.FULL_CASE_FOLD) != 0) {
             UnicodeFullCaseFold.ByteLength length = caseFolding.byteLength(new int[] {rune});
@@ -292,7 +292,7 @@ final class MatchLength
         return variable(minimum);
     }
 
-    private static int characterClass(CharClass characterClass, int parseFlags)
+    private static int characterClass(CharClass characterClass, long parseFlags)
     {
         if ((parseFlags & Regexp.LATIN1) != 0) {
             for (int rangeIndex = 0; rangeIndex < characterClass.rangeCount(); rangeIndex++) {

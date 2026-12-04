@@ -244,23 +244,56 @@ RE2's `(?i)k|x` or Java's `(?iu)k|x`, keep their whole orbit.
 
 ## RE2 Unicode Property Groups
 
-RE2 `\p` and `\P` groups come from the pinned Unicode 18.0 database by the
-rule of upstream's generator, `make_unicode_groups.py`: one group for every
-General_Category value that appears in `UnicodeData.txt`, one for the union of
-each major class, such as `L` for `Lu`, `Ll`, `Lt`, `Lm`, and `Lo`, and one for
-every script in `Scripts.txt` under its long name, plus `Any`, which `parse.cc`
-adds. Lookup is an exact, case-sensitive name match, so RE2 accepts `\pL`,
-`\p{Greek}`, `\p{^Greek}`, `\PL`, and `\P{Greek}`, and rejects `\p{greek}`,
-`\p{IsGreek}`, `\p{InGreek}`, `\p{Letter}`, `\p{Cn}`, `\p{LC}`, and
-`\p{Unknown}` with upstream's bad character range error. Unassigned code
-points are in no category, so `\p{C}` is `Cc`, `Cf`, `Co`, and `Cs`.
+By default, RE2 `\p` and `\P` groups come from the pinned Unicode 18.0 database
+by the rule of upstream's generator, `make_unicode_groups.py`: one group for
+every General_Category value that appears in `UnicodeData.txt`, one for the
+union of each major class, such as `L` for `Lu`, `Ll`, `Lt`, `Lm`, and `Lo`,
+and one for every script in `Scripts.txt` under its long name, plus `Any`,
+which `parse.cc` adds. Default lookup is an exact, case-sensitive name match,
+so RE2 accepts `\pL`, `\p{Greek}`, `\p{^Greek}`, `\PL`, and `\P{Greek}`, and
+rejects `\p{greek}`, `\p{IsGreek}`, `\p{InGreek}`, `\p{Letter}`, `\p{Cn}`,
+`\p{LC}`, and `\p{Unknown}` with upstream's bad character range error.
+Unassigned code points are in no category, so `\p{C}` is `Cc`, `Cf`, `Co`, and
+`Cs`.
+
+Opt-in `Re2.Options.setExtendedUnicodeProperties(true)` intentionally extends
+RE2 `\p` and `\P` lookup beyond upstream to the supported Unicode 18.0 property
+families used by `RustRegexp` (`General_Category` including `Cn`, `Assigned`,
+`ASCII`, `Any`, `LC`, and `C` including `Cn`; `Script`, `Script_Extensions`,
+`Age`, `Grapheme_Cluster_Break`, `Word_Break`, `Sentence_Break`; binary
+properties such as `White_Space` and `Emoji`; loose alias matching; and
+`name=value`, `name:value`, `name!=value` forms) while preserving RE2's
+`\p{Cs}` and `\p{^...}` negation.
 
 RE2 previously resolved these names through the JVM registry that serves Java
 and Trino, so it accepted their aliases, blocks, and binary properties, and its
 results followed the JDK's Unicode version. Upstream's tables are Unicode 15.1
-data; groups now differ from upstream only where Unicode 18.0 assigned or
-reclassified code points, such as the scripts added since 15.1, including
+data; default groups now differ from upstream only where Unicode 18.0 assigned
+or reclassified code points, such as the scripts added since 15.1, including
 Garay, Jurchen, Proto_Cuneiform, and Seal.
+
+## RE2 UTF-8 Safety and Empty-Match Options
+
+Upstream RE2 allows `\C` single-byte escapes, allows zero-width assertions such
+as `\B` to match inside a multi-byte UTF-8 character, and emits a trailing
+empty match at the end of the previous match during repeated matching
+(`FindAndConsume` / `count` / `matcher.find`). Regulator preserves all three as
+defaults for upstream compatibility and provides three opt-in `Re2.Options` for
+callers that require valid-UTF-8 match boundaries or `replaceAll`-style
+empty-match suppression during iteration:
+
+- `setAnyByteEscape(false)` rejects `\C` with `BAD_ESCAPE` in both UTF-8 and
+  Latin-1 modes.
+- `setUtf8EmptyMatchBoundaries(true)` skips zero-width matches that would split
+  a valid multi-byte UTF-8 character within the search context in unanchored
+  searches and rejects them in anchored searches (`Re2Set` in `FIND` mode
+  rejects this option in UTF-8 encoding because its many-match DFA does not
+  filter match spans).
+- `setEmptyMatchAfterMatch(false)` skips an empty match at the end offset of
+  the previous match in `RegexpMatcher.find()`, `count()`, and
+  `forEachMatch()`, matching `replaceAll()`'s empty-match suppression while
+  keeping specialized `count()` paths unchanged when the pattern cannot match
+  empty.
 
 ## RE2 Never-Capture Option
 
