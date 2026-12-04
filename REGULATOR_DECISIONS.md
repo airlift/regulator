@@ -100,10 +100,15 @@ semantics.
   default and 64 KiB budgets, the uap-core browser atom set and a set of 2,000
   match IDs at their least budgets, repeated reset/restore, end-text
   transitions, and a 512-ID match payload.
-- A `FilteredRe2` whose atom search exceeded its budget when it was built throws
-  `IllegalStateException` from `matchingPatternIds(input)` and
-  `firstMatchResult(input)` rather than report no match; its methods taking
-  found atom IDs still work.
+- A `FilteredRe2` whose atom search with its many-match DFA exceeds its budget
+  drops the DFA and searches its atoms with the NFA alone, over the same set
+  program, compiled once within the same budget. An atom search whose program
+  alone exceeds the budget or the compiler's instruction limit is left out. Such
+  a collection's `matchingPatternIds(input)` and `firstMatchResult(input)` throw
+  `IllegalStateException` rather than report no match, naming the budget needed,
+  when one is known, and its methods taking found atom IDs still work. Every
+  atom search that built, with its DFA or without, never fails a search for
+  memory.
 - Lazy reverse-program compilation still treats an insufficient reverse budget as
   an execution fallback and runs the submatch engines without a reverse DFA,
   matching upstream behavior.
@@ -5041,12 +5046,17 @@ external scanner; mixed UTF-8 and Latin-1 patterns are rejected by the builder.
 Upstream's `FilteredRE2` leaves the atom search to its caller by design. A
 `FilteredRe2` also builds one, an `Re2Set` of the quoted atoms, so
 `matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call and
-the first match is found once. An atom search that exceeds its budget is left
-out, so the collection still builds as it did before it had one: the methods
-taking found atom IDs keep working, and the input-only methods throw.
-Building a pattern's prefilter stops after upstream's 100,000 visits of the
-simplified regexp, and such a pattern is left unfiltered, always a candidate, as
-upstream does.
+the first match is found once. An atom search whose many-match DFA exceeds its
+budget keeps its program alone, within the same budget, searched with the NFA,
+which finds the same atoms. Its work at each text byte grows with the atom
+count, and each search allocates working memory sized to the atom program, where
+the DFA takes one cached step per byte. An atom search whose program alone
+exceeds the budget is left out, so the collection still builds as it did before
+it had one: the methods taking found atom IDs keep working, and the input-only
+methods throw. A budget of one byte opts out of the atom search. Building a
+pattern's prefilter stops after upstream's 100,000 visits of the simplified
+regexp, and such a pattern is left unfiltered, always a candidate, as upstream
+does.
 
 ## Many-Match States Hold Their Own Matches
 

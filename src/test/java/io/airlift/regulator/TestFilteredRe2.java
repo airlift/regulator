@@ -13,6 +13,9 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.regulator.GoldenJsonl.JsonObject;
+import io.airlift.regulator.TestingUapCoreParser.Rule;
+import io.airlift.regulator.TestingUapCoreParser.Section;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
@@ -23,7 +26,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -420,33 +422,72 @@ public class TestFilteredRe2
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("atomSearchMaxMemory");
 
-        // A collection whose atom search exceeds the default budget still builds, and its methods
-        // taking found atom IDs find what they always found; only the input-only methods need it.
+        // The atom search over these atoms fits the default budget without its many-match DFA, so
+        // the collection searches them with the NFA alone and reports the budget the DFA needs.
         Random random = new Random(20261118);
         List<String> literals = new ArrayList<>();
-        FilteredRe2.Builder overBudget = FilteredRe2.builder();
         for (int pattern = 0; pattern < 256; pattern++) {
             literals.add(randomLiteral(random, "abcdefghijklmnopqrstuvwxyz", 1024));
-            overBudget.add(utf8(literals.getLast()), Re2.Options.defaults());
         }
-        FilteredRe2 filtered = overBudget.build();
+        Slice text = utf8("<" + literals.get(3) + literals.get(100) + literals.get(255) + ">");
+        FilteredRe2 nfaOnly = literalRules(literals, Re2.Options.DEFAULT_MAX_MEMORY);
+        assertThat(nfaOnly.atomSearchForDiagnostics().dfaForDiagnostics()).isNull();
+        assertThat(nfaOnly.atomSearchRequiredMaxMemoryBytes().orElseThrow()).isGreaterThan(Re2.Options.DEFAULT_MAX_MEMORY);
+        assertOneCallMatches(nfaOnly, text, 3, 100, 255);
+
+        // At a budget too small for even the program, the collection still builds without an atom
+        // search, and its methods taking found atom IDs find what they always found.
+        long budget = 1 << 20;
+        FilteredRe2 filtered = literalRules(literals, budget);
+        assertThat(filtered.atomSearchForDiagnostics()).isNull();
+        assertThat(filtered.atomSearchRequiredMaxMemoryBytes().orElseThrow()).isGreaterThan(budget);
         assertThat(filtered.atoms()).extracting(Slice::toStringUtf8).containsExactlyInAnyOrderElementsOf(literals);
 
-        Slice text = utf8("<" + literals.get(3) + literals.get(100) + literals.get(255) + ">");
         int[] matchedAtomIds = findAtomIndices(filtered.atoms(), List.of(literals.get(3), literals.get(100), literals.get(255)));
         assertThat(filtered.potentialPatternIds(matchedAtomIds)).containsExactly(3, 100, 255);
         assertThat(filtered.matchingPatternIds(text, matchedAtomIds)).containsExactly(3, 100, 255);
         assertThat(filtered.firstMatchingPatternId(text, matchedAtomIds)).isEqualTo(3);
 
-        String budgetMessage = Pattern.quote("FilteredRe2 atom search over the collection's 256 atoms exceeds atomSearchMaxMemory (%s bytes)".formatted(Re2.Options.DEFAULT_MAX_MEMORY)) +
-                " and needs at least \\d+ bytes" + Pattern.quote("; rebuild the collection with a larger FilteredRe2.Builder.setAtomSearchMaxMemory");
-        assertThatThrownBy(() -> filtered.matchingPatternIds(text)).isInstanceOf(IllegalStateException.class).hasMessageMatching(budgetMessage);
-        assertThatThrownBy(() -> filtered.firstMatchResult(text)).isInstanceOf(IllegalStateException.class).hasMessageMatching(budgetMessage);
+        String budgetMessage = ("FilteredRe2 atom search over the collection's 256 atoms exceeds atomSearchMaxMemory (%s bytes) and needs at least %s bytes" +
+                "; rebuild the collection with a larger FilteredRe2.Builder.setAtomSearchMaxMemory")
+                .formatted(budget, filtered.atomSearchRequiredMaxMemoryBytes().orElseThrow());
+        assertThatThrownBy(() -> filtered.matchingPatternIds(text)).isInstanceOf(IllegalStateException.class).hasMessage(budgetMessage);
+        assertThatThrownBy(() -> filtered.firstMatchResult(text)).isInstanceOf(IllegalStateException.class).hasMessage(budgetMessage);
 
         // A collection without atoms builds no atom search, whatever its budget.
         FilteredRe2.Builder builder = FilteredRe2.builder(100).setAtomSearchMaxMemory(1);
         builder.add(utf8("hello"), Re2.Options.defaults());
-        assertOneCallMatches(builder.build(), utf8("hello"), 0);
+        FilteredRe2 withoutAtoms = builder.build();
+        assertThat(withoutAtoms.atomSearchRequiredMaxMemoryBytes()).isEmpty();
+        assertOneCallMatches(withoutAtoms, utf8("hello"), 0);
+    }
+
+    @Test
+    public void testAtomSearchOverBudgetFindsWhatTheDfaFinds()
+    {
+        // The uap-core browser rules' atom search needs more than 1 MiB with its many-match DFA, so
+        // at 1 MiB the collection searches the atoms with the NFA alone.
+        FilteredRe2 overBudget = uapCoreBrowserRules(1 << 20);
+        FilteredRe2 withDfa = uapCoreBrowserRules(Re2.Options.DEFAULT_MAX_MEMORY);
+        assertThat(overBudget.atomSearchForDiagnostics().dfaForDiagnostics()).isNull();
+        assertThat(withDfa.atomSearchForDiagnostics().dfaForDiagnostics()).isNotNull();
+        assertThat(withDfa.atomSearchRequiredMaxMemoryBytes()).isEmpty();
+        // The program fit and only the DFA did not, so the budget the collection reports is the
+        // least that gets the DFA back.
+        long required = overBudget.atomSearchRequiredMaxMemoryBytes().orElseThrow();
+        assertThat(uapCoreBrowserRules(required).atomSearchForDiagnostics().dfaForDiagnostics()).isNotNull();
+        assertThat(uapCoreBrowserRules(required - 1).atomSearchForDiagnostics().dfaForDiagnostics()).isNull();
+
+        for (JsonObject testCase : Section.USER_AGENT.testCases()) {
+            Slice text = TestingUapCoreParser.cut(utf8(testCase.getString("user_agent_string")));
+            // The NFA reports exactly the atoms the DFA reports, before candidate checking.
+            Slice canonical = overBudget.canonicalizeText(text);
+            assertThat(overBudget.atomSearchForDiagnostics().matchingPatternIds(canonical))
+                    .containsExactlyInAnyOrder(withDfa.atomSearchForDiagnostics().matchingPatternIds(canonical));
+            assertOneCallMatches(overBudget, text, withDfa.matchingPatternIds(text));
+        }
+        // The searches built no DFA.
+        assertThat(overBudget.atomSearchForDiagnostics().dfaForDiagnostics()).isNull();
     }
 
     @Test
@@ -800,6 +841,24 @@ public class TestFilteredRe2
         }
         assertThat(first.patternId()).isEqualTo(expectedPatternIds[0]);
         assertThat(groupOffsets(first.result())).isEqualTo(groupOffsets(filtered.pattern(expectedPatternIds[0]).findResult(text)));
+    }
+
+    private static FilteredRe2 literalRules(List<String> literals, long atomSearchMaxMemory)
+    {
+        FilteredRe2.Builder builder = FilteredRe2.builder().setAtomSearchMaxMemory(atomSearchMaxMemory);
+        for (String literal : literals) {
+            builder.add(utf8(literal), Re2.Options.defaults());
+        }
+        return builder.build();
+    }
+
+    private static FilteredRe2 uapCoreBrowserRules(long atomSearchMaxMemory)
+    {
+        FilteredRe2.Builder builder = FilteredRe2.builder().setAtomSearchMaxMemory(atomSearchMaxMemory);
+        for (Rule rule : Section.USER_AGENT.rules()) {
+            builder.add(utf8(rule.regex()), Re2.Options.defaults());
+        }
+        return builder.build();
     }
 
     private static List<Integer> groupOffsets(MatchResult result)

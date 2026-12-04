@@ -49,14 +49,18 @@ public final class Re2Set
 
     private final int size;
     private final Prog program;
+    // Whether the set searches its program with the NFA because its many-match DFA did not fit
+    // its budget; see Builder.buildFallingBackToNfa.
+    private final boolean nfaOnly;
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the set compiles.
     private final int hash;
 
-    private Re2Set(int size, Prog program, CompileInputs compileInputs)
+    private Re2Set(int size, Prog program, boolean nfaOnly, CompileInputs compileInputs)
     {
         this.size = size;
         this.program = program;
+        this.nfaOnly = nfaOnly;
         this.compileInputs = compileInputs;
         this.hash = compileInputs.hashCode();
     }
@@ -80,12 +84,30 @@ public final class Re2Set
         return program == null ? null : program.cachedDfaIfPresent(Dfa.DfaInstance.Kind.MANY_MATCH);
     }
 
+    /// Returns the budget the set with its many-match DFA needs, exactly as [Builder#build()]
+    /// would have reported it, for a set [Builder#buildFallingBackToNfa()] built to search with
+    /// the NFA, or 0 for a set with its DFA.
+    long dfaRequiredMaxMemory()
+    {
+        return nfaOnly ? dfaRequiredMaxMemory(program) : 0;
+    }
+
+    // The least budget that builds a set over `program`, a compiled set program marked to reserve
+    // what a cache reset restores, with its many-match DFA.
+    private static long dfaRequiredMaxMemory(Prog program)
+    {
+        return Compiler.estimatedProgramMemory(program) + Dfa.DfaInstance.initializationMemory(program, Dfa.DfaInstance.Kind.MANY_MATCH);
+    }
+
     /// Returns whether at least one pattern matches without allocating result storage.
     public boolean matchesAny(Slice text)
     {
         requireNonNull(text, "text is null");
         if (program == null) {
             return false;
+        }
+        if (nfaOnly) {
+            return Nfa.searchMany(program, text, null);
         }
 
         Dfa.ManyMatchResult result = Dfa.searchMany(program, text, null);
@@ -107,12 +129,19 @@ public final class Re2Set
         }
 
         SparseSet matches = new SparseSet(size);
-        Dfa.ManyMatchResult result = Dfa.searchMany(program, text, matches);
-        // Unreachable in a set that built, as in matchesAny; no partial result is returned.
-        if (result == Dfa.ManyMatchResult.RESOURCE_EXHAUSTED) {
-            throw new RegexpMatchMemoryLimitException(compileInputs.maxMemory());
+        boolean matched;
+        if (nfaOnly) {
+            matched = Nfa.searchMany(program, text, matches);
         }
-        if (result == Dfa.ManyMatchResult.NO_MATCH || matches.isEmpty()) {
+        else {
+            Dfa.ManyMatchResult result = Dfa.searchMany(program, text, matches);
+            // Unreachable in a set that built, as in matchesAny; no partial result is returned.
+            if (result == Dfa.ManyMatchResult.RESOURCE_EXHAUSTED) {
+                throw new RegexpMatchMemoryLimitException(compileInputs.maxMemory());
+            }
+            matched = result == Dfa.ManyMatchResult.MATCH;
+        }
+        if (!matched || matches.isEmpty()) {
             return new int[0];
         }
 
@@ -225,6 +254,26 @@ public final class Re2Set
         /// Compiles an immutable set and invalidates this builder.
         public Re2Set build()
         {
+            return build(false);
+        }
+
+        /// Compiles an immutable set as [#build()] does and invalidates this builder, except that
+        /// when the program fits the options' budget and the many-match DFA does not, it returns a
+        /// set that searches the program with the NFA instead of throwing. That set keeps the
+        /// compiled program, with the NFA tables, which are built now rather than by the first
+        /// search, and its searches find the same IDs, more slowly. The budget's rest, which the
+        /// DFA would get, goes unused. The set reports, as [Re2Set#dfaRequiredMaxMemory()], the
+        /// budget [#build()] would have reported.
+        ///
+        /// @throws RegexpCompileMemoryLimitException if the program does not fit the options'
+        ///         budget, reporting what [#build()] reports
+        Re2Set buildFallingBackToNfa()
+        {
+            return build(true);
+        }
+
+        private Re2Set build(boolean fallBackToNfa)
+        {
             requireNotBuilt();
             built = true;
 
@@ -233,7 +282,7 @@ public final class Re2Set
             sources.clear();
             int patternCount = patterns.size();
             if (patternCount == 0) {
-                return new Re2Set(0, null, compileInputs);
+                return new Re2Set(0, null, false, compileInputs);
             }
 
             Regexp regexp = patternCount == 1
@@ -256,10 +305,15 @@ public final class Re2Set
             // program tells exactly how much.
             program.markManyMatchResetReserveRequired();
             if (program.getCachedDfa(Dfa.DfaInstance.Kind.MANY_MATCH) == null) {
-                long requiredMaxMemory = Compiler.estimatedProgramMemory(program) + Dfa.DfaInstance.initializationMemory(program, Dfa.DfaInstance.Kind.MANY_MATCH);
-                throw new RegexpCompileMemoryLimitException(options.maxMemory(), requiredMaxMemory);
+                if (!fallBackToNfa) {
+                    throw new RegexpCompileMemoryLimitException(options.maxMemory(), dfaRequiredMaxMemory(program));
+                }
+                // The program's charge covers the NFA tables, which are built now rather than by
+                // the first search.
+                program.getOrCreateNoSubmatchTables();
+                return new Re2Set(patternCount, program, true, compileInputs);
             }
-            return new Re2Set(patternCount, program, compileInputs);
+            return new Re2Set(patternCount, program, false, compileInputs);
         }
 
         private void requireNotBuilt()
