@@ -90,8 +90,12 @@ public final class RegexpCompileMemoryLimitException
     /// Returns a lower bound, in bytes, on the memory budget the pattern needs to compile: no
     /// smaller budget compiles it by any route it can take. A larger budget may still be needed,
     /// since a later step of compilation can need more than the step that failed, and the DFAs
-    /// may need more to search at full speed. It is empty when no bound beyond the rejected
-    /// budget is proven, or when no budget compiles the pattern.
+    /// may need more to search at full speed. For an [Re2Set] whose program is rejected, it
+    /// counts the program alone, without the start-up reserve of the set's many-match DFA, which
+    /// must hold twenty states as its initialization gate sizes them, without match IDs, and
+    /// separately what a cache reset restores, so a set of any size can need two or more times as
+    /// much. It is empty when no bound beyond the rejected budget is proven, or when no budget
+    /// compiles the pattern.
     public OptionalLong requiredMaxMemoryBytes()
     {
         return requiredMaxMemoryBytes > 0 ? OptionalLong.of(requiredMaxMemoryBytes) : OptionalLong.empty();
