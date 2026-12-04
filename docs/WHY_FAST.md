@@ -3,8 +3,9 @@
 Regulator is a pure-Java regular-expression engine. Its matching algorithms
 come from RE2: a lazily built DFA, a one-pass engine (OnePass), a bounded
 backtracker (BitState), and an NFA, all with bounded memory and linear time
-per search. Those guarantees stay. The speed comes from three habits layered
-on top:
+per search by default (see the
+[execution contract](reference/languages/UNSUPPORTED_FEATURES.md#current-execution-contract)).
+Those guarantees stay. The speed comes from three habits layered on top:
 
 1. When match starts are rare, most input bytes never reach an automaton.
    Fast scans find the few places a match can start, and cheap checks reject

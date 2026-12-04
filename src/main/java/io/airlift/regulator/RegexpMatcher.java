@@ -49,6 +49,9 @@ public final class RegexpMatcher
     static final int MATCH_START_SET_SWITCH_FINDS = 64;
     static final int MATCH_START_SET_MAXIMUM_FIND_BYTES = 64;
     static final int MATCH_START_SET_MINIMUM_REST_BYTES = 4 * 1024;
+    // The bits of an empty-match filter; see emptyMatchFilter.
+    static final byte SKIP_EMPTY_MATCH_AFTER_MATCH = 1;
+    static final byte UTF8_EMPTY_MATCH_BOUNDARIES = 1 << 1;
 
     private final CompiledPattern pattern;
     private final int[] groups;
@@ -99,10 +102,16 @@ public final class RegexpMatcher
     private int retryStart;
     private boolean hasMatch;
     private boolean groupZeroForwardCursorInitialized;
-    // The region-relative end of the last match a Rust search returned. It starts at -1 so Rust can
-    // return a first empty match at 0, and failures keep it so a repeated empty match stays
-    // skipped. In contrast, retryStart starts at 0 and records every match.
+    // The region-relative end of the last match a Rust search or an empty-match filter returned,
+    // or that matches or lookingAt found. It starts at -1 so a first empty match at 0 is not
+    // skipped, and failures keep it so a repeated empty match stays skipped. In contrast,
+    // retryStart starts at 0 and records every match.
     private int previousMatchEnd = -1;
+    // The SKIP_EMPTY_MATCH_AFTER_MATCH and UTF8_EMPTY_MATCH_BOUNDARIES filters an RE2 pattern's
+    // empty-match options ask find() to apply, or 0. The constructor leaves it 0; only the
+    // factories of the pattern class that filters set it, so only that class's matchers run the
+    // filters.
+    private byte emptyMatchFilter;
     // Set at reset when the region starts on the LF of a CR LF and the pattern's Java $ reads that
     // CR, so every search of the region runs on the NFA. See
     // CompiledPattern.matchRegionAfterCarriageReturnInto.
@@ -177,6 +186,14 @@ public final class RegexpMatcher
         this.maximumSpanLength = pattern.maximumSpanLength();
         this.longWindowRequiredLiteral = pattern.longWindowRequiredLiteral();
         reset(input);
+    }
+
+    /// Sets the empty-match filter of a new matcher, for the pattern class whose options ask for
+    /// one.
+    RegexpMatcher filterEmptyMatches(byte emptyMatchFilter)
+    {
+        this.emptyMatchFilter = emptyMatchFilter;
+        return this;
     }
 
     /// Checks the retained group count out of line so that the constructor stays small enough for
@@ -274,6 +291,9 @@ public final class RegexpMatcher
         }
         if (rustSearch) {
             return findRust();
+        }
+        if (emptyMatchFilter != 0) {
+            return findFilteringEmptyMatches();
         }
         return findGeneral();
     }
@@ -393,6 +413,35 @@ public final class RegexpMatcher
                 previousMatchEnd = matchEnd;
                 return true;
             }
+        }
+        return false;
+    }
+
+    /// Skips the empty matches an RE2 pattern's options filter: one that ends where the previous
+    /// match ended, and one that splits a valid UTF-8 character of the region. Only a pattern that
+    /// can match empty has a filter, so its find takes no route before this one. A failed find
+    /// keeps the retry position of the last match it returned, not of a skipped empty match.
+    private boolean findFilteringEmptyMatches()
+    {
+        int savedRetryStart = retryStart;
+        boolean skipEmptyMatchAfterMatch = (emptyMatchFilter & SKIP_EMPTY_MATCH_AFTER_MATCH) != 0;
+        boolean utf8EmptyMatchBoundaries = (emptyMatchFilter & UTF8_EMPTY_MATCH_BOUNDARIES) != 0;
+        while (findGeneral()) {
+            int matchStart = groups[0];
+            int matchEnd = groups[1];
+            if (matchStart != matchEnd ||
+                    ((!skipEmptyMatchAfterMatch || matchEnd != previousMatchEnd) &&
+                            (!utf8EmptyMatchBoundaries || Utf8.isCharacterBoundary(input, regionStart, regionEnd, regionStart + matchEnd)))) {
+                previousMatchEnd = matchEnd;
+                return true;
+            }
+        }
+        retryStart = savedRetryStart;
+        // An empty match at the region end, returned earlier or skipped here, leaves nextFindStart
+        // past the region, which ends the operation; keep that, so the next find fails without
+        // searching again.
+        if (nextFindStart <= regionLength()) {
+            nextFindStart = savedRetryStart;
         }
         return false;
     }
@@ -861,6 +910,7 @@ public final class RegexpMatcher
             return false;
         }
         setMatchAndAdvance(groups[0], groups[1]);
+        previousMatchEnd = groups[1];
         return true;
     }
 

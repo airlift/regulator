@@ -300,6 +300,43 @@ public class TestRe2Set
         assertThat(unextended.matchingPatternIds(toSlice("\u0378"))).isEmpty();
         assertThat(extended.matchingPatternIds(toSlice("\u0378"))).containsExactly(0);
         assertThat(buildSet(Re2.Options.defaults().setExtendedUnicodeProperties(true), Re2Set.MatchMode.FIND, "\\p{White_Space}").matchingPatternIds(toSlice("a\u00A0b"))).containsExactly(0);
+
+        // The empty-match options decide only which patterns a set accepts, so they take no part
+        Re2Set skipsEmptyMatchAfterMatch = buildSet(Re2.Options.defaults().setEmptyMatchAfterMatch(false), Re2Set.MatchMode.FIND, "foo", "ba+r");
+        assertThat(skipsEmptyMatchAfterMatch).isEqualTo(set).hasSameHashCodeAs(set);
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesDecideWhichPatternsSetsAccept()
+    {
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Slice aAcuteA = toSlice("a\u00E9a");
+        Slice acute = toSlice("\u00E9");
+
+        // A FIND set reports no spans, so it cannot skip an empty match that splits a character:
+        // it rejects a pattern whose structure allows an empty match when the pattern is added,
+        // even one whose assertions never hold together, and keeps the rest
+        Re2Set.Builder find = Re2Set.builder(options, Re2Set.MatchMode.FIND);
+        assertThat(find.add(toSlice("a\\p{Latin}a"))).isEqualTo(0);
+        for (String pattern : List.of("\\B", "a*", "", "x|", "\\b\\B|a")) {
+            assertThatThrownBy(() -> find.add(toSlice(pattern)))
+                    .as(pattern)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("a UTF-8 FIND set with setUtf8EmptyMatchBoundaries cannot hold a pattern whose structure allows an empty match: " + pattern);
+        }
+        assertThat(find.add(toSlice("\\Ba"))).isEqualTo(1);
+        Re2Set built = find.build();
+        assertThat(built.matchingPatternIds(aAcuteA)).containsExactly(0);
+        assertThat(built.matchingPatternIds(toSlice("aa"))).containsExactly(1);
+
+        // A LOOKING_AT or FULL set matches only at the input start, a character boundary, and a
+        // Latin-1 set has no characters to split, so each accepts every pattern
+        Re2Set lookingAtSet = buildSet(options, Re2Set.MatchMode.LOOKING_AT, "\\B");
+        assertThat(lookingAtSet.matchesAny(aAcuteA)).isFalse();
+        assertThat(lookingAtSet.matchesAny(acute)).isTrue();
+        assertThat(lookingAtSet).isEqualTo(buildSet(Re2.Options.defaults(), Re2Set.MatchMode.LOOKING_AT, "\\B"));
+        assertThat(buildSet(options, Re2Set.MatchMode.FULL, "a*").matchesAny(toSlice(""))).isTrue();
+        assertThat(buildSet(Re2.Options.latin1().setUtf8EmptyMatchBoundaries(true), Re2Set.MatchMode.FIND, "\\B").matchesAny(aAcuteA)).isTrue();
     }
 
     @Test

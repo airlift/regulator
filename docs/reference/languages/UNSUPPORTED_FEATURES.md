@@ -12,7 +12,11 @@ ordered-backtracking engines. Operations over every match, such as `count`,
 repeated `find` calls, and replacement, repeat the search from each match end,
 or one character past an empty match, so their total can be quadratic when
 each search reads far past its match, as `a+b|a` does over a long run of `a`.
-RE2 and the Rust crate behave the same way.
+RE2 and the Rust crate behave the same way. RE2's opt-in
+`setUtf8EmptyMatchBoundaries(true)` is an exception to linear-time search: a
+search that finds an empty match splitting a character searches again one byte
+later, so for a pattern that can match empty, a single one-shot search or
+`RegexpMatcher.find()` call can take time quadratic in its input.
 
 `Re2`, `TrinoRegexp`, `JavaRegexp`, and `RustRegexp` reject recognized
 unsupported constructs at compilation. They do not retry with another language

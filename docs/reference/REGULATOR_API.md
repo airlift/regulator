@@ -521,6 +521,11 @@ the compiled `pattern`:
 | Caller-owned captures | `pattern.findInto(input, groups)` | None for a buffer of the pattern's size |
 | Immutable result | `pattern.findResult(input)` | One capture array |
 
+A UTF-8 RE2 pattern that can match empty and is compiled with
+`setUtf8EmptyMatchBoundaries(true)` allocates a two-element span array in
+`find` and in other searches given no capture array, unless the search is
+anchored at a character boundary.
+
 The `lookingAtInto`, `matchesInto`, `lookingAtResult`, and `matchesResult`
 methods provide the corresponding beginning-of-input and complete-input forms.
 The same boolean, caller-buffer, result, range, and reusable-matcher forms are
@@ -605,14 +610,16 @@ As the JDK's `Matcher.find(int)` does, `find(int)` resets the region to the
 whole input and searches from the given offset, which may be anywhere in the
 input, its end included. A failed `find`, `matches`, or `lookingAt` leaves the
 next `find()` to search again from the end of the last match, or from the
-region start when nothing has matched since the last reset. For Java, RE2, and
-Trino patterns, `find()` with `^` on `ab` alternates between a match and a
-failure. For `^` on `ab`, Rust returns the initial empty match once; subsequent
-`find()` calls fail. A `find()` right after an empty match at the region end
-fails without searching, as the JDK's does, so the next `find()` fails too. A
-`while (matcher.find())` loop still stops at the first failure. After a failure
-inside quantified atoms, Java patterns can resume elsewhere than the JDK does;
-see [Java regexp](languages/JAVA_REGEXP.md#matching).
+region start when nothing has matched since the last reset. For Java and Trino
+patterns, and RE2 patterns by default, `find()` with `^` on `ab` alternates
+between a match and a failure. For `^` on `ab`, Rust returns the initial empty
+match once; subsequent `find()` calls fail, as they do for an RE2 pattern
+compiled with `setEmptyMatchAfterMatch(false)`, which skips an empty match
+where the previous match ended. A `find()` right after an empty match at the
+region end fails without searching, as the JDK's does, so the next `find()`
+fails too. A `while (matcher.find())` loop still stops at the first failure.
+After a failure inside quantified atoms, Java patterns can resume elsewhere
+than the JDK does; see [Java regexp](languages/JAVA_REGEXP.md#matching).
 All exposed offsets remain relative to the complete logical input Slice, not the
 region and never the backing array.
 
@@ -648,7 +655,7 @@ The APIs are familiar, but their representations and capabilities differ:
 | Repeated matching | Mutable `Matcher` | Mutable `RegexpMatcher` with reusable captures and execution workspaces |
 | Replacement grammar | `$1`, `${name}`, and backslash escaping | Native RE2 grammar in `Re2`; Trino's Java-style grammar in `TrinoRegexp`; no replacement API in `JavaRegexp` or `RustRegexp` |
 | Convenience adapters | Splits, streams, predicates, and `CharSequence` regions | Allocation-conscious Slice matching, caller-owned capture buffers, multi-pattern matching, and Trino operations |
-| Worst-case execution | Ordered backtracking can take exponential time | RE2 execution uses bounded memory, and each search is linear in its input; operations over every match repeat it from each match end, or one character past an empty match (see the [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
+| Worst-case execution | Ordered backtracking can take exponential time | RE2 execution uses bounded memory, and each search is linear in its input, except that RE2's opt-in `setUtf8EmptyMatchBoundaries(true)` can make one search quadratic; operations over every match repeat it from each match end, or one character past an empty match (see the [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
 
 ### Pattern languages
 
@@ -727,6 +734,14 @@ That is everything a full cache's reset must restore, so both operations go on
 through resets. They keep `RegexpMatchMemoryLimitException` as a defensive
 check; it reports an internal invariant failure, not a budget outcome to plan
 for.
+
+A set reports which patterns match, not where, so it cannot skip an empty match
+the way `setUtf8EmptyMatchBoundaries(true)` asks. A UTF-8 `FIND` set built with
+that option rejects, in `add`, a pattern whose structure allows an empty match,
+such as `\B` or `a*`, with `IllegalArgumentException`, even one such as
+`\b\B|a` whose assertions never hold together. A `LOOKING_AT` or `FULL` set
+matches only at the input start, a character boundary, so it accepts every
+pattern. A set ignores `setEmptyMatchAfterMatch`.
 
 `FilteredRe2` is for much larger pattern collections, filtered by the literal
 atoms each pattern requires. A collection has one encoding; its builder rejects

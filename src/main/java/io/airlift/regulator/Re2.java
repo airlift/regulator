@@ -18,6 +18,8 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 
+import java.util.Arrays;
+
 import static java.util.Objects.requireNonNull;
 
 /// A compiled RE2 pattern.
@@ -29,6 +31,7 @@ public sealed class Re2
         extends CompiledPattern
         permits Re2.ByteTableRe2,
                 Re2.ClassRunRe2,
+                Re2.EmptyMatchFilterRe2,
                 Re2.ExactLiteralRe2,
                 Re2.FixedWidthRe2,
                 Re2.LiteralAlternationRe2,
@@ -70,6 +73,8 @@ public sealed class Re2
         private boolean oneLine;
         private boolean extendedUnicodeProperties;
         private boolean anyByteEscape = true;
+        private boolean utf8EmptyMatchBoundaries;
+        private boolean emptyMatchAfterMatch = true;
 
         private Options() {}
 
@@ -115,6 +120,8 @@ public sealed class Re2
             copy.oneLine = oneLine;
             copy.extendedUnicodeProperties = extendedUnicodeProperties;
             copy.anyByteEscape = anyByteEscape;
+            copy.utf8EmptyMatchBoundaries = utf8EmptyMatchBoundaries;
+            copy.emptyMatchAfterMatch = emptyMatchAfterMatch;
             return copy;
         }
 
@@ -265,12 +272,57 @@ public sealed class Re2
 
         /// Controls whether RE2's `\C` any-byte escape is accepted. Disabling this rejects `\C`
         /// as an invalid escape in both UTF-8 and Latin-1 modes; in UTF-8 mode, that keeps
-        /// non-empty matches from consuming raw bytes inside multi-byte UTF-8 characters. Has no
-        /// effect when POSIX syntax already rejects `\C`.
+        /// non-empty matches from consuming raw bytes inside multi-byte UTF-8 characters. Pair with
+        /// [#setUtf8EmptyMatchBoundaries(boolean)] to also keep zero-width matches such as `\B` on
+        /// UTF-8 character boundaries. Has no effect when POSIX syntax already rejects `\C`.
         /// Enabled by default for upstream RE2 compatibility.
         public Options setAnyByteEscape(boolean anyByteEscape)
         {
             this.anyByteEscape = anyByteEscape;
+            return this;
+        }
+
+        boolean utf8EmptyMatchBoundaries()
+        {
+            return utf8EmptyMatchBoundaries;
+        }
+
+        /// Controls whether empty matches in UTF-8 mode must fall on character boundaries. When
+        /// enabled, a search skips an empty match, such as `\B`, that splits a valid multi-byte
+        /// UTF-8 character, or fails it when the search is anchored. The characters are those of
+        /// the whole Slice for a one-shot search and of the region for a [RegexpMatcher]. The
+        /// search filters the match it selected, so a skipped empty alternative can shadow a `\C`
+        /// alternative at the same offset; pair this with [#setAnyByteEscape(boolean)] disabled
+        /// so no match on valid UTF-8 input can split a character of the search context. A
+        /// matcher's region edges count as boundaries, so a caller who needs whole-Slice
+        /// boundaries must not start or end a region inside a character. Has no effect in Latin-1
+        /// mode.
+        ///
+        /// A search that finds an empty match splitting a character searches again one byte
+        /// later, so for a pattern that can match empty, a single one-shot search or
+        /// [RegexpMatcher#find()] call can take time quadratic in its input. A one-shot search of
+        /// such a pattern that is given no capture array, such as `find(Slice)`, allocates a
+        /// two-element span array unless it is anchored at a character boundary. A UTF-8
+        /// [Re2Set] in [Re2Set.MatchMode#FIND] mode cannot filter its matches, so it rejects a
+        /// pattern whose structure allows an empty match when this is enabled. Disabled by default
+        /// for upstream RE2 compatibility.
+        public Options setUtf8EmptyMatchBoundaries(boolean utf8EmptyMatchBoundaries)
+        {
+            this.utf8EmptyMatchBoundaries = utf8EmptyMatchBoundaries;
+            return this;
+        }
+
+        /// Controls whether repeated searches via [RegexpMatcher#find()], [#count(Slice)], and
+        /// [#forEachMatch(Slice,MatchSpanConsumer)] return an empty match at the end offset of
+        /// the previous match (such as the trailing empty match of `a*` on `"a"`). Disabling this
+        /// skips such empty matches in both UTF-8 and Latin-1 modes, as [#replaceAll] does and as
+        /// the upstream C++ library's only all-match loop, `GlobalReplace`, does. On malformed
+        /// UTF-8, each API still steps past an empty match as it does with this enabled. Enabled
+        /// by default, which keeps the matcher's JDK rule of permitting one empty match where the
+        /// previous match ended.
+        public Options setEmptyMatchAfterMatch(boolean emptyMatchAfterMatch)
+        {
+            this.emptyMatchAfterMatch = emptyMatchAfterMatch;
             return this;
         }
 
@@ -322,6 +374,20 @@ public sealed class Re2
             }
             return syntaxOptions;
         }
+
+        /// The empty-match filters these options ask for, as [RegexpMatcher] bits, including the
+        /// UTF-8 boundary bit that a Latin-1 pattern drops; see [EmptyMatchFilterRe2].
+        byte emptyMatchOptions()
+        {
+            byte filter = 0;
+            if (!emptyMatchAfterMatch) {
+                filter |= RegexpMatcher.SKIP_EMPTY_MATCH_AFTER_MATCH;
+            }
+            if (utf8EmptyMatchBoundaries) {
+                filter |= RegexpMatcher.UTF8_EMPTY_MATCH_BOUNDARIES;
+            }
+            return filter;
+        }
     }
 
     /// The inputs of a compile, which decide equality: the pattern bytes and every option that
@@ -330,9 +396,9 @@ public sealed class Re2
     /// Each shape class and generated class keeps the inputs of the compile that built it, which
     /// adds this object of about 40 bytes to what a pattern retains, and for equality also keeps
     /// alive a custom [ByteFrequencies] distribution, a table of 256 doubles of about 2 KB. The
-    /// syntax options are held in a byte, which fits in the object's padding with compressed
-    /// references.
-    private record CompileInputs(Slice pattern, int parseFlags, byte syntaxOptions, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
+    /// syntax and empty-match options are each held in a byte, which fits in the object's padding
+    /// with compressed references.
+    private record CompileInputs(Slice pattern, int parseFlags, byte syntaxOptions, byte emptyMatchOptions, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
 
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the pattern compiles.
@@ -356,7 +422,10 @@ public sealed class Re2
     private static Re2 create(Analysis analysis, CompileInputs compileInputs)
     {
         return switch (analysis.shape()) {
-            case ENGINE -> new Re2(analysis, compileInputs);
+            case ENGINE -> {
+                byte emptyMatchFilter = emptyMatchFilter(analysis, compileInputs);
+                yield emptyMatchFilter == 0 ? new Re2(analysis, compileInputs) : new EmptyMatchFilterRe2(analysis, compileInputs, emptyMatchFilter);
+            }
             case EXACT_LITERAL -> new ExactLiteralRe2(analysis, compileInputs);
             case LITERAL_KERNEL -> new LiteralKernelRe2(analysis, compileInputs);
             case LITERAL_ALTERNATION -> analysis.literalSetExtendingLiterals() == null ? new LiteralAlternationRe2(analysis, compileInputs) : new LiteralSetRe2(analysis, compileInputs);
@@ -365,6 +434,24 @@ public sealed class Re2
             case BYTE_TABLE -> new ByteTableRe2(analysis, compileInputs);
             case SCAN_PLAN -> new ScanPlanRe2(analysis, compileInputs);
         };
+    }
+
+    /// The empty-match filter bits an engine pattern applies: those its options ask for in its
+    /// encoding when it can match empty, or none. Its test of whether the pattern can match empty
+    /// repeats [CompiledPattern#canMatchEmpty()], which needs a constructed pattern; keep the two
+    /// in step. It names no [EmptyMatchFilterRe2] member, so that a compile without the options
+    /// never links that class, and the JIT still sees one implementation of each method it
+    /// overrides.
+    private static byte emptyMatchFilter(Analysis analysis, CompileInputs compileInputs)
+    {
+        byte emptyMatchFilter = compileInputs.emptyMatchOptions();
+        if ((analysis.flags() & Regexp.LATIN1) != 0) {
+            emptyMatchFilter &= ~RegexpMatcher.UTF8_EMPTY_MATCH_BOUNDARIES;
+        }
+        if (emptyMatchFilter == 0 || analysis.requiredPrefix() != null || !analysis.partialProg().canMatchEmpty()) {
+            return 0;
+        }
+        return emptyMatchFilter;
     }
 
     /// Validates a pattern and returns its capture metadata without constructing a matching
@@ -440,7 +527,7 @@ public sealed class Re2
 
     private static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
     {
-        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.syntaxOptions(), options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
+        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.syntaxOptions(), options.emptyMatchOptions(), options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
         if (inputs.generateBytecode()) {
             Re2 generated = CompiledScanRe2.create(compiled);
@@ -686,7 +773,7 @@ public sealed class Re2
     {
         requireNonNull(pattern, "pattern is null");
         ParseResult parsed = RegexpParser.parse(pattern, flags);
-        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode), new CompileInputs(pattern, flags, (byte) 0, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
+        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
     }
 
     /// The caller passes a private snapshot that it never mutates.
@@ -704,7 +791,7 @@ public sealed class Re2
     /// The caller passes a private snapshot that it never mutates.
     static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies)
     {
-        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, (byte) 0, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
+        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
     }
 
     private static boolean rewrite(DynamicSliceOutput out, Slice rewrite, Slice text, int[] groupOffsets, int captureSlotCount)
@@ -779,6 +866,118 @@ public sealed class Re2
             return;
         }
         out.writeBytes(bytes, offset, length);
+    }
+
+    /// A pattern of the [engine shape][Shape#ENGINE] that can match empty, whose options ask
+    /// for an empty-match filter: [Options#setUtf8EmptyMatchBoundaries(boolean)] in UTF-8 mode,
+    /// or [Options#setEmptyMatchAfterMatch(boolean)] disabled. Every other shape, scan plan, and
+    /// generated class refuses a pattern that can match empty, so this class alone carries the
+    /// filters, and a pattern that cannot match empty compiles to the class it has without these
+    /// options. When UTF-8 boundary filtering is enabled, its one-shot searches and RE2's
+    /// replaceAll skip an empty match that splits a character of the whole Slice, or fail it
+    /// when anchored. Its matchers filter their finds.
+    static final class EmptyMatchFilterRe2
+            extends Re2
+    {
+        // The RegexpMatcher empty-match filter bits that apply in this pattern's encoding.
+        private final byte emptyMatchFilter;
+
+        private EmptyMatchFilterRe2(Analysis analysis, CompileInputs compileInputs, byte emptyMatchFilter)
+        {
+            super(analysis, compileInputs);
+            this.emptyMatchFilter = emptyMatchFilter;
+        }
+
+        private boolean filtersUtf8Boundaries()
+        {
+            return (emptyMatchFilter & RegexpMatcher.UTF8_EMPTY_MATCH_BOUNDARIES) != 0;
+        }
+
+        @Override
+        public boolean find(Slice input)
+        {
+            if (!filtersUtf8Boundaries()) {
+                return super.find(input);
+            }
+            requireNonNull(input, "input is null");
+            return matchInto(input, 0, input.length(), Anchor.UNANCHORED, null);
+        }
+
+        @Override
+        boolean matchInto(Slice text, int start, int end, Anchor anchor, int[] groups, OnePass.Workspace onePassWorkspace, BitState.Workspace bitStateWorkspace, Nfa.Workspace nfaWorkspace)
+        {
+            // An anchored search that starts on a character boundary has no empty match to filter.
+            if (!filtersUtf8Boundaries() || (anchor != Anchor.UNANCHORED && Utf8.isCharacterBoundary(text, 0, text.length(), start))) {
+                return super.matchInto(text, start, end, anchor, groups, onePassWorkspace, bitStateWorkspace, nfaWorkspace);
+            }
+            int[] span = groups == null ? new int[2] : groups;
+            int searchStart = start;
+            while (super.matchInto(text, searchStart, end, anchor, span, onePassWorkspace, bitStateWorkspace, nfaWorkspace)) {
+                if (span[0] != span[1] || Utf8.isCharacterBoundary(text, 0, text.length(), span[0])) {
+                    return true;
+                }
+                if (anchor != Anchor.UNANCHORED || span[0] == end) {
+                    if (groups != null) {
+                        Arrays.fill(groups, -1);
+                    }
+                    return false;
+                }
+                searchStart = span[0] + 1;
+            }
+            return false;
+        }
+
+        @Override
+        boolean matchIntoAfterLoopCheck(Slice text, int start, int end, int[] groups)
+        {
+            if (!filtersUtf8Boundaries()) {
+                return super.matchIntoAfterLoopCheck(text, start, end, groups);
+            }
+            int searchStart = start;
+            while (super.matchIntoAfterLoopCheck(text, searchStart, end, groups)) {
+                if (groups[0] != groups[1] || Utf8.isCharacterBoundary(text, 0, text.length(), groups[0])) {
+                    return true;
+                }
+                if (groups[0] == end) {
+                    Arrays.fill(groups, -1);
+                    return false;
+                }
+                searchStart = groups[0] + 1;
+            }
+            return false;
+        }
+
+        // Every pattern of this class can match empty, so its count and forEachMatch iterate a
+        // matcher from these factories.
+        @Override
+        public RegexpMatcher matcher(Slice input)
+        {
+            return super.matcher(input).filterEmptyMatches(emptyMatchFilter);
+        }
+
+        @Override
+        public RegexpMatcher matcher(Slice input, int retainedCapturingGroupCount)
+        {
+            return super.matcher(input, retainedCapturingGroupCount).filterEmptyMatches(emptyMatchFilter);
+        }
+
+        @Override
+        RegexpMatcher matcher(Slice input, SingleByteMatcher singleByteMatcher)
+        {
+            return super.matcher(input, singleByteMatcher).filterEmptyMatches(emptyMatchFilter);
+        }
+
+        @Override
+        RegexpMatcher groupZeroMatcher(Slice input, SingleByteMatcher singleByteMatcher)
+        {
+            return super.groupZeroMatcher(input, singleByteMatcher).filterEmptyMatches(emptyMatchFilter);
+        }
+
+        @Override
+        RegexpMatcher genericGroupZeroMatcherForDiagnostics(Slice input)
+        {
+            return super.genericGroupZeroMatcherForDiagnostics(input).filterEmptyMatches(emptyMatchFilter);
+        }
     }
 
     /// A pattern of the [exact-literal shape][Shape#EXACT_LITERAL].

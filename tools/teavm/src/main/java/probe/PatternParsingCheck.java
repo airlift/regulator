@@ -49,6 +49,7 @@ public final class PatternParsingCheck
                 Re2.parse(utf8Slice("(?<ws>\\p{White_Space})(?<gr>\\p{Script=Greek})"), Re2.Options.defaults().setExtendedUnicodeProperties(true)),
                 2,
                 Map.of("ws", 1, "gr", 2));
+        checkInfo("RE2 boundary options", Re2.parse(utf8Slice("(a)"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true).setEmptyMatchAfterMatch(false)), 1, Map.of());
         checkError("RE2 no any-byte", () -> Re2.parse(utf8Slice("\\C"), Re2.Options.defaults().setAnyByteEscape(false)), 2, "\\C");
         checkError("RE2", () -> Re2.parse(utf8Slice("é[a")), 4, "[a");
 

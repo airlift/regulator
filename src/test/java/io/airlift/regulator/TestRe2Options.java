@@ -75,6 +75,8 @@ public class TestRe2Options
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setByteFrequencies(ByteFrequencies.englishText()))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setExtendedUnicodeProperties(true))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setAnyByteEscape(false))).isNotEqualTo(compiled);
+        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setUtf8EmptyMatchBoundaries(true))).isNotEqualTo(compiled);
+        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setEmptyMatchAfterMatch(false))).isNotEqualTo(compiled);
     }
 
     @Test
@@ -391,6 +393,290 @@ public class TestRe2Options
         assertThatThrownBy(() -> FilteredRe2.builder().add(utf8("\\C"), noAnyByte))
                 .isInstanceOfSatisfying(RegexpParseException.class, exception ->
                         assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundaries()
+    {
+        Slice aAcuteA = utf8("a\u00E9a");
+        Slice aEuroA = utf8("a\u20ACa");
+        Slice aEmojiA = utf8("a\uD83D\uDE00a");
+
+        // Disabled by default: \B matches inside multi-byte UTF-8 characters
+        Re2 defaultNoBoundary = Re2.compile(utf8("\\B"));
+        assertThat(defaultNoBoundary.find(aAcuteA)).isTrue();
+        assertThat(defaultNoBoundary.count(aAcuteA)).isEqualTo(1);
+
+        // No match when the only \B positions are inside multi-byte UTF-8 characters
+        Re2 noBoundary = Re2.compile(utf8("\\B"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true));
+        for (Slice input : new Slice[] {aAcuteA, aEuroA, aEmojiA}) {
+            assertThat(noBoundary.find(input)).isFalse();
+            assertThat(noBoundary.find(input, 0, input.length())).isFalse();
+            assertThat(noBoundary.findResult(input)).isNull();
+            int[] groups = new int[] {99, 99};
+            assertThat(noBoundary.findInto(input, groups)).isFalse();
+            assertThat(groups).containsExactly(-1, -1);
+            assertThat(noBoundary.count(input)).isEqualTo(0);
+            assertThat(noBoundary.replaceFirst(input, utf8("-"))).isEqualTo(input);
+            Re2.ReplaceAllResult replaced = noBoundary.replaceAll(input, utf8("-"));
+            assertThat(replaced.replacementCount()).isEqualTo(0);
+            assertThat(replaced.result()).isEqualTo(input);
+            assertThat(noBoundary.extract(input, utf8("\\0"))).isNull();
+        }
+
+        // findInto still takes no capture array, and still rejects one without room for group 0
+        assertThat(noBoundary.findInto(aAcuteA, null)).isFalse();
+        assertThatThrownBy(() -> noBoundary.findInto(aAcuteA, new int[0]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("group 0");
+
+        // Options snapshot isolation
+        Re2.Options mutable = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Re2 snapshotted = Re2.compile(utf8("\\B"), mutable);
+        mutable.setUtf8EmptyMatchBoundaries(false);
+        assertThat(snapshotted.find(aAcuteA)).isFalse();
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesKeepOtherMatches()
+    {
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Slice acute = utf8("\u00E9");
+
+        // Valid character-boundary \B positions next to non-ASCII characters still match
+        Re2 noBoundary = Re2.compile(utf8("\\B"), options);
+        assertThat(noBoundary.find(acute)).isTrue();
+        assertThat(noBoundary.count(acute)).isEqualTo(2);
+        Re2.ReplaceAllResult replacedAcute = noBoundary.replaceAll(acute, utf8("-"));
+        assertThat(replacedAcute.replacementCount()).isEqualTo(2);
+        assertThat(replacedAcute.result().toStringUtf8()).isEqualTo("-\u00E9-");
+
+        // A non-empty match stays, even one that starts inside a character
+        MatchResult anyByte = Re2.compile(utf8("\\C|\\B"), options).findResult(acute, 1, 2);
+        assertThat(anyByte).isNotNull();
+        assertThat(anyByte.start() + ":" + anyByte.end()).isEqualTo("1:2");
+
+        // Skipping a mid-character empty match continues searching and finds later matches
+        Slice aAcuteX = utf8("a\u00E9x");
+        Re2 alt = Re2.compile(utf8("\\B|(x)"), options);
+        assertThat(alt.find(aAcuteX)).isTrue();
+        MatchResult altResult = alt.findResult(aAcuteX);
+        assertThat(altResult).isNotNull();
+        assertThat(altResult.start()).isEqualTo(3);
+        assertThat(altResult.end()).isEqualTo(4);
+        assertThat(altResult.groupUtf8(1)).isEqualTo("x");
+        assertThat(alt.extract(aAcuteX, utf8("\\1"))).isEqualTo(utf8("x"));
+        assertThat(alt.replaceFirst(aAcuteX, utf8("-")).toStringUtf8()).isEqualTo("a\u00E9-");
+
+        Slice aAcuteA = utf8("a\u00E9a");
+        Re2 aOrNoBoundary = Re2.compile(utf8("a|\\B"), options);
+        Re2.ReplaceAllResult replacedAlt = aOrNoBoundary.replaceAll(aAcuteA, utf8("-"));
+        assertThat(replacedAlt.replacementCount()).isEqualTo(2);
+        assertThat(replacedAlt.result().toStringUtf8()).isEqualTo("-\u00E9-");
+        assertThat(aOrNoBoundary.count(aAcuteA)).isEqualTo(2);
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesFailedFindKeepsRetryPosition()
+    {
+        // A failed find keeps the retry position of the last match it returned, not of an empty
+        // match it skipped, so once the caller edits the input, the next find searches it all.
+        // Editing the input under the matcher is the only way to observe that position.
+        Slice editable = utf8("a\u00E9a");
+        RegexpMatcher retrying = Re2.compile(utf8("\\B|(x)"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true)).matcher(editable);
+        assertThat(retrying.find()).isFalse();
+        editable.setByte(0, 'x');
+        assertThat(retrying.find()).isTrue();
+        assertThat(retrying.start() + ":" + retrying.end()).isEqualTo("0:1");
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesInRanges()
+    {
+        Re2 noBoundary = Re2.compile(utf8("\\B"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true));
+        Slice aAcuteA = utf8("a\u00E9a");
+
+        // Ranged searches reject mid-character empty matches, including at the range's start and end
+        assertThat(noBoundary.find(aAcuteA, 0, 2)).isFalse();
+        assertThat(noBoundary.lookingAt(aAcuteA, 2, 4)).isFalse();
+        assertThat(noBoundary.matches(aAcuteA, 2, 2)).isFalse();
+        int[] anchoredGroups = new int[] {99, 99};
+        assertThat(noBoundary.lookingAtInto(aAcuteA, 2, 4, anchoredGroups)).isFalse();
+        assertThat(anchoredGroups).containsExactly(-1, -1);
+        anchoredGroups = new int[] {99, 99};
+        assertThat(noBoundary.matchesInto(aAcuteA, 2, 2, anchoredGroups)).isFalse();
+        assertThat(anchoredGroups).containsExactly(-1, -1);
+        assertThat(noBoundary.lookingAtResult(aAcuteA, 2, 4)).isNull();
+        assertThat(noBoundary.matchesResult(aAcuteA, 2, 2)).isNull();
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesContext()
+    {
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Re2 empty = Re2.compile(utf8(""), options);
+        Re2 noBoundary = Re2.compile(utf8("\\B"), options);
+        Slice aAcuteA = utf8("a\u00E9a");
+        Slice acute = utf8("\u00E9");
+
+        // Matcher region uses its own logical bounds, while one-shot range retains whole-Slice context
+        assertThat(empty.matches(acute, 1, 1)).isFalse();
+        assertThat(empty.matcher(acute).reset(acute, 1, 1).matches()).isTrue();
+        assertThat(noBoundary.matcher(aAcuteA).reset(aAcuteA, 0, 4).find()).isFalse();
+        assertThat(matcherSpans(empty.matcher(acute).reset(acute, 0, 1))).containsExactly("0:0", "1:1");
+        assertThat(matcherSpans(empty.matcher(acute).reset(acute, 1, 2))).containsExactly("1:1", "2:2");
+        assertThat(matcherSpans(empty.matcher(acute).reset(acute, 1, 1))).containsExactly("1:1");
+        MatchResult rangeResult = empty.findResult(acute, 1, 2);
+        assertThat(rangeResult).isNotNull();
+        assertThat(rangeResult.start() + ":" + rangeResult.end()).isEqualTo("2:2");
+
+        // Non-zero byteArrayOffset() Slice
+        Slice padded = utf8("xxa\u00E9ayy").slice(2, aAcuteA.length());
+        assertThat(noBoundary.find(padded)).isFalse();
+        assertThat(noBoundary.count(padded)).isEqualTo(0);
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesOnMalformedUtf8()
+    {
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Re2 empty = Re2.compile(utf8(""), options);
+
+        // Malformed UTF-8: stray continuations, truncated prefixes, and encoded surrogates
+        Slice loneContinuation = Slices.wrappedBuffer(new byte[] {(byte) 0x80});
+        assertThat(empty.lookingAt(loneContinuation)).isTrue();
+        assertThat(empty.lookingAt(loneContinuation, 0, 1)).isTrue();
+        Slice asciiThenContinuation = Slices.wrappedBuffer(new byte[] {'a', (byte) 0x80});
+        assertThat(Re2.compile(utf8("\\b"), options).count(asciiThenContinuation)).isEqualTo(2);
+        Slice truncatedPrefix = Slices.wrappedBuffer(new byte[] {(byte) 0xE2, (byte) 0x82});
+        assertThat(empty.matches(truncatedPrefix, 1, 1)).isTrue();
+        Slice acuteThenContinuation = Slices.wrappedBuffer(new byte[] {(byte) 0xC3, (byte) 0xA9, (byte) 0x80});
+        assertThat(empty.matches(acuteThenContinuation, 1, 1)).isFalse();
+        assertThat(empty.matches(acuteThenContinuation, 2, 2)).isTrue();
+        Slice fourContinuations = Slices.wrappedBuffer(new byte[] {(byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80});
+        assertThat(empty.matches(fourContinuations, 3, 3)).isTrue();
+        Slice encodedSurrogate = Slices.wrappedBuffer(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80});
+        assertThat(empty.matches(encodedSurrogate, 1, 1)).isTrue();
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesIgnoredInLatin1()
+    {
+        Slice aAcuteA = utf8("a\u00E9a");
+        Re2 latin1NoBoundary = Re2.compile(utf8("\\B"), Re2.Options.latin1().setUtf8EmptyMatchBoundaries(true));
+        assertThat(latin1NoBoundary.find(aAcuteA)).isTrue();
+        assertThat(latin1NoBoundary.count(aAcuteA)).isEqualTo(1);
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesInFilteredRe2()
+    {
+        // FilteredRe2 verifies candidates through Re2.find and Re2.findResult
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Slice aAcuteA = utf8("a\u00E9a");
+        FilteredRe2.Builder filtered = FilteredRe2.builder();
+        filtered.add(utf8("\\B"), options);
+        filtered.add(utf8("hello"), options);
+        FilteredRe2 compiledFiltered = filtered.build();
+        assertThat(compiledFiltered.matchingPatternIds(aAcuteA)).isEmpty();
+        assertThat(compiledFiltered.firstMatchResult(aAcuteA)).isNull();
+        assertThat(compiledFiltered.matchingPatternIds(utf8("hello"))).containsExactlyInAnyOrder(0, 1);
+    }
+
+    @Test
+    public void testEmptyMatchAfterMatch()
+    {
+        // Default RE2 returns trailing empty match after non-empty match
+        Re2 defaultAStar = Re2.compile(utf8("a*"));
+        assertThat(defaultAStar.count(utf8("a"))).isEqualTo(2);
+        assertThat(defaultAStar.count(utf8("ab"))).isEqualTo(3);
+
+        // Disabled skips empty match ending where previous match ended (UTF-8 and Latin-1)
+        for (Re2.Options options : new Re2.Options[] {
+                Re2.Options.defaults().setEmptyMatchAfterMatch(false),
+                Re2.Options.latin1().setEmptyMatchAfterMatch(false),
+        }) {
+            Re2 aStar = Re2.compile(utf8("a*"), options);
+            assertThat(aStar.count(utf8("a"))).isEqualTo(1);
+            assertThat(aStar.count(utf8("ab"))).isEqualTo(2);
+            assertThat(forEachMatchSpans(aStar, utf8("ab"))).containsExactly("0:1", "2:2");
+
+            // lookingAt followed by find skips trailing empty match, while find(1) starts fresh
+            RegexpMatcher matcher = aStar.matcher(utf8("a"));
+            assertThat(matcher.lookingAt()).isTrue();
+            assertThat(matcher.start()).isEqualTo(0);
+            assertThat(matcher.end()).isEqualTo(1);
+            assertThat(matcher.find()).isFalse();
+            assertThat(matcher.find(1)).isTrue();
+            assertThat(matcher.start()).isEqualTo(1);
+            assertThat(matcher.end()).isEqualTo(1);
+
+            // Empty pattern still matches before and after every character
+            Re2 empty = Re2.compile(utf8(""), options);
+            assertThat(empty.count(utf8(""))).isEqualTo(1);
+            assertThat(empty.count(utf8("ab"))).isEqualTo(3);
+
+            // Repeated failed finds after a start-anchored empty match stay failed
+            RegexpMatcher anchorMatcher = Re2.compile(utf8("^"), options).matcher(utf8("ab"));
+            assertThat(anchorMatcher.find()).isTrue();
+            assertThat(anchorMatcher.find()).isFalse();
+            assertThat(anchorMatcher.find()).isFalse();
+        }
+
+        // Options snapshot isolation
+        Re2.Options mutable = Re2.Options.defaults().setEmptyMatchAfterMatch(false);
+        Re2 snapshotted = Re2.compile(utf8("a*"), mutable);
+        mutable.setEmptyMatchAfterMatch(true);
+        assertThat(snapshotted.count(utf8("a"))).isEqualTo(1);
+    }
+
+    @Test
+    public void testEmptyMatchAfterMatchAdvancement()
+    {
+        Re2.Options combined = Re2.Options.defaults()
+                .setUtf8EmptyMatchBoundaries(true)
+                .setEmptyMatchAfterMatch(false);
+
+        // With both options, the empty match where a match ended is skipped, and the search
+        // advances a whole code point past it
+        assertThat(forEachMatchSpans(Re2.compile(utf8("a*"), combined), utf8("a\u00E9"))).containsExactly("0:1", "3:3");
+
+        // Skipping the empty match after a match keeps each API's advancement on malformed UTF-8,
+        // with or without the boundary filter: past a truncated sequence the matcher steps to the
+        // next character, and replaceAll steps one byte
+        Slice truncated = Slices.wrappedBuffer(new byte[] {'a', (byte) 0xE2, (byte) 0x82, 'b'});
+        for (Re2.Options options : new Re2.Options[] {Re2.Options.defaults().setEmptyMatchAfterMatch(false), combined}) {
+            Re2 aStar = Re2.compile(utf8("a*"), options);
+            assertThat(matcherSpans(aStar.matcher(truncated))).containsExactly("0:1", "3:3", "4:4");
+            assertThat(aStar.count(truncated)).isEqualTo(3);
+            assertThat(aStar.replaceAll(truncated, utf8("-")).replacementCount()).isEqualTo(4);
+        }
+        Re2 latin1AStar = Re2.compile(utf8("a*"), Re2.Options.latin1().setEmptyMatchAfterMatch(false));
+        assertThat(matcherSpans(latin1AStar.matcher(truncated))).containsExactly("0:1", "2:2", "3:3", "4:4");
+    }
+
+    @Test
+    public void testEmptyMatchOptionsKeepClassOfPatternsThatCannotMatchEmpty()
+    {
+        Re2.Options combined = Re2.Options.defaults()
+                .setUtf8EmptyMatchBoundaries(true)
+                .setEmptyMatchAfterMatch(false);
+
+        // Non-nullable patterns keep specialized count and bytecode generation
+        Re2.Options generatedOptions = combined.copy().setGenerateBytecode(true);
+        Re2 exactLiteral = Re2.compile(utf8("a"), generatedOptions);
+        assertThat(exactLiteral).isInstanceOf(Re2.ExactLiteralRe2.class);
+        assertThat(exactLiteral.count(utf8("ababa"))).isEqualTo(3);
+        Re2 generated = Re2.compile(utf8("x([^/]+)"), generatedOptions);
+        assertThat(generated.usesGeneratedBytecode()).isTrue();
+        assertThat(generated.count(utf8("x1/x2/x3"))).isEqualTo(3);
+
+        // Only a pattern that can match empty compiles to the class that filters empty matches;
+        // every other pattern keeps the class it has without these options
+        assertThat(Re2.compile(utf8("a*"), combined)).isInstanceOf(Re2.EmptyMatchFilterRe2.class);
+        for (String pattern : new String[] {"(a+)b", "\\w+@\\w+", "a\\B"}) {
+            assertThat(Re2.compile(utf8(pattern), combined).getClass()).as(pattern).isEqualTo(Re2.compile(utf8(pattern)).getClass());
+        }
     }
 
     private static <T> T compileOrNull(Supplier<T> compile)
