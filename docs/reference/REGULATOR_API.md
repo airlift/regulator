@@ -183,12 +183,16 @@ tables throughout a read, the read reports that DFA's whole state budget in plac
 of what its cache holds: a conservative over-report, not a leak.
 
 `maxMemoryBytes()` returns that budget: the value passed to `setMaxMemory`, or
-the default, and the `maxMemoryBytes()` a `RegexpCompileMemoryLimitException`
-or `RegexpMatchMemoryLimitException` for the same compile reports. Every
-compiled pattern, `TrinoRegexp`, and `Re2Set` provides it. Each pattern of a
+the default, and the `maxMemoryBytes()` a `RegexpCompileMemoryLimitException` or
+`RegexpMatchMemoryLimitException` for the same compile reports. Every compiled
+pattern, `TrinoRegexp`, and `Re2Set` provides it. Each pattern of a
 `FilteredRe2` keeps the budget of its options, and its atom search keeps the one
-`FilteredRe2.Builder.setAtomSearchMaxMemory` sets, 24 MiB by default.
-`TrinoLikePattern` has no budget.
+`FilteredRe2.Builder.setAtomSearchMaxMemory` sets, 24 MiB by default. A
+`FilteredRe2` whose atom search did not fit that budget with its many-match DFA
+reports, from `atomSearchRequiredMaxMemoryBytes()`, a lower bound on the budget
+a rebuild needs for its atom search's DFA, exact when the atom search's program
+fit and only the DFA did not (see [Multi-pattern
+matching](#multi-pattern-matching)). `TrinoLikePattern` has no budget.
 
 The estimate leaves out:
 
@@ -736,21 +740,31 @@ FilteredRe2.PatternMatch first = rules.firstMatchResult(input);
 mode with one quoted member for each atom, in the collection's encoding, whose
 member ID is the atom's index in `atoms()`. A collection without atoms has no
 atom search. The atom search's budget is `setAtomSearchMaxMemory`, 24 MiB by
-default, and takes part in equality. A collection whose atom search exceeds
-that budget still builds, without it: the methods taking found atom IDs work,
-and `matchingPatternIds(input)` and `firstMatchResult(input)` throw
-`IllegalStateException` naming the budget and, when compilation proved one, a
-lower bound on the budget the atom search needs; rebuild with a larger budget
-to use them, unless the atom search exceeds the compiler's instruction limit,
-which no budget lifts and the message names. `retainedSizeInBytes()` counts the atom search, including the
-many-match DFA cache its searches build.
-`matchingPatternIds(input)` and `firstMatchResult(input)` canonicalize a copy of
-the input, run the atom search on it, and verify the candidates.
-`matchingPatternIds` returns every matching pattern's ID, ascending.
-`firstMatchResult` searches candidates in ID order, each once, and returns the
-first pattern that matches with its `MatchResult`, or `null`. Like `Re2Set`'s
-operations, neither fails for memory once the collection has built its atom
-search.
+default, and takes part in equality. When the atom search with its many-match
+DFA exceeds that budget, `build()` drops the DFA and keeps the atom search's
+program alone, within the same budget, and searches it with the NFA. That search
+finds the same atoms, more slowly: its work at each text byte grows with the
+atom count, since the program's start holds every atom and the NFA re-enters it
+at each byte, and each call allocates working memory sized to the atom program.
+When even the program exceeds the budget, as at a budget of one byte, or the
+compiler's instruction limit, the collection builds without an atom search: the
+methods taking found atom IDs work, and `matchingPatternIds(input)` and
+`firstMatchResult(input)` throw `IllegalStateException` naming the budget and,
+when compilation proved one, a lower bound on the budget the atom search needs,
+or naming the instruction limit, which no budget lifts. Whether the collection
+fell back to the NFA or has no atom search, `atomSearchRequiredMaxMemoryBytes()`
+reports a lower bound on the budget a rebuild needs for its atom search's DFA,
+exact when the program fit and only the DFA did not. It is empty when the atom
+search was built with its DFA, when there are no atoms, and when no figure is
+known, as for an atom search past the instruction limit. `retainedSizeInBytes()`
+counts the atom search, including the many-match DFA cache its searches build,
+or the NFA tables of an atom search without its DFA. `matchingPatternIds(input)`
+and `firstMatchResult(input)` canonicalize a copy of the input, run the atom
+search on it, and verify the candidates. `matchingPatternIds` returns every
+matching pattern's ID, ascending. `firstMatchResult` searches candidates in ID
+order, each once, and returns the first pattern that matches with its
+`MatchResult`, or `null`. Like `Re2Set`'s operations, neither fails for memory
+once the collection has built its atom search, with its DFA or without.
 
 A caller with its own atom scanner uses the two-step methods instead. The
 compiled collection exposes the distinct canonical atoms through `atoms()`;
