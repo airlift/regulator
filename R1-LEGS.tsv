@@ -1,0 +1,3 @@
+leg	commit	branch	base	what	src_main_vs_A
+M	bfcfb99bed98459f2ef757d8eb407f4118bbab18	main (at the time of writing)	-	main; grouped class runs such as (\w{200}) take the full program, and (\w+), (\w{3,9}), Java (\p{L}+) run the program, DFA, reverse DFA and one-pass captures	empty (this is main)
+F	f2ab9c9cca0cace2bb6bda51df2704f29938612e	user/dain/capture-compile-budget	bfcfb99bed98459f2ef757d8eb407f4118bbab18	M + fix A (one commit): the pattern's only group around a compact-route class run compiles to the class-run counter, and each match copies group 0 into group 1 without counting members	ClassRunAlternationCaptures, CompiledPattern
