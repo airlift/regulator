@@ -69,6 +69,7 @@ public sealed class Re2
         private boolean wordBoundary;
         private boolean oneLine;
         private boolean extendedUnicodeProperties;
+        private boolean anyByteEscape = true;
 
         private Options() {}
 
@@ -113,6 +114,7 @@ public sealed class Re2
             copy.wordBoundary = wordBoundary;
             copy.oneLine = oneLine;
             copy.extendedUnicodeProperties = extendedUnicodeProperties;
+            copy.anyByteEscape = anyByteEscape;
             return copy;
         }
 
@@ -261,6 +263,17 @@ public sealed class Re2
             return this;
         }
 
+        /// Controls whether RE2's `\C` any-byte escape is accepted. Disabling this rejects `\C`
+        /// as an invalid escape in both UTF-8 and Latin-1 modes; in UTF-8 mode, that keeps
+        /// non-empty matches from consuming raw bytes inside multi-byte UTF-8 characters. Has no
+        /// effect when POSIX syntax already rejects `\C`.
+        /// Enabled by default for upstream RE2 compatibility.
+        public Options setAnyByteEscape(boolean anyByteEscape)
+        {
+            this.anyByteEscape = anyByteEscape;
+            return this;
+        }
+
         int parseFlags()
         {
             int flags = Regexp.CLASS_NEWLINE;
@@ -303,6 +316,9 @@ public sealed class Re2
             byte syntaxOptions = 0;
             if (extendedUnicodeProperties) {
                 syntaxOptions |= RegexpParser.EXTENDED_UNICODE_PROPERTIES;
+            }
+            if (!anyByteEscape) {
+                syntaxOptions |= RegexpParser.NO_ANY_BYTE_ESCAPE;
             }
             return syntaxOptions;
         }

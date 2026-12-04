@@ -102,6 +102,10 @@ where upstream RE2's parser keeps named groups capturing.
 `setExtendedUnicodeProperties(true)` resolves `\p` and `\P` names as the Rust
 language does; see [Supported constructs](#supported-constructs).
 
+`setAnyByteEscape(false)` rejects RE2's `\C` any-byte escape in both UTF-8
+and Latin-1 modes; in UTF-8 mode, that keeps non-empty matches from consuming
+raw bytes inside multi-byte UTF-8 characters.
+
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans

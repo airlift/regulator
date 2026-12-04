@@ -74,6 +74,7 @@ public class TestRe2Options
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setMaxMemory(16 << 20))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setByteFrequencies(ByteFrequencies.englishText()))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setExtendedUnicodeProperties(true))).isNotEqualTo(compiled);
+        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setAnyByteEscape(false))).isNotEqualTo(compiled);
     }
 
     @Test
@@ -346,6 +347,52 @@ public class TestRe2Options
         }
     }
 
+    @Test
+    public void testAnyByteEscape()
+    {
+        // Enabled by default in UTF-8 and Latin-1 modes, splitting multi-byte UTF-8 characters
+        assertThat(matcherSpans(Re2.compile(utf8("\\C")).matcher(utf8("\u00E9")))).containsExactly("0:1", "1:2");
+        assertThat(Re2.compile(utf8("\\C"), Re2.Options.latin1()).find(utf8("a"))).isTrue();
+
+        // Disabled rejects \C in both UTF-8 and Latin-1 modes (parse and compile)
+        for (Re2.Options options : new Re2.Options[] {
+                Re2.Options.defaults().setAnyByteEscape(false),
+                Re2.Options.latin1().setAnyByteEscape(false),
+        }) {
+            assertThatThrownBy(() -> Re2.compile(utf8("a\\Cb"), options))
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception -> {
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE);
+                        assertThat(exception.byteOffset()).isEqualTo(3);
+                        assertThat(exception.invalidPatternSegment().toStringUtf8()).isEqualTo("\\C");
+                    });
+            assertThatThrownBy(() -> Re2.parse(utf8("\\C"), options))
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                            assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+        }
+
+        // Literal quoting and literal mode still match literal \C
+        Re2.Options noAnyByte = Re2.Options.defaults().setAnyByteEscape(false);
+        assertThat(Re2.compile(utf8("\\Q\\C\\E"), noAnyByte).matches(utf8("\\C"))).isTrue();
+        assertThat(Re2.compile(utf8("\\C"), Re2.Options.defaults().setLiteral(true).setAnyByteEscape(false)).matches(utf8("\\C"))).isTrue();
+
+        // POSIX syntax still rejects \C regardless of setAnyByteEscape(true)
+        assertThatThrownBy(() -> Re2.parse(utf8("\\C"), Re2.Options.posix()))
+                .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+        assertThatThrownBy(() -> Re2.parse(utf8("\\C"), Re2.Options.posix().setAnyByteEscape(true)))
+                .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+
+        // Re2Set and FilteredRe2 honor setAnyByteEscape(false)
+        Re2Set.Builder setBuilder = Re2Set.builder(noAnyByte, Re2Set.MatchMode.FIND);
+        assertThatThrownBy(() -> setBuilder.add(utf8("\\C")))
+                .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+        assertThatThrownBy(() -> FilteredRe2.builder().add(utf8("\\C"), noAnyByte))
+                .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+    }
+
     private static <T> T compileOrNull(Supplier<T> compile)
     {
         try {
@@ -363,6 +410,15 @@ public class TestRe2Options
             spans.add(start + ":" + end);
             return true;
         });
+        return spans;
+    }
+
+    private static List<String> matcherSpans(RegexpMatcher matcher)
+    {
+        List<String> spans = new ArrayList<>();
+        while (matcher.find()) {
+            spans.add(matcher.start() + ":" + matcher.end());
+        }
         return spans;
     }
 
