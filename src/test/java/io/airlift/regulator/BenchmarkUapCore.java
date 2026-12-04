@@ -81,7 +81,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 public class BenchmarkUapCore
 {
     private static final int CRAWLER_RULE_ID = 51;
-    private static final int ATOM_FRAGMENT_TEXT_COUNT = 20_000;
+    static final int ATOM_FRAGMENT_TEXT_COUNT = 20_000;
     private static final long ATOM_FRAGMENT_SEED = 42;
     private static final byte[] ATOM_FRAGMENT_ALPHABET = " /;()._-0123456789abcdefghijklmnopqrstuvwxyz".getBytes(US_ASCII);
 
@@ -316,7 +316,7 @@ public class BenchmarkUapCore
                 Re2 crawlerRule = compileCrawlerRule(ruleMemoryMiB);
                 yield Arrays.stream(testUserAgents(Section.USER_AGENT)).filter(userAgent -> crawlerRule.find(TestingUapCoreParser.cut(userAgent))).toArray(Slice[]::new);
             }
-            case ATOM_FRAGMENTS -> atomFragments(browserParser, osParser);
+            case ATOM_FRAGMENTS -> atomFragments(browserParser, osParser, ATOM_FRAGMENT_TEXT_COUNT);
         };
     }
 
@@ -327,9 +327,10 @@ public class BenchmarkUapCore
                 .toArray(Slice[]::new);
     }
 
-    /// Returns the texts of [Corpus#ATOM_FRAGMENTS], generated as it describes from the atoms of
-    /// the two sections' parsers.
-    static Slice[] atomFragments(TestingUapCoreParser browserParser, TestingUapCoreParser osParser)
+    /// Returns the first `textCount` texts of [Corpus#ATOM_FRAGMENTS], generated as it describes
+    /// from the atoms of the two sections' parsers. Each text comes after the ones before it from
+    /// the same random sequence, so a smaller count returns the same leading texts.
+    static Slice[] atomFragments(TestingUapCoreParser browserParser, TestingUapCoreParser osParser, int textCount)
     {
         List<byte[]> atoms = new ArrayList<>();
         for (TestingUapCoreParser parser : List.of(browserParser, osParser)) {
@@ -338,7 +339,7 @@ public class BenchmarkUapCore
             }
         }
         Random random = new Random(ATOM_FRAGMENT_SEED);
-        Slice[] texts = new Slice[ATOM_FRAGMENT_TEXT_COUNT];
+        Slice[] texts = new Slice[textCount];
         for (int textIndex = 0; textIndex < texts.length; textIndex++) {
             byte[] text = new byte[TestingUapCoreParser.MAX_USER_AGENT_BYTES];
             int length = 0;

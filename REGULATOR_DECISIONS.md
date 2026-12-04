@@ -85,16 +85,20 @@ semantics.
   invalid pattern segment, and byte offset when known.
 - Program compilation failures throw `RegexpCompileException`;
   `RegexpCompileMemoryLimitException` identifies an insufficient compile budget.
-- `Re2Set` matching throws `RegexpMatchMemoryLimitException` when its many-match
-  DFA exhausts the configured memory budget. Exhaustion is not reported as no
-  match, and `matchingPatternIds` never returns partial IDs. Unlike ordinary
-  `Re2` matching, the set path cannot fall back to the NFA because that engine
-  does not retain the many-match pattern IDs. As in upstream `RE2::Set`, both
-  `matchesAny` and `matchingPatternIds` continue through cache thrashing rather
-  than bail as an ordinary search does when it resets too often. The many-match
-  DFA's initialization gate retains ample headroom for reset recovery, which
-  needs at most the start state, current state, and next transition state.
-  Tests cover default and 64 KiB budgets, repeated reset/restore, end-text
+- An `Re2Set` that built never fails a search for memory. `Re2Set.Builder.build`
+  refuses a set whose many-match DFA, after its initial tables, has no room for
+  three of the largest states it can reach, counting every match ID, plus the
+  state hash table a reset keeps (`resetReserve` in the many-match DFA's
+  initialization): reset recovery restores at most the start state, current
+  state, and next transition state. Upstream `RE2::Set` has no such check and
+  can report out of memory. As in upstream `RE2::Set`, both `matchesAny` and
+  `matchingPatternIds` continue through cache thrashing rather than bail as an
+  ordinary search does when it resets too often. Their
+  `RegexpMatchMemoryLimitException` remains as a defensive check. It reports an
+  internal invariant failure, never a budget outcome. Exhaustion is not reported
+  as no match, and `matchingPatternIds` never returns partial IDs. Tests cover
+  default and 64 KiB budgets, the uap-core browser atom set and a set of 2,000
+  match IDs at their least budgets, repeated reset/restore, end-text
   transitions, and a 512-ID match payload.
 - A `FilteredRe2` whose atom search exceeded its budget when it was built throws
   `IllegalStateException` from `matchingPatternIds(input)` and
@@ -893,33 +897,36 @@ text, so the pair scan rejects little that a first-byte scan would not.
   and prefix tables retain. Internal compilation with a non-positive budget
   uses upstream's 1 MiB default DFA allowance.
 - A forward program divides its DFA allowance between first-match and
-  longest-match caches. A reverse longest-match DFA and a set's many-match DFA use
-  their program's complete allowance. As upstream, a DFA whose allowance is
+  longest-match caches. A reverse longest-match DFA and a set's many-match DFA
+  use their program's complete allowance. As upstream, a DFA whose allowance is
   below its minimum is never built; a pattern's searches use the other engines,
-  and a set's searches report exhaustion. The minimum leaves out a forward
-  DFA's start-byte tables, so a DFA can still fail to initialize; its program
-  remembers that allowance and does not build it again.
+  and a set does not build. The minimum leaves out a forward DFA's start-byte
+  tables, so a DFA can still fail to initialize; its program remembers that
+  allowance and does not build it again.
 - As upstream, a DFA initializes only when its allowance, less the DFA, its
   two work queues and its stack, and, for a forward DFA, its start-byte
   tables, holds 20 of its largest possible states. Twenty is a floor for
   speed, not correctness: upstream notes that two states let a search limp
   along, restarting frequently, and a reset needs at most three, the start and
   current states it restores and the next transition, and a search the DFA
-  cannot finish falls back to submatch engines, or for a set reports exhaustion.
-  Upstream sizes a longest-match DFA's queues and largest state with one mark
-  per instruction, which for a large program counts about twice the real
-  worst case. A longest-match queue marks only between priority groups, and
-  each group but the unanchored start's begins at a list head, so Regulator
-  gives it at most one mark per list and one more, never more than upstream's
-  count. A reversed program builds no start-byte tables, so its stack is sized
-  only for adding states to a queue, as upstream sizes it, plus one entry for
-  each FAIL and two for each ALT: Regulator's queue walk also pushes for a
-  FAIL that is not last in its list, and twice for an ALT. Flattened programs
-  hold no ALT, but counting both keeps the bound independent of the program's
-  form. The reverse longest-match DFA of the program the rebar
-  `unicode/overlapping-words` rows compiled, before the class-run counter
-  took their captures, then initialized under a 72 MiB pattern budget
-  (`maxMemory`), where the count it replaced needed 92 MiB.
+  cannot finish falls back to submatch engines. The twenty states leave out a
+  many-match state's match IDs, so a set's many-match DFA also needs room for
+  those three states at their largest, IDs counted, beside the tables a reset
+  keeps, and a set's searches never report exhaustion. Upstream sizes a
+  longest-match DFA's queues and largest state with one mark per instruction,
+  which for a large program counts about twice the real worst case. A
+  longest-match queue marks only between priority groups, and each group but the
+  unanchored start's begins at a list head, so Regulator gives it at most one
+  mark per list and one more, never more than upstream's count. A reversed
+  program builds no start-byte tables, so its stack is sized only for adding
+  states to a queue, as upstream sizes it, plus one entry for each FAIL and two
+  for each ALT: Regulator's queue walk also pushes for a FAIL that is not last
+  in its list, and twice for an ALT. Flattened programs hold no ALT, but
+  counting both keeps the bound independent of the program's form. The reverse
+  longest-match DFA of the program the rebar `unicode/overlapping-words` rows
+  compiled, before the class-run counter took their captures, then initialized
+  under a 72 MiB pattern budget (`maxMemory`), where the count it replaced
+  needed 92 MiB.
 - A many-match state that matched also holds a separator and the ID of each
   MATCH instruction in the queue it left, or in its own queue when
   [it holds its own matches](#many-match-states-hold-their-own-matches), so

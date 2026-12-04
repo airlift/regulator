@@ -708,10 +708,14 @@ int[] matches = patterns.matchingPatternIds(input);
 ```
 
 `matchesAny` is allocation-free after the DFA is warm. `matchingPatternIds`
-allocates a primitive result array whose ordering is unspecified. If the
-bounded many-match DFA exhausts the configured memory budget, either operation
-throws `RegexpMatchMemoryLimitException` instead of reporting no match;
-`matchingPatternIds` does not expose partial IDs.
+allocates a primitive result array whose ordering is unspecified. A set that
+built never fails a search for memory: `build()` refuses a set whose many-match
+DFA, after its initial tables, has no room for three of the largest states it
+can reach, counting every match ID, plus the state hash table a reset keeps.
+That is everything a full cache's reset must restore, so both operations go on
+through resets. They keep `RegexpMatchMemoryLimitException` as a defensive
+check; it reports an internal invariant failure, not a budget outcome to plan
+for.
 
 `FilteredRe2` is for much larger pattern collections, filtered by the literal
 atoms each pattern requires. A collection has one encoding; its builder rejects
@@ -745,8 +749,8 @@ the input, run the atom search on it, and verify the candidates.
 `matchingPatternIds` returns every matching pattern's ID, ascending.
 `firstMatchResult` searches candidates in ID order, each once, and returns the
 first pattern that matches with its `MatchResult`, or `null`. Like `Re2Set`'s
-operations, either throws `RegexpMatchMemoryLimitException` when the atom
-search exhausts its budget.
+operations, neither fails for memory once the collection has built its atom
+search.
 
 A caller with its own atom scanner uses the two-step methods instead. The
 compiled collection exposes the distinct canonical atoms through `atoms()`;

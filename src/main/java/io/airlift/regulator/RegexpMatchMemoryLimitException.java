@@ -13,7 +13,11 @@
  */
 package io.airlift.regulator;
 
-/// Thrown when matching exceeds the configured regular-expression memory budget.
+/// Thrown when an [Re2Set] search finds that its many-match DFA cache cannot hold the states the
+/// search needs, which reports an internal invariant failure, not a budget outcome a caller should
+/// plan for: [Re2Set] says why a set that built never runs out of memory in a search. Ordinary
+/// matching never throws it either: a full DFA cache resets, and repeated resets fall back to
+/// engines that need no DFA cache.
 public final class RegexpMatchMemoryLimitException
         extends RuntimeException
 {
@@ -21,7 +25,7 @@ public final class RegexpMatchMemoryLimitException
 
     RegexpMatchMemoryLimitException(long maxMemoryBytes)
     {
-        super("regular expression matching exceeded the " + maxMemoryBytes + " byte memory limit");
+        super("Re2Set search exceeded the " + maxMemoryBytes + " byte memory limit, an internal invariant failure");
         this.maxMemoryBytes = maxMemoryBytes;
     }
 

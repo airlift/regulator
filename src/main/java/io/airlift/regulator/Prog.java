@@ -581,6 +581,10 @@ final class Prog
     private final AtomicReference<Dfa.DfaInstance> dfaFirstMatch = new AtomicReference<>();
     private final AtomicReference<Dfa.DfaInstance> dfaLongestMatch = new AtomicReference<>();
     private final AtomicReference<Dfa.DfaInstance> dfaManyMatch = new AtomicReference<>();
+    // Whether the many-match DFA initializes only with room for what a cache reset restores, set
+    // once by Re2Set before it builds the DFA and publishes the program; see
+    // markManyMatchResetReserveRequired.
+    private boolean manyMatchResetReserve;
     // Set once a reversed program's start-set DFA failed to initialize, or a pass on it ran out of
     // cache memory; see matchStartSetDfa.
     private volatile boolean matchStartSetDfaUnavailable;
@@ -2832,6 +2836,22 @@ final class Prog
     public long dfaMemory()
     {
         return dfaMemory;
+    }
+
+    /// Makes this set program's many-match DFA initialize only when its state budget, after its
+    /// initial tables, holds everything a cache reset restores, so its searches never run out of
+    /// memory, as [Re2Set] promises. Call it before the DFA is built. A tagged alternation program
+    /// and a reversed program's start-set DFA, whose searches fall back to other engines, leave it
+    /// unset.
+    void markManyMatchResetReserveRequired()
+    {
+        this.manyMatchResetReserve = true;
+    }
+
+    /// Returns whether [#markManyMatchResetReserveRequired()] was called.
+    boolean requiresManyMatchResetReserve()
+    {
+        return manyMatchResetReserve;
     }
 
     /// Sets the capture NFA's plan; see [Nfa#planCaptureSearches].

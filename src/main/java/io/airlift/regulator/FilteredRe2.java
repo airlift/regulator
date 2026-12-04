@@ -280,8 +280,6 @@ public final class FilteredRe2
     /// [#matchingPatternIds(Slice,int\[\])] verifies them.
     ///
     /// @throws IllegalStateException if the collection's atom search exceeded its budget
-    /// @throws RegexpMatchMemoryLimitException if the atom search exhausts its memory budget; no
-    ///         partial result is returned
     public int[] matchingPatternIds(Slice text)
     {
         return matchingPatternIds(text, matchedAtomIds(text));
@@ -295,7 +293,6 @@ public final class FilteredRe2
     /// [Re2#findResult(Slice)] is the returned match.
     ///
     /// @throws IllegalStateException if the collection's atom search exceeded its budget
-    /// @throws RegexpMatchMemoryLimitException if the atom search exhausts its memory budget
     public PatternMatch firstMatchResult(Slice text)
     {
         for (int patternId : potentialPatternIds(matchedAtomIds(text))) {
