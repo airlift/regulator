@@ -124,12 +124,12 @@ construction fails.
   `tools/unicode-database` generates from pinned Unicode 18.0 UCD files, so
   they do not change with the JDK. Pinned upstream RE2's generated Unicode
   tables are intentionally not retained.
-- The database holds only Unicode data. RE2 names it by upstream's rule, as
-  RE2 Unicode Property Groups describes. Java layers the JDK's names on it,
-  resolved by `Pattern`'s rules: category short names and `LC`, `LD`, and
-  `L1`, scripts with their ISO 15924 codes, blocks with the JDK's identifiers,
-  the `In`, `Is`, `gc=`, `general_category=`, `sc=`, `script=`, `blk=`, and
-  `block=` forms, binary properties, `java...` properties,
+- The database holds only Unicode data. By default, RE2 names it by upstream's
+  rule, as RE2 Unicode Property Groups describes. Java layers the JDK's names
+  on it, resolved by `Pattern`'s rules: category short names and `LC`, `LD`,
+  and `L1`, scripts with their ISO 15924 codes, blocks with the JDK's
+  identifiers, the `In`, `Is`, `gc=`, `general_category=`, `sc=`, `script=`,
+  `blk=`, and `block=` forms, binary properties, `java...` properties,
   and its POSIX classes. Each JDK property is the JDK's own computation over
   the database, as Language Authorities describes, and a JDK choice that is
   not Unicode data is a constant citing the JDK. Rust layers the regex crate's
@@ -253,23 +253,34 @@ RE2's `(?i)k|x` or Java's `(?iu)k|x`, keep their whole orbit.
 
 ## RE2 Unicode Property Groups
 
-RE2 `\p` and `\P` groups come from the pinned Unicode 18.0 database by the
-rule of upstream's generator, `make_unicode_groups.py`: one group for every
-General_Category value that appears in `UnicodeData.txt`, one for the union of
-each major class, such as `L` for `Lu`, `Ll`, `Lt`, `Lm`, and `Lo`, and one for
-every script in `Scripts.txt` under its long name, plus `Any`, which `parse.cc`
-adds. Lookup is an exact, case-sensitive name match, so RE2 accepts `\pL`,
-`\p{Greek}`, `\p{^Greek}`, `\PL`, and `\P{Greek}`, and rejects `\p{greek}`,
-`\p{IsGreek}`, `\p{InGreek}`, `\p{Letter}`, `\p{Cn}`, `\p{LC}`, and
-`\p{Unknown}` with upstream's bad character range error. Unassigned code
-points are in no category, so `\p{C}` is `Cc`, `Cf`, `Co`, and `Cs`.
+By default, RE2 `\p` and `\P` groups come from the pinned Unicode 18.0 database
+by the rule of upstream's generator, `make_unicode_groups.py`: one group for
+every General_Category value that appears in `UnicodeData.txt`, one for the
+union of each major class, such as `L` for `Lu`, `Ll`, `Lt`, `Lm`, and `Lo`,
+and one for every script in `Scripts.txt` under its long name, plus `Any`,
+which `parse.cc` adds. Default lookup is an exact, case-sensitive name match,
+so RE2 accepts `\pL`, `\p{Greek}`, `\p{^Greek}`, `\PL`, and `\P{Greek}`, and
+rejects `\p{greek}`, `\p{IsGreek}`, `\p{InGreek}`, `\p{Letter}`, `\p{Cn}`,
+`\p{LC}`, and `\p{Unknown}` with upstream's bad character range error.
+Unassigned code points are in no category, so `\p{C}` is `Cc`, `Cf`, `Co`, and
+`Cs`.
 
-RE2 previously resolved these names through the JVM registry that serves Java
-and Trino, so it accepted their aliases, blocks, and binary properties, and its
-results followed the JDK's Unicode version. Upstream's tables are Unicode 15.1
-data; groups now differ from upstream only where Unicode 18.0 assigned or
-reclassified code points, such as the scripts added since 15.1, including
-Garay, Jurchen, Proto_Cuneiform, and Seal.
+Opt-in `Re2.Options.setExtendedUnicodeProperties(true)` extends RE2 `\p` and
+`\P` lookup beyond upstream to the Rust language's property names and sets, as
+the [Rust language reference](docs/reference/languages/RUST_REGEXP.md#unicode-properties)
+lists them, over the same pinned database, so a caller who needs properties
+such as `White_Space` or `Emoji`, or loose names and `name=value` forms, need
+not leave RE2 syntax for the Rust language. RE2 keeps its `\p{Cs}` group, which
+the crate leaves out, and its `\p{^...}` negation. Every name the default
+lookup accepts keeps its group under the option except `C`, which gains the
+unassigned code points, so `^\pC$` matches U+0378 only with the option set.
+
+RE2 previously resolved its property names through the JVM registry that
+serves Java and Trino, so it accepted their aliases, blocks, and binary
+properties, and its results followed the JDK's Unicode version. Upstream's
+tables are Unicode 15.1 data; default groups now differ from upstream only where
+Unicode 18.0 assigned or reclassified code points, such as the scripts added
+since 15.1, including Garay, Jurchen, Proto_Cuneiform, and Seal.
 
 ## RE2 Never-Capture Option
 

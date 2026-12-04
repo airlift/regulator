@@ -55,7 +55,7 @@ can be longer than upstream `FilteredRE2`'s and are numbered differently, as
 Counted repetitions reject minimum or maximum counts above 1,000. Unbounded
 forms such as `x*` and `x{3,}` remain supported.
 
-Unicode property groups are upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
+Unicode property groups default to upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
 `\PL`, and `\P{Name}` name a General_Category value, the union of a major
 class such as `L`, a script under its long name such as `Greek`, or `Any`, with
 an exact, case-sensitive match. Unassigned code points are in no group except
@@ -70,6 +70,15 @@ folding, upstream RE2's rule, on every JVM:
 nor dotless small `ı`. Upstream's tables are Unicode 15.1 data, so characters
 added since then fold only in Regulator. See
 [`UNICODE.md`](../../integrations/UNICODE.md).
+
+With `Re2.Options.setExtendedUnicodeProperties(true)`, `\p` and `\P` resolve
+names as the Rust language does, over the same pinned database: the
+properties, loose name matching, and `name=value`, `name:value`, and
+`name!=value` forms of [Unicode properties](RUST_REGEXP.md#unicode-properties).
+RE2 keeps its `\p{Cs}` group, which the crate leaves out, and its `\p{^...}`
+negation. Every name the default lookup accepts keeps its group under the
+option except `C`, which gains the unassigned code points: `^\pC$` matches
+U+0378 only with the option set.
 
 An explicit letter pair such as `[Kk]` matches only its two letters, including
 inside an alternation. Regulator's `[Kk]|x` does not match the Kelvin sign;
@@ -86,14 +95,20 @@ leftmost-first matching, and the default memory budget.
 The chainable options can also control the memory budget, syntax mode, encoding,
 literal parsing, newline behavior, captures, case sensitivity, Perl classes,
 word boundaries, one-line mode, and leftmost-longest matching.
+
 `setNeverCapture` makes every group non-capturing, named groups included,
 where upstream RE2's parser keeps named groups capturing.
+
+`setExtendedUnicodeProperties(true)` resolves `\p` and `\P` names as the Rust
+language does; see [Supported constructs](#supported-constructs).
+
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans
 for a folded run behind a leading assertion's literal in place of that literal,
 using English text frequencies under the default. See
 [Byte frequencies](../REGULATOR_API.md#byte-frequencies).
+
 `setGenerateBytecode` compiles an eligible pattern's scan plan
 into its own class; it also affects speed, not results. Latin-1 and
 longest-match patterns have no scan plan, so the option leaves them unchanged.

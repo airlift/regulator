@@ -409,7 +409,7 @@ public final class FilteredRe2
 
             Slice patternCopy = pattern.copy();
             int parseFlags = options.parseFlags();
-            ParseResult parsed = RegexpParser.parse(patternCopy, parseFlags);
+            ParseResult parsed = RegexpParser.parse(patternCopy, parseFlags, options.syntaxOptions());
             Re2 compiledPattern = Re2.compileParsed(patternCopy, parsed, parseFlags, options);
             Prefilter prefilter = Prefilter.fromRegexp(parsed.regexp());
 

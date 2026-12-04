@@ -33,22 +33,25 @@ documents the format. The database holds:
   and the binary properties of `emoji/emoji-data.txt` and the subset of
   `PropList.txt` that Java properties read, which with the categories and
   scripts give Java and Trino patterns their Unicode properties and word
-  boundaries
+  boundaries; Bidi_Mirrored and the emoji properties are also binary properties
+  of Rust patterns and of RE2 patterns with extended Unicode properties
 - the Name of every code point `UnicodeData.txt` names, and the
   Unicode_1_Name of every control, which give Java's `\N{name}` its names
 - the Age of every assigned code point, from `DerivedAge.txt`, which gives Rust
-  and Trino patterns their Age property and tells the tests which code points
-  the running JDK's Unicode version assigns
+  and Trino patterns, and RE2 patterns with extended Unicode properties, their
+  Age property and tells the tests which code points the running JDK's Unicode
+  version assigns
 - every binary property of `PropList.txt` and `DerivedCoreProperties.txt`, the
   names of every property, from `PropertyAliases.txt`, and the names of the
   General_Category and Script values, from `PropertyValueAliases.txt`, which
-  give Rust and Trino patterns their Unicode properties and the names they
-  resolve them by
+  give Rust and Trino patterns, and RE2 patterns with extended Unicode
+  properties, their Unicode properties and the names they resolve them by
 - the Script_Extensions of `ScriptExtensions.txt`, the Grapheme_Cluster_Break,
   Word_Break, and Sentence_Break of the `auxiliary/` break property files, and
   the names of the Age and break property values, from
-  `PropertyValueAliases.txt`, which give Rust patterns their other Unicode
-  properties and the names they resolve them by
+  `PropertyValueAliases.txt`, which give Rust patterns, and RE2 patterns with
+  extended Unicode properties, their other Unicode properties and the names
+  they resolve them by
 
 ## Usage
 

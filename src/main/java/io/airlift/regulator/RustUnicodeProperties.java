@@ -19,9 +19,10 @@ import static java.util.Objects.requireNonNull;
 
 /// Resolves Rust regex Unicode class names with the names [RustUnicodePropertyTables] builds
 /// from the pinned [UnicodeDatabase] by the crate's rules. Resolution follows the crate's
-/// lookup order and errors exactly; membership then comes from the database through
-/// [UnicodeGroups]. A value the crate names but has no class for, such as Unknown, is a
-/// value the database assigns no code point.
+/// lookup order and errors; membership then comes from the database through [UnicodeGroups].
+/// A value the crate names but has no class for, such as Unknown, is a value the database
+/// assigns no code point. RE2's extended Unicode properties resolve through the same lookup
+/// with surrogates allowed, which keeps RE2's `Cs` group.
 final class RustUnicodeProperties
 {
     enum Status
@@ -54,6 +55,14 @@ final class RustUnicodeProperties
     /// Resolves a one-letter (`\pL`) or bare-name (`\p{Greek}`) class.
     static Resolution resolveName(String name)
     {
+        return resolveName(name, false);
+    }
+
+    /// Resolves as [#resolveName(String)] does, but with `allowSurrogates`, the Surrogate
+    /// general category resolves to the surrogate code points, where the crate rejects it. RE2's
+    /// extended Unicode properties pass `true` to keep RE2's `Cs` group.
+    static Resolution resolveName(String name, boolean allowSurrogates)
+    {
         String normalized = normalize(name);
         // The crate treats these abbreviations as general categories, not as the properties they also abbreviate.
         if (!normalized.equals("cf") && !normalized.equals("sc") && !normalized.equals("lc")) {
@@ -66,7 +75,7 @@ final class RustUnicodeProperties
         }
         String generalCategory = canonicalGeneralCategory(normalized);
         if (generalCategory != null) {
-            return generalCategory(generalCategory);
+            return generalCategory(generalCategory, allowSurrogates);
         }
         String script = RustUnicodePropertyTables.SCRIPT.get(normalized);
         if (script != null) {
@@ -78,6 +87,14 @@ final class RustUnicodeProperties
     /// Resolves a `\p{name=value}` or `\p{name:value}` class.
     static Resolution resolveValue(String name, String value)
     {
+        return resolveValue(name, value, false);
+    }
+
+    /// Resolves as [#resolveValue(String,String)] does, but with `allowSurrogates`, the
+    /// Surrogate general category resolves to the surrogate code points, where the crate rejects
+    /// it. RE2's extended Unicode properties pass `true` to keep RE2's `Cs` group.
+    static Resolution resolveValue(String name, String value, boolean allowSurrogates)
+    {
         String property = RustUnicodePropertyTables.PROPERTY_NAMES.get(normalize(name));
         if (property == null) {
             return PROPERTY_NOT_FOUND;
@@ -85,7 +102,7 @@ final class RustUnicodeProperties
         String normalizedValue = normalize(value);
         if (property.equals("General_Category")) {
             String generalCategory = canonicalGeneralCategory(normalizedValue);
-            return generalCategory == null ? PROPERTY_VALUE_NOT_FOUND : generalCategory(generalCategory);
+            return generalCategory == null ? PROPERTY_VALUE_NOT_FOUND : generalCategory(generalCategory, allowSurrogates);
         }
         if (property.equals("Script")) {
             String script = RustUnicodePropertyTables.SCRIPT.get(normalizedValue);
@@ -122,14 +139,16 @@ final class RustUnicodeProperties
         };
     }
 
-    private static Resolution generalCategory(String generalCategory)
+    private static Resolution generalCategory(String generalCategory, boolean allowSurrogates)
     {
+        // The crate leaves out surrogates, which a Rust char cannot hold; RE2 includes Cs.
+        if (!allowSurrogates && generalCategory.equals("Surrogate")) {
+            return PROPERTY_VALUE_NOT_FOUND;
+        }
         return switch (generalCategory) {
             case "Any" -> Resolution.found(UnicodeGroups.any());
             case "ASCII" -> Resolution.found(ASCII);
             case "Assigned" -> Resolution.found(UnicodeGroups.assigned());
-            // The crate leaves out surrogates, which a Rust char cannot hold.
-            case "Surrogate" -> PROPERTY_VALUE_NOT_FOUND;
             default -> Resolution.found(requireNonNull(UnicodeGroups.generalCategory(generalCategory), () -> "missing General_Category " + generalCategory));
         };
     }

@@ -68,6 +68,7 @@ public sealed class Re2
         private boolean perlClasses;
         private boolean wordBoundary;
         private boolean oneLine;
+        private boolean extendedUnicodeProperties;
 
         private Options() {}
 
@@ -111,6 +112,7 @@ public sealed class Re2
             copy.perlClasses = perlClasses;
             copy.wordBoundary = wordBoundary;
             copy.oneLine = oneLine;
+            copy.extendedUnicodeProperties = extendedUnicodeProperties;
             return copy;
         }
 
@@ -243,6 +245,22 @@ public sealed class Re2
             return this;
         }
 
+        /// Enables extended Unicode property classes in `\p` and `\P` expressions using
+        /// Regulator's pinned Unicode 18.0 database. When enabled, property lookup supports
+        /// `General_Category` (including `Cn`, `Assigned`, `ASCII`, `Any`, `LC`, and `Cs`),
+        /// `Script`, `Script_Extensions`, `Age`, `Grapheme_Cluster_Break`, `Word_Break`,
+        /// `Sentence_Break`, binary properties such as `White_Space` and `Emoji`, loose alias
+        /// matching, and `name=value`, `name:value`, and `name!=value` forms in addition to
+        /// RE2's `\p{^...}` negation. Every name RE2 accepts by default keeps its group except
+        /// `C`, which gains the unassigned code points (`Cn`): `^\pC$` matches U+0378 only with
+        /// this option. Has no effect when POSIX syntax disables Unicode groups.
+        /// Disabled by default for upstream RE2 compatibility.
+        public Options setExtendedUnicodeProperties(boolean extendedUnicodeProperties)
+        {
+            this.extendedUnicodeProperties = extendedUnicodeProperties;
+            return this;
+        }
+
         int parseFlags()
         {
             int flags = Regexp.CLASS_NEWLINE;
@@ -278,6 +296,16 @@ public sealed class Re2
             }
             return flags;
         }
+
+        /// The syntax options the parser reads beside the parse flags; see [RegexpParser].
+        byte syntaxOptions()
+        {
+            byte syntaxOptions = 0;
+            if (extendedUnicodeProperties) {
+                syntaxOptions |= RegexpParser.EXTENDED_UNICODE_PROPERTIES;
+            }
+            return syntaxOptions;
+        }
     }
 
     /// The inputs of a compile, which decide equality: the pattern bytes and every option that
@@ -285,8 +313,10 @@ public sealed class Re2
     /// the memory budget, so that a cache keyed on patterns never returns one compiled differently.
     /// Each shape class and generated class keeps the inputs of the compile that built it, which
     /// adds this object of about 40 bytes to what a pattern retains, and for equality also keeps
-    /// alive a custom [ByteFrequencies] distribution, a table of 256 doubles of about 2 KB.
-    private record CompileInputs(Slice pattern, int parseFlags, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
+    /// alive a custom [ByteFrequencies] distribution, a table of 256 doubles of about 2 KB. The
+    /// syntax options are held in a byte, which fits in the object's padding with compressed
+    /// references.
+    private record CompileInputs(Slice pattern, int parseFlags, byte syntaxOptions, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
 
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the pattern compiles.
@@ -336,7 +366,7 @@ public sealed class Re2
     {
         requireNonNull(pattern, "pattern is null");
         requireNonNull(options, "options is null");
-        return RegexpParser.parse(pattern, options.parseFlags()).patternInfo();
+        return RegexpParser.parse(pattern, options.parseFlags(), options.syntaxOptions()).patternInfo();
     }
 
     /// Compiles a copied snapshot of `pattern` with [Options#defaults()].
@@ -380,13 +410,13 @@ public sealed class Re2
     private static Re2 compile(Slice pattern, Options options, ScanPlanMode scanPlanMode)
     {
         int parseFlags = options.parseFlags();
-        return compileParsed(pattern, RegexpParser.parse(pattern, parseFlags), parseFlags, options, scanPlanMode);
+        return compileParsed(pattern, RegexpParser.parse(pattern, parseFlags, options.syntaxOptions()), parseFlags, options, scanPlanMode);
     }
 
-    /// Compiles `parsed`, the parse of `pattern` under `parseFlags`, as
-    /// [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not keep its parse
-    /// tree, so FilteredRe2 parses the pattern itself and builds its prefilter from the tree. The
-    /// caller passes a private snapshot that it never mutates.
+    /// Compiles `parsed`, the parse of `pattern` under `parseFlags` and the syntax options of
+    /// `options`, as [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not
+    /// keep its parse tree, so FilteredRe2 parses the pattern itself and builds its prefilter
+    /// from the tree. The caller passes a private snapshot that it never mutates.
     static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options)
     {
         return compileParsed(pattern, parsed, parseFlags, options, ScanPlanMode.DEFAULT);
@@ -394,7 +424,7 @@ public sealed class Re2
 
     private static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
     {
-        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
+        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.syntaxOptions(), options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
         if (inputs.generateBytecode()) {
             Re2 generated = CompiledScanRe2.create(compiled);
@@ -640,7 +670,7 @@ public sealed class Re2
     {
         requireNonNull(pattern, "pattern is null");
         ParseResult parsed = RegexpParser.parse(pattern, flags);
-        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode), new CompileInputs(pattern, flags, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
+        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode), new CompileInputs(pattern, flags, (byte) 0, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
     }
 
     /// The caller passes a private snapshot that it never mutates.
@@ -658,7 +688,7 @@ public sealed class Re2
     /// The caller passes a private snapshot that it never mutates.
     static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies)
     {
-        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
+        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, (byte) 0, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
     }
 
     private static boolean rewrite(DynamicSliceOutput out, Slice rewrite, Slice text, int[] groupOffsets, int captureSlotCount)
