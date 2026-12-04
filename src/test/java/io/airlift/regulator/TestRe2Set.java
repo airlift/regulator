@@ -14,6 +14,7 @@
 package io.airlift.regulator;
 
 import com.sun.management.ThreadMXBean;
+import io.airlift.regulator.TestingUapCoreParser.Section;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
@@ -375,11 +376,50 @@ public class TestRe2Set
         Re2Set set = builder.build();
 
         assertThat(set.maxMemoryBytes()).isEqualTo(64L << 10);
-        // A set has no NFA to fall back to, so, as in upstream RE2::Set, a search whose cache
-        // resets again within a few bytes per state keeps going rather than giving up.
+        // A set's DFA search does not fall back to the NFA during a search, so, as in upstream
+        // RE2::Set, a search whose cache resets again within a few bytes per state keeps going
+        // rather than giving up.
         assertThat(set.matchesAny(input)).isTrue();
         assertThat(set.dfaForDiagnostics().resetCount()).isGreaterThanOrEqualTo(2);
         assertThat(set.matchingPatternIds(input)).containsExactly(0);
+    }
+
+    @Test
+    public void testSearchesSurviveLeastBudgetCacheResets()
+    {
+        // The uap-core browser rules' atoms, each quoted, in a FIND set, as FilteredRe2 builds its
+        // atom search; the parsers' own atom sets have the default budget.
+        TestingUapCoreParser browserParser = new TestingUapCoreParser(Section.USER_AGENT, Re2.Options.DEFAULT_MAX_MEMORY, Re2.Options.DEFAULT_MAX_MEMORY);
+        TestingUapCoreParser osParser = new TestingUapCoreParser(Section.OS, Re2.Options.DEFAULT_MAX_MEMORY, Re2.Options.DEFAULT_MAX_MEMORY);
+        Re2Set set = buildQuotedSetAtLeastBudget(browserParser.atoms());
+
+        // The atom fragments drive the set's DFA through far more states than its least budget
+        // holds, so its cache resets again and again, yet no search fails or loses a match.
+        for (Slice text : BenchmarkUapCore.atomFragments(browserParser, osParser, 200)) {
+            int[] expected = browserParser.matchingAtomIds(text);
+            assertThat(set.matchingPatternIds(text)).containsExactlyInAnyOrder(expected);
+            assertThat(set.matchesAny(text)).isEqualTo(expected.length > 0);
+        }
+        assertThat(set.dfaForDiagnostics().resetCount()).isPositive();
+
+        // Every state of a set of 2,000 empty patterns holds all 2,000 match IDs, so at its least
+        // budget the DFA holds only a few states, and each byte of the literal reaches a new one.
+        String literal = deBruijnString(8);
+        List<Slice> patterns = new ArrayList<>(IntStream.range(0, 2_000).mapToObj(_ -> Slices.EMPTY_SLICE).toList());
+        patterns.add(Slices.utf8Slice(literal));
+        Re2Set matchHeavy = buildQuotedSetAtLeastBudget(patterns);
+        Re2Set withDefaultBudget = buildQuotedSet(patterns, Re2.Options.DEFAULT_MAX_MEMORY);
+        List<String> texts = List.of(
+                literal,
+                "<" + literal + literal.substring(0, 150) + ">",
+                literal.substring(0, literal.length() - 1) + "-",
+                literal.substring(1),
+                deBruijnString(10));
+        for (String text : texts) {
+            Slice input = Slices.utf8Slice(text);
+            assertThat(matchHeavy.matchingPatternIds(input)).containsExactlyInAnyOrder(withDefaultBudget.matchingPatternIds(input));
+        }
+        assertThat(matchHeavy.dfaForDiagnostics().resetCount()).isPositive();
     }
 
     @Test
@@ -533,6 +573,39 @@ public class TestRe2Set
         Re2Set.Builder builder = Re2Set.builder(options, matchMode);
         for (String pattern : patterns) {
             builder.add(toSlice(pattern));
+        }
+        return builder.build();
+    }
+
+    // The set buildQuotedSet builds at its least budget. Each rejection reports a lower bound on
+    // the least budget that builds the set, above the budget it rejected, so the first of those
+    // bounds that builds it is the least budget, and one byte less fails.
+    private static Re2Set buildQuotedSetAtLeastBudget(List<Slice> atoms)
+    {
+        long leastBudget = 1;
+        Re2Set set = null;
+        while (set == null) {
+            try {
+                set = buildQuotedSet(atoms, leastBudget);
+            }
+            catch (RegexpCompileMemoryLimitException e) {
+                long rejectedBudget = leastBudget;
+                leastBudget = e.requiredMaxMemoryBytes().orElseThrow();
+                assertThat(leastBudget).isGreaterThan(rejectedBudget);
+            }
+        }
+        long budgetBelowLeast = leastBudget - 1;
+        assertThatThrownBy(() -> buildQuotedSet(atoms, budgetBelowLeast))
+                .isInstanceOf(RegexpCompileMemoryLimitException.class);
+        return set;
+    }
+
+    // A FIND set of each atom, quoted, as FilteredRe2 builds its atom search.
+    private static Re2Set buildQuotedSet(List<Slice> atoms, long maxMemory)
+    {
+        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults().setMaxMemory(maxMemory), Re2Set.MatchMode.FIND);
+        for (Slice atom : atoms) {
+            builder.add(Re2.quote(atom));
         }
         return builder.build();
     }

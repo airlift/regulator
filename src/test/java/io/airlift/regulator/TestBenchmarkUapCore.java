@@ -93,7 +93,7 @@ class TestBenchmarkUapCore
     void testAtomFragments()
             throws NoSuchAlgorithmException
     {
-        Slice[] texts = BenchmarkUapCore.atomFragments(new TestingUapCoreParser(Section.USER_AGENT, 32 << 20, 32 << 20), new TestingUapCoreParser(Section.OS, 32 << 20, 32 << 20));
+        Slice[] texts = BenchmarkUapCore.atomFragments(new TestingUapCoreParser(Section.USER_AGENT, 32 << 20, 32 << 20), new TestingUapCoreParser(Section.OS, 32 << 20, 32 << 20), BenchmarkUapCore.ATOM_FRAGMENT_TEXT_COUNT);
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         for (int index = 0; index < texts.length; index++) {
             assertThat(texts[index].length()).as("text %s", index).isEqualTo(TestingUapCoreParser.MAX_USER_AGENT_BYTES);

@@ -3505,7 +3505,8 @@ final class Dfa
                 // Cache exhaustion: save/reset/restore
                 position++;
                 // As in upstream, a many-match search keeps going through slow resets, since a
-                // set has no NFA to fall back to. The other loops that bail never run one.
+                // set's DFA search has no NFA to fall back to during the search. The other loops
+                // that bail never run one.
                 if (dfaShouldBailWhenSlow &&
                         dfa.kind != DfaInstance.Kind.MANY_MATCH &&
                         resetPosition >= 0 &&
@@ -6298,7 +6299,13 @@ final class Dfa
         // `INITIAL_CAPACITY` when empty, doubled until `entryCount` does not pass its size limit.
         int capacityHolding(long entryCount)
         {
-            int capacity = Math.max(capacity(), INITIAL_CAPACITY);
+            return capacityHolding(Math.max(capacity(), INITIAL_CAPACITY), entryCount);
+        }
+
+        // The capacity at which a table of `capacity` entries holds `entryCount` entries: its own,
+        // doubled until `entryCount` does not pass its size limit.
+        static int capacityHolding(int capacity, long entryCount)
+        {
             while (entryCount > sizeLimit(capacity)) {
                 capacity = Math.multiplyExact(capacity, 2);
             }
@@ -6827,6 +6834,9 @@ final class Dfa
         // Like upstream, a DFA initializes only when its state budget holds this many of its
         // largest possible states.
         private static final int MINIMUM_INITIAL_STATES = 20;
+        // The most states a cache reset of a many-match DFA restores before its search goes on: the
+        // start state and the current state, then the one target the search was computing.
+        private static final int RESET_RESTORED_STATES = 3;
         // The most states the tables of a new or reset DFA hold before they grow. A DFA starts
         // with room for one state per instruction, at least 16 and at most what its budget holds,
         // but never more than this; one that starts here grows its tables as states arrive, at
@@ -7175,11 +7185,13 @@ final class Dfa
 
             this.stateBudget = memoryBudget;
 
-            // Upstream uses the largest possible state only for this initialization gate.
-            // Actual cache growth, including backing-table growth, is charged separately.
-            // Reset recovery needs at most three states; upstream reserves twenty for speed.
+            // Like upstream, the initialization gate is a floor for speed: room for
+            // MINIMUM_INITIAL_STATES states of the size largestStateSize gives, which leaves out
+            // match IDs. Actual cache growth, including backing-table growth, is charged
+            // separately. A set's many-match DFA must also hold what a cache reset restores.
             long largestStateSize = largestStateSize(prog, kind, nmark);
-            if (stateBudget / largestStateSize < MINIMUM_INITIAL_STATES) {
+            if (stateBudget / largestStateSize < MINIMUM_INITIAL_STATES ||
+                    (requiresResetReserve(prog, kind) && !holdsResetReserve(prog, nextSize, nmark, stateBudget))) {
                 this.initFailed = true;
                 this.maxTransitionsLength = 0;
                 this.programStateCapacity = 0;
@@ -7189,11 +7201,9 @@ final class Dfa
             }
 
             this.initFailed = false;
-            long maxStateCount = stateBudget / estimateStateSize(0);
-            long maxTransitionStateCount = MAX_TRANSITIONS_LENGTH / nextSize;
-            this.maxTransitionsLength = (int) (Math.min(maxStateCount + 1, maxTransitionStateCount) * nextSize);
+            this.maxTransitionsLength = maxTransitionsLength(nextSize, stateBudget);
             this.programStateCapacity = programStateCapacity(prog, maxTransitionsLength / nextSize);
-            this.initialStateCapacity = Math.min(programStateCapacity, MAXIMUM_INITIAL_STATE_CAPACITY);
+            this.initialStateCapacity = initialStateCapacity(prog, nextSize, stateBudget);
             this.tables = newCacheTables(initialStateCapacity);
             this.retainedStateMemory = stateBackingMemory();
             this.availableStateMemory = memoryBudget - retainedStateMemory;
@@ -7248,6 +7258,97 @@ final class Dfa
         private static int programStateCapacity(Prog prog, int stateLimit)
         {
             return Math.max(Math.min(prog.size(), stateLimit), 16);
+        }
+
+        // The longest transition table, in entries, of a DFA with `nextSize` entries per row, end
+        // of text included, and a finite `stateBudget`: a row for each state the budget holds at
+        // the smallest state size, and one more, within MAX_TRANSITIONS_LENGTH.
+        private static int maxTransitionsLength(int nextSize, long stateBudget)
+        {
+            long maxStateCount = stateBudget / estimateStateSize(nextSize, 0);
+            long maxTransitionStateCount = MAX_TRANSITIONS_LENGTH / nextSize;
+            return (int) (Math.min(maxStateCount + 1, maxTransitionStateCount) * nextSize);
+        }
+
+        // The rows of the tables the constructor gives a DFA over `prog` with a finite
+        // `stateBudget`, and a cache reset gives it again.
+        private static int initialStateCapacity(Prog prog, int nextSize, long stateBudget)
+        {
+            int programStateCapacity = programStateCapacity(prog, maxTransitionsLength(nextSize, stateBudget) / nextSize);
+            return Math.min(programStateCapacity, MAXIMUM_INITIAL_STATE_CAPACITY);
+        }
+
+        // Whether a DFA of `kind` over `prog` initializes only with room for what a cache reset
+        // restores: the many-match DFA of an Re2Set's program, whose searches do not fall back to
+        // another engine during a search.
+        private static boolean requiresResetReserve(Prog prog, Kind kind)
+        {
+            return kind == Kind.MANY_MATCH && prog.requiresManyMatchResetReserve();
+        }
+
+        // Whether `stateBudget` holds, beside the empty tables a cache reset gives a DFA over
+        // `prog`, the reset reserve.
+        private static boolean holdsResetReserve(Prog prog, int nextSize, int nmark, long stateBudget)
+        {
+            return stateBudget - resetTablesMemory(nextSize, initialStateCapacity(prog, nextSize, stateBudget)) >= resetReserve(prog, nextSize, nmark);
+        }
+
+        // What a cache reset keeps of the state budget besides the state hash table's entries: the
+        // empty state tables of `stateCapacity` rows and the hash table's object, as
+        // stateBackingMemory counts them after a reset. A set program, compiled in RE2's dialect,
+        // has no text-dependent assertions, so its tables keep no optional start-state caches.
+        private static long resetTablesMemory(int nextSize, int stateCapacity)
+        {
+            return stateTableMemory(nextSize, stateCapacity) + STATE_CACHE_BYTES;
+        }
+
+        // The state memory a cache reset of a many-match DFA over `prog` restores into, beyond the
+        // tables it keeps: RESET_RESTORED_STATES of the largest states it can reach, counting
+        // every match ID, plus the cleared state hash table the reset keeps. The largest state
+        // holds list heads and marks, a separator, and the match ID of every MATCH instruction.
+        // The restored states take rows the reset tables already hold.
+        //
+        // The reserve counts the hash table at the capacity that holds as many states of the
+        // smallest size as the restored states' memory buys. The table keeps the capacity it last
+        // grew to, and a table larger than that grew while more states than that were live, so the
+        // budget that held those states beside it holds the restored states once the reset frees
+        // them.
+        //
+        // A many-match DFA keeps no pointer table or paired rows, and lends or reserves nothing,
+        // so a reset keeps nothing else. A reset and its restore run under the cache mutation
+        // lock, so two searches never restore at the same time.
+        private static long resetReserve(Prog prog, int nextSize, int nmark)
+        {
+            long largestState = stateObjectMemory(nextSize, prog.listCount() + nmark + 1 + prog.getInstCount(InstOp.MATCH));
+            long restoredStates = RESET_RESTORED_STATES * largestState;
+            long smallestStates = Math.ceilDiv(restoredStates, stateObjectMemory(nextSize, 0));
+            return restoredStates + StateCache.tableBytes(StateCache.capacityHolding(StateCache.INITIAL_CAPACITY, smallestStates));
+        }
+
+        // The least state budget with which the constructor initializes a DFA of `kind` over
+        // `prog`. The initialization gate needs MINIMUM_INITIAL_STATES of the largest states the
+        // gate counts. A DFA that reserves what a reset restores also needs the reserve beside the
+        // reset tables, whose rows grow with the budget, so the least budget is found by raising a
+        // lower bound: no budget below the reserve beside the tables the current bound gives
+        // passes, since the tables never shrink as the budget grows, and once that budget gives
+        // the same tables, it passes. Each raise grows the tables, so this ends within
+        // MAXIMUM_INITIAL_STATE_CAPACITY raises.
+        private static long leastStateBudget(Prog prog, Kind kind, int nmark)
+        {
+            long stateBudget = MINIMUM_INITIAL_STATES * largestStateSize(prog, kind, nmark);
+            if (!requiresResetReserve(prog, kind)) {
+                return stateBudget;
+            }
+            int nextSize = prog.bytemapRange() + 1;
+            long resetReserve = resetReserve(prog, nextSize, nmark);
+            while (true) {
+                int stateCapacity = initialStateCapacity(prog, nextSize, stateBudget);
+                long candidate = Math.max(stateBudget, resetTablesMemory(nextSize, stateCapacity) + resetReserve);
+                if (initialStateCapacity(prog, nextSize, candidate) == stateCapacity) {
+                    return candidate;
+                }
+                stateBudget = candidate;
+            }
         }
 
         // The growth, not yet charged, of state tables of `stateCapacity` rows that pointer-table
@@ -7371,6 +7472,11 @@ final class Dfa
         // references, and self-loop exit byte sets.
         private long stateTableMemory(int stateCapacity)
         {
+            return stateTableMemory(nextSize, stateCapacity);
+        }
+
+        private static long stateTableMemory(int nextSize, int stateCapacity)
+        {
             return sizeOfIntArray(stateCapacity * nextSize) + 2 * sizeOfObjectArray(stateCapacity) + sizeOfLongArray(stateCapacity);
         }
 
@@ -7417,7 +7523,7 @@ final class Dfa
         static long minimumMemory(Prog prog, Kind kind)
         {
             int nmark = markSlots(prog, kind);
-            return fixedOverhead(prog, nmark) + MINIMUM_INITIAL_STATES * largestStateSize(prog, kind, nmark);
+            return fixedOverhead(prog, nmark) + leastStateBudget(prog, kind, nmark);
         }
 
         /// Returns the least `maxMemory` with which the constructor initializes a DFA of `kind` over
@@ -7651,7 +7757,8 @@ final class Dfa
         // together and go on together fill both, and a set of one-byte patterns reaches about
         // twice listCount. The gate counts the separator but not the IDs: each state is charged at
         // its real size when it is allocated, and the twenty states the gate reserves are a floor
-        // for speed, not for correctness, so counting the IDs would only turn away sets that run.
+        // for speed that leaves the IDs out. The correctness bound for a set's searches is the
+        // separate reset reserve (resetReserve), sized with the IDs.
         private static long largestStateSize(Prog prog, Kind kind, int nmark)
         {
             int manyMatchSeparator = kind == Kind.MANY_MATCH ? 1 : 0;
@@ -8285,11 +8392,6 @@ final class Dfa
                 }
             }
             return count;
-        }
-
-        private long estimateStateSize(int instructionCount)
-        {
-            return estimateStateSize(nextSize, instructionCount);
         }
 
         private static long estimateStateSize(int nextSize, int instructionCount)
