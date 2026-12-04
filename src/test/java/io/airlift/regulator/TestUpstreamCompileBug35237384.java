@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Ported from upstream RE2: re2/testing/compile_test.cc.
 public class TestUpstreamCompileBug35237384
 {
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 
@@ -36,7 +36,7 @@ public class TestUpstreamCompileBug35237384
     public void testBug35237384()
     {
         // From upstream re2/testing/compile_test.cc TestCompile.Bug35237384.
-        int flags = Regexp.LATIN1 | Regexp.NEVER_CAPTURE;
+        long flags = Regexp.LATIN1 | Regexp.NEVER_CAPTURE;
 
         assertThat(compile("a**{3,}", flags).dump()).isEqualTo(
                 "3+ byte [61-61] 1 -> 3\n" +

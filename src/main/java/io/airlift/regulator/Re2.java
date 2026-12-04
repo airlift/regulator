@@ -243,9 +243,9 @@ public sealed class Re2
             return this;
         }
 
-        int parseFlags()
+        long parseFlags()
         {
-            int flags = Regexp.CLASS_NEWLINE;
+            long flags = Regexp.CLASS_NEWLINE;
             if (encoding == Encoding.LATIN1) {
                 flags |= Regexp.LATIN1;
             }
@@ -286,7 +286,7 @@ public sealed class Re2
     /// Each shape class and generated class keeps the inputs of the compile that built it, which
     /// adds this object of about 40 bytes to what a pattern retains, and for equality also keeps
     /// alive a custom [ByteFrequencies] distribution, a table of 256 doubles of about 2 KB.
-    private record CompileInputs(Slice pattern, int parseFlags, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
+    private record CompileInputs(Slice pattern, long parseFlags, boolean longestMatch, long maxMemory, ByteFrequencies byteFrequencies, boolean generateBytecode, ScanPlanMode scanPlanMode) {}
 
     private final CompileInputs compileInputs;
     // The hash of compileInputs, computed when the pattern compiles.
@@ -345,7 +345,7 @@ public sealed class Re2
         return compile(pattern, Options.defaults());
     }
 
-    static Re2 compile(Slice pattern, int flags)
+    static Re2 compile(Slice pattern, long flags)
     {
         requireNonNull(pattern, "pattern is null");
         return compile(pattern.copy(), flags, Options.DEFAULT_MAX_MEMORY, ByteFrequencies.uniform(), false, ScanPlanMode.DEFAULT);
@@ -379,7 +379,7 @@ public sealed class Re2
 
     private static Re2 compile(Slice pattern, Options options, ScanPlanMode scanPlanMode)
     {
-        int parseFlags = options.parseFlags();
+        long parseFlags = options.parseFlags();
         return compileParsed(pattern, RegexpParser.parse(pattern, parseFlags), parseFlags, options, scanPlanMode);
     }
 
@@ -387,12 +387,12 @@ public sealed class Re2
     /// [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not keep its parse
     /// tree, so FilteredRe2 parses the pattern itself and builds its prefilter from the tree. The
     /// caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long parseFlags, Options options)
     {
         return compileParsed(pattern, parsed, parseFlags, options, ScanPlanMode.DEFAULT);
     }
 
-    private static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
+    private static Re2 compileParsed(Slice pattern, ParseResult parsed, long parseFlags, Options options, ScanPlanMode scanPlanMode)
     {
         CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
@@ -636,7 +636,7 @@ public sealed class Re2
         return out.slice();
     }
 
-    private static Re2 compile(Slice pattern, int flags, long maxMemory, ByteFrequencies byteFrequencies, boolean longestMatch, ScanPlanMode scanPlanMode)
+    private static Re2 compile(Slice pattern, long flags, long maxMemory, ByteFrequencies byteFrequencies, boolean longestMatch, ScanPlanMode scanPlanMode)
     {
         requireNonNull(pattern, "pattern is null");
         ParseResult parsed = RegexpParser.parse(pattern, flags);
@@ -644,19 +644,19 @@ public sealed class Re2
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags)
     {
         return compileParsed(pattern, parsed, flags, Options.DEFAULT_MAX_MEMORY);
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags, long maxMemory)
     {
         return compileParsed(pattern, parsed, flags, maxMemory, ByteFrequencies.uniform());
     }
 
     /// The caller passes a private snapshot that it never mutates.
-    static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies)
+    static Re2 compileParsed(Slice pattern, ParseResult parsed, long flags, long maxMemory, ByteFrequencies byteFrequencies)
     {
         return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
     }

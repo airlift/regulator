@@ -29,11 +29,11 @@ public class TestUpstreamParseDump
 {
     private record Case(String pattern, String expectedDump) {}
 
-    private record CaseFlags(String pattern, String expectedDump, int flags) {}
+    private record CaseFlags(String pattern, String expectedDump, long flags) {}
 
-    private record ByteCase(byte[] pattern, String expectedDump, int flags) {}
+    private record ByteCase(byte[] pattern, String expectedDump, long flags) {}
 
-    private static final int UPSTREAM_TEST_FLAGS = Regexp.MATCH_NEWLINE | Regexp.PERL_EXTENSIONS | Regexp.PERL_CLASSES | Regexp.UNICODE_GROUPS;
+    private static final long UPSTREAM_TEST_FLAGS = Regexp.MATCH_NEWLINE | Regexp.PERL_EXTENSIONS | Regexp.PERL_CLASSES | Regexp.UNICODE_GROUPS;
 
     @Test
     public void testUpstreamParseTestCases()
@@ -279,7 +279,7 @@ public class TestUpstreamParseDump
     public void testUpstreamParseNeverNlCases()
     {
         // From upstream re2/testing/parse_test.cc (NeverNL regression cases).
-        int testZeroFlags = Regexp.WAS_DOLLAR;
+        long testZeroFlags = Regexp.WAS_DOLLAR;
         List<CaseFlags> cases = List.of(
                 new CaseFlags("[^ ]", "cc{0-0x9 0xb-0x1f 0x21-0x10ffff}", testZeroFlags),
                 new CaseFlags("[^ ]", "cc{0-0x9 0xb-0x1f 0x21-0x10ffff}", Regexp.FOLD_CASE),
@@ -346,7 +346,7 @@ public class TestUpstreamParseDump
         assertByteCases(cases);
     }
 
-    private static void assertCases(List<Case> cases, int flags, boolean testToString)
+    private static void assertCases(List<Case> cases, long flags, boolean testToString)
     {
         List<Regexp> regexps = new ArrayList<>(cases.size());
         for (Case testCase : cases) {
@@ -364,7 +364,7 @@ public class TestUpstreamParseDump
     {
         List<Regexp> regexps = new ArrayList<>(cases.size());
         for (CaseFlags testCase : cases) {
-            int flags = testCase.flags() & ~Regexp.WAS_DOLLAR;
+            long flags = testCase.flags() & ~Regexp.WAS_DOLLAR;
             Regexp regexp = parse(testCase.pattern(), flags);
             assertThat(RegexpDump.dump(regexp)).as("pattern %s", testCase.pattern()).isEqualTo(testCase.expectedDump());
             regexps.add(regexp);
@@ -400,7 +400,7 @@ public class TestUpstreamParseDump
         }
     }
 
-    private static void assertToStringFixedPoint(Regexp regexp, int flags)
+    private static void assertToStringFixedPoint(Regexp regexp, long flags)
     {
         String formatted = RegexpToString.toString(regexp);
         Regexp reparsed = parse(formatted, flags);
@@ -413,23 +413,23 @@ public class TestUpstreamParseDump
         return parseAndDump(pattern, UPSTREAM_TEST_FLAGS);
     }
 
-    private static String parseAndDump(String pattern, int flags)
+    private static String parseAndDump(String pattern, long flags)
     {
         return RegexpDump.dump(parse(pattern, flags));
     }
 
-    private static String parseAndDump(Slice pat, int flags)
+    private static String parseAndDump(Slice pat, long flags)
     {
         return RegexpDump.dump(parse(pat, flags));
     }
 
-    private static Regexp parse(String pattern, int flags)
+    private static Regexp parse(String pattern, long flags)
     {
         Charset charset = (flags & Regexp.LATIN1) == 0 ? StandardCharsets.UTF_8 : StandardCharsets.ISO_8859_1;
         return parse(Slices.wrappedBuffer(pattern.getBytes(charset)), flags);
     }
 
-    private static Regexp parse(Slice pattern, int flags)
+    private static Regexp parse(Slice pattern, long flags)
     {
         ParseResult result = RegexpParser.parse(pattern, flags);
         return result.regexp();

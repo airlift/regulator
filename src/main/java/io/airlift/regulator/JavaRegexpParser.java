@@ -40,7 +40,7 @@ final class JavaRegexpParser
 {
     private JavaRegexpParser() {}
 
-    public static ParseResult parse(Slice pattern, int parseFlags)
+    public static ParseResult parse(Slice pattern, long parseFlags)
     {
         requireNonNull(pattern, "pattern is null");
         if ((parseFlags & Regexp.LATIN1) == 0) {
@@ -91,7 +91,7 @@ final class JavaRegexpParser
             originalOffsets = new int[capacity + 1];
         }
 
-        static Parser parser(Slice pattern, int parseFlags)
+        static Parser parser(Slice pattern, long parseFlags)
         {
             byte[] source = pattern.byteArray();
             int sourceStart = pattern.byteArrayOffset();
@@ -215,14 +215,14 @@ final class JavaRegexpParser
         private final CaseFolding caseFolding;
         private int index;
 
-        private int flags;
+        private long flags;
         private int capturingGroupCount;
         private final Set<String> captureNames = new HashSet<>();
         // The repetitions with a minimum of one or more whose atom a check found cannot match the
         // empty string, so that later checks need not walk them again; see canMatchEmpty.
         private Set<Regexp> nonEmptyRepetitions;
 
-        Parser(Slice pattern, Slice originalPattern, int[] originalOffsets, int flags, CaseFolding caseFolding)
+        Parser(Slice pattern, Slice originalPattern, int[] originalOffsets, long flags, CaseFolding caseFolding)
         {
             this.bytes = pattern.byteArray();
             this.start = pattern.byteArrayOffset();
@@ -395,17 +395,17 @@ final class JavaRegexpParser
 
         private static final class ExpressionBuilder
         {
-            private final int expressionFlags;
-            private int concatenationFlags;
+            private final long expressionFlags;
+            private long concatenationFlags;
             private final List<Regexp> alternatives = new ArrayList<>();
             private final List<Regexp> concatenation = new ArrayList<>();
             // Pending literal runes, flushed into one literal string node. Kept as a plain
             // array so accumulating a long literal does not box each rune.
             private int[] literalRunes = new int[16];
             private int literalRuneCount;
-            private int literalFlags;
+            private long literalFlags;
 
-            ExpressionBuilder(int flags)
+            ExpressionBuilder(long flags)
             {
                 this.expressionFlags = flags;
                 this.concatenationFlags = flags;
@@ -431,7 +431,7 @@ final class JavaRegexpParser
                 concatenation.add(atom);
             }
 
-            void nextAlternative(int flags)
+            void nextAlternative(long flags)
             {
                 alternatives.add(buildConcatenation());
                 concatenationFlags = flags;
@@ -476,14 +476,14 @@ final class JavaRegexpParser
         // capturesBefore is the number of capturing groups opened before this group.
         private record GroupFrame(
                 ExpressionBuilder expression,
-                int restoreFlags,
-                int groupFlags,
+                long restoreFlags,
+                long groupFlags,
                 boolean capturing,
                 int captureIndex,
                 Slice name,
                 int capturesBefore)
         {
-            static GroupFrame root(int flags)
+            static GroupFrame root(long flags)
             {
                 return new GroupFrame(new ExpressionBuilder(flags), flags, flags, false, -1, null, 0);
             }
@@ -573,7 +573,7 @@ final class JavaRegexpParser
                 throw unsupportedConstruct("possessive quantifiers", index, index + 1);
             }
 
-            int nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
+            long nodeFlags = nonGreedy ? (flags | Regexp.NON_GREEDY) : (flags & ~Regexp.NON_GREEDY);
             boolean checked = max != 1 && atomHasCaptures;
             if (checked && canMatchEmpty(atom)) {
                 throw unsupportedConstruct("nullable repeated captures", repetitionStart, index);
@@ -762,10 +762,10 @@ final class JavaRegexpParser
             if (nextByte == '$') {
                 consumeByte('$');
                 if ((flags & Regexp.ONE_LINE) == 0) {
-                    int nodeFlags = (flags & Regexp.JAVA_UNIX_LINES) != 0 ? flags : flags | Regexp.JAVA_LINE;
+                    long nodeFlags = (flags & Regexp.JAVA_UNIX_LINES) != 0 ? flags : flags | Regexp.JAVA_LINE;
                     return Regexp.endLine(nodeFlags);
                 }
-                int nodeFlags = flags | Regexp.WAS_DOLLAR;
+                long nodeFlags = flags | Regexp.WAS_DOLLAR;
                 nodeFlags |= (flags & Regexp.JAVA_UNIX_LINES) != 0 ? Regexp.FINAL_LINE_END : Regexp.JAVA_FINAL_END;
                 return Regexp.endText(nodeFlags);
             }
@@ -779,7 +779,7 @@ final class JavaRegexpParser
 
         private GroupFrame parseGroupStart()
         {
-            int groupFlags = flags;
+            long groupFlags = flags;
             int groupStart = index;
             consumeByte('(');
             boolean capturing = (flags & Regexp.NEVER_CAPTURE) == 0;
@@ -822,7 +822,7 @@ final class JavaRegexpParser
                 }
                 else {
                     // Inline flags like (?m), (?-m), (?s:...), (?U:...), ...
-                    int saved = flags;
+                    long saved = flags;
                     flags = parseInlineFlags(saved, groupStart);
 
                     if (atEnd()) {
@@ -849,9 +849,9 @@ final class JavaRegexpParser
             return new GroupFrame(new ExpressionBuilder(flags), groupFlags, groupFlags, capturing, captureIndex, name, capturesBefore);
         }
 
-        private int parseInlineFlags(int base, int groupStart)
+        private long parseInlineFlags(long base, int groupStart)
         {
-            int inlineFlags = base;
+            long inlineFlags = base;
             boolean clearing = false;
             // Track 'c' only within this flag header; a completed header that leaves it enabled is
             // rejected below.
@@ -859,7 +859,7 @@ final class JavaRegexpParser
 
             while (!atEnd()) {
                 if ((inlineFlags & Regexp.JAVA_COMMENTS) != 0) {
-                    int savedFlags = flags;
+                    long savedFlags = flags;
                     flags = inlineFlags;
                     skipIgnoredPatternCharacters();
                     flags = savedFlags;
@@ -901,7 +901,7 @@ final class JavaRegexpParser
             return inlineFlags;
         }
 
-        private static int setCaseInsensitive(int flags, boolean enabled)
+        private static long setCaseInsensitive(long flags, boolean enabled)
         {
             if (!enabled) {
                 return flags & ~(Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE);
@@ -912,14 +912,14 @@ final class JavaRegexpParser
             return (flags | Regexp.ASCII_FOLD_CASE) & ~Regexp.FOLD_CASE;
         }
 
-        private static int setUnicodeCase(int flags, boolean enabled)
+        private static long setUnicodeCase(long flags, boolean enabled)
         {
             boolean caseInsensitive = (flags & (Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE)) != 0;
             flags = setFlag(flags, Regexp.JAVA_UNICODE_CASE, enabled);
             return setCaseInsensitive(flags, caseInsensitive);
         }
 
-        private static int setUnicodeCharacterClasses(int flags, boolean enabled)
+        private static long setUnicodeCharacterClasses(long flags, boolean enabled)
         {
             if (enabled) {
                 flags |= Regexp.JAVA_UNICODE_CHARACTER_CLASS;
@@ -929,7 +929,7 @@ final class JavaRegexpParser
             return setUnicodeCase(flags, false);
         }
 
-        private static int setFlag(int flags, int flag, boolean enabled)
+        private static long setFlag(long flags, long flag, boolean enabled)
         {
             return enabled ? flags | flag : flags & ~flag;
         }
@@ -965,7 +965,7 @@ final class JavaRegexpParser
 
         private Regexp parseCharClass()
         {
-            int nodeFlags = flags;
+            long nodeFlags = flags;
             CharClassBuilder characterClassBuilder = parseCharClassBuilder(nodeFlags);
             return Regexp.charClass(nodeFlags & ~Regexp.FOLD_CASE, characterClassBuilder.toCharClass());
         }
@@ -973,7 +973,7 @@ final class JavaRegexpParser
         // Nested classes keep their state on an explicit stack, as groups do in parseExpression,
         // so nesting depth is not limited by the Java stack. The levels follow the JDK's clazz and
         // range, including which single characters collect in a level's bits.
-        private CharClassBuilder parseCharClassBuilder(int nodeFlags)
+        private CharClassBuilder parseCharClassBuilder(long nodeFlags)
         {
             Deque<ClassFrame> classes = new ArrayDeque<>();
             classes.push(openClass());
@@ -1058,7 +1058,7 @@ final class JavaRegexpParser
         // A single character below U+0100 joins the level's bits, except, under Unicode case
         // folding, the characters with case partners outside Latin-1, which isUnicodeCaseSingle
         // lists.
-        private void parseClassRange(int nodeFlags, ClassFrame frame)
+        private void parseClassRange(long nodeFlags, ClassFrame frame)
         {
             if (peekByte() == '\\') {
                 CharClassBuilder escapeClass = tryParseClassEscape(nodeFlags);
@@ -1161,7 +1161,7 @@ final class JavaRegexpParser
                 current = Current.LAST;
             }
 
-            void addBit(int rune, int nodeFlags, CaseFolding caseFolding)
+            void addBit(int rune, long nodeFlags, CaseFolding caseFolding)
             {
                 previous = takePrevious();
                 if (bits == null) {
@@ -1374,7 +1374,7 @@ final class JavaRegexpParser
             return false;
         }
 
-        private int parseLiteralRune(int flags)
+        private int parseLiteralRune(long flags)
         {
             skipIgnoredPatternCharacters();
             return parseClassAtomRune(flags);
@@ -1398,7 +1398,7 @@ final class JavaRegexpParser
 
         // At a '\', reads a class escape such as \d or \p{L}, or returns null for any other
         // escape.
-        private CharClassBuilder tryParseClassEscape(int nodeFlags)
+        private CharClassBuilder tryParseClassEscape(long nodeFlags)
         {
             if (index + 1 >= end) {
                 return null;
@@ -1437,7 +1437,7 @@ final class JavaRegexpParser
             return null;
         }
 
-        private int parseClassAtomRune(int flags)
+        private int parseClassAtomRune(long flags)
         {
             if (atEnd()) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_CLASS, null);
@@ -1502,7 +1502,7 @@ final class JavaRegexpParser
                     yield Regexp.endText(flags);
                 }
                 case 'Z' -> {
-                    int nodeFlags = flags;
+                    long nodeFlags = flags;
                     nodeFlags |= (flags & Regexp.JAVA_UNIX_LINES) != 0 ? Regexp.FINAL_LINE_END : Regexp.JAVA_FINAL_END;
                     yield Regexp.endText(nodeFlags);
                 }
@@ -1608,7 +1608,7 @@ final class JavaRegexpParser
             };
         }
 
-        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, int parseFlags, int sequenceStart)
+        private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, long parseFlags, int sequenceStart)
         {
             // Supports \pL and \p{...}. Java has no caret inversion, so \p^ and any braced name
             // containing ^ are unknown property names. In comments mode the JDK skips whitespace and
@@ -1650,14 +1650,14 @@ final class JavaRegexpParser
             addUnfoldedGroup(characterClassBuilder, group, sign, parseFlags);
         }
 
-        private void addUnfoldedGroup(CharClassBuilder builder, CharClass group, int sign, int flags)
+        private void addUnfoldedGroup(CharClassBuilder builder, CharClass group, int sign, long flags)
         {
             // Java never folds a predefined class or a property. A property applies the
             // property-specific case predicates that the lookup resolved.
             addGroup(builder, group, sign, flags & ~(Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE), caseFolding);
         }
 
-        private static CharClass horizontalWhitespace(int flags, boolean negate)
+        private static CharClass horizontalWhitespace(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange('\t', '\t');
@@ -1676,7 +1676,7 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private static CharClass lookupJavaUnicodeGroup(String name, int flags)
+        private static CharClass lookupJavaUnicodeGroup(String name, long flags)
         {
             return JavaUnicodeProperties.lookup(
                     name,
@@ -1684,7 +1684,7 @@ final class JavaRegexpParser
                     (flags & (Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE)) != 0);
         }
 
-        private static CharClass verticalWhitespace(int flags, boolean negate)
+        private static CharClass verticalWhitespace(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange('\n', '\r');
@@ -1697,7 +1697,7 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private Regexp perlDigits(int flags, boolean negate)
+        private Regexp perlDigits(long flags, boolean negate)
         {
             if ((flags & Regexp.JAVA_UNICODE_CHARACTER_CLASS) != 0) {
                 return unicodePredefinedClass(flags, "IsDigit", negate);
@@ -1708,7 +1708,7 @@ final class JavaRegexpParser
             return perlCharClass(flags, negate, perlDigitsCharClass(flags, false));
         }
 
-        private Regexp perlSpaces(int flags, boolean negate)
+        private Regexp perlSpaces(long flags, boolean negate)
         {
             if ((flags & Regexp.JAVA_UNICODE_CHARACTER_CLASS) != 0) {
                 return unicodePredefinedClass(flags, "IsWhiteSpace", negate);
@@ -1716,7 +1716,7 @@ final class JavaRegexpParser
             return perlCharClass(flags, negate, perlSpacesCharClass(flags, false));
         }
 
-        private Regexp perlWord(int flags, boolean negate)
+        private Regexp perlWord(long flags, boolean negate)
         {
             if ((flags & Regexp.JAVA_UNICODE_CHARACTER_CLASS) != 0) {
                 return unicodePredefinedClass(flags, "IsWord", negate);
@@ -1724,13 +1724,13 @@ final class JavaRegexpParser
             return perlCharClass(flags, negate, perlWordCharClass(flags, false));
         }
 
-        private Regexp unicodePredefinedClass(int flags, String name, boolean negate)
+        private Regexp unicodePredefinedClass(long flags, String name, boolean negate)
         {
             CharClass group = requireNonNull(JavaUnicodeProperties.lookup(name), "Unicode group is missing: " + name);
             return perlCharClass(flags, negate, group);
         }
 
-        private Regexp perlCharClass(int flags, boolean negate, CharClass group)
+        private Regexp perlCharClass(long flags, boolean negate, CharClass group)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             addUnfoldedGroup(characterClassBuilder, group, negate ? -1 : 1, flags);
@@ -1738,7 +1738,7 @@ final class JavaRegexpParser
             return Regexp.charClass(flags & ~Regexp.FOLD_CASE, characterClassBuilder.toCharClass());
         }
 
-        private static CharClass perlDigitsCharClass(int flags, boolean negate)
+        private static CharClass perlDigitsCharClass(long flags, boolean negate)
         {
             if (!negate) {
                 return PERL_DIGITS_CLASS;
@@ -1752,7 +1752,7 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private CharClass digitsCharClass(int flags, boolean negate)
+        private CharClass digitsCharClass(long flags, boolean negate)
         {
             return predefinedCharClass(flags, negate, "IsDigit", perlDigitsCharClass(flags, false));
         }
@@ -1764,7 +1764,7 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private static CharClass perlSpacesCharClass(int flags, boolean negate)
+        private static CharClass perlSpacesCharClass(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange(' ', ' ');
@@ -1776,12 +1776,12 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private CharClass spacesCharClass(int flags, boolean negate)
+        private CharClass spacesCharClass(long flags, boolean negate)
         {
             return predefinedCharClass(flags, negate, "IsWhiteSpace", perlSpacesCharClass(flags, false));
         }
 
-        private static CharClass perlWordCharClass(int flags, boolean negate)
+        private static CharClass perlWordCharClass(long flags, boolean negate)
         {
             CharClassBuilder characterClassBuilder = new CharClassBuilder();
             characterClassBuilder.addRange('0', '9');
@@ -1795,12 +1795,12 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private CharClass wordCharClass(int flags, boolean negate)
+        private CharClass wordCharClass(long flags, boolean negate)
         {
             return predefinedCharClass(flags, negate, "IsWord", perlWordCharClass(flags, false));
         }
 
-        private CharClass predefinedCharClass(int flags, boolean negate, String unicodeName, CharClass asciiClass)
+        private CharClass predefinedCharClass(long flags, boolean negate, String unicodeName, CharClass asciiClass)
         {
             CharClass group = (flags & Regexp.JAVA_UNICODE_CHARACTER_CLASS) != 0
                     ? requireNonNull(JavaUnicodeProperties.lookup(unicodeName), "Unicode group is missing: " + unicodeName)
@@ -1814,7 +1814,7 @@ final class JavaRegexpParser
             return characterClassBuilder.toCharClass();
         }
 
-        private int parseHexEscape(int flags, int sequenceStart)
+        private int parseHexEscape(long flags, int sequenceStart)
         {
             // Supports \xNN and \x{...} with any number of hex digits (>= 1). In comments mode the
             // JDK skips whitespace and comments before each digit and brace.
@@ -1872,7 +1872,7 @@ final class JavaRegexpParser
             return value;
         }
 
-        private int parseUnicodeEscape(int flags, int sequenceStart)
+        private int parseUnicodeEscape(long flags, int sequenceStart)
         {
             int value = parseFourHexDigits(sequenceStart);
             if (Character.isHighSurrogate((char) value)) {
@@ -1904,7 +1904,7 @@ final class JavaRegexpParser
             return value;
         }
 
-        private int parseControlEscape(int flags, int sequenceStart)
+        private int parseControlEscape(long flags, int sequenceStart)
         {
             // In comments mode the JDK skips whitespace and comments before the character.
             skipIgnoredPatternCharacters();
@@ -1960,7 +1960,7 @@ final class JavaRegexpParser
             return value;
         }
 
-        private int parseOctalEscape(int firstDigit, int flags, int sequenceStart)
+        private int parseOctalEscape(int firstDigit, long flags, int sequenceStart)
         {
             // In comments mode the JDK skips whitespace and comments before each digit.
             skipIgnoredPatternCharacters();
@@ -2038,7 +2038,7 @@ final class JavaRegexpParser
             return Regexp.literal(flags, rune);
         }
 
-        private int readRune(int flags)
+        private int readRune(long flags)
         {
             if ((flags & Regexp.LATIN1) != 0) {
                 return consumeByte() & 0xFF;

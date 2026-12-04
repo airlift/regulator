@@ -348,7 +348,7 @@ public class TestDotStarLiteralSpanMatcher
         // The matcher reserves its own size from the forward DFA budget after the contains search,
         // and the required bytes reserve theirs after the matcher.
         Slice pattern = utf8Slice(".*coolfunctionname.*");
-        int flags = Re2.Options.defaults().parseFlags();
+        long flags = Re2.Options.defaults().parseFlags();
         ParseResult parsed = RegexpParser.parse(pattern, flags);
         long maxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         Prog control = Compiler.compile(parsed.regexp(), false, maxMemory - maxMemory / 3);

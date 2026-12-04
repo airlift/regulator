@@ -65,7 +65,7 @@ public class TestFullMatchState
         assertThat(submatch).containsExactly(0, text.length);
     }
 
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(utf8(pattern), flags);
         return Compiler.compile(parsed.regexp(), false, 1024 * 1024);

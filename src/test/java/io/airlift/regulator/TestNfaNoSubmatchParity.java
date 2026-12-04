@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestNfaNoSubmatchParity
 {
     private static final HexFormat HEX_FORMAT = HexFormat.of();
-    private static final int FLAGS = Regexp.LIKE_PERL | Regexp.LATIN1;
+    private static final long FLAGS = Regexp.LIKE_PERL | Regexp.LATIN1;
 
     @Test
     public void testNoSubmatchParityAcrossRepresentativePatterns()
@@ -265,12 +265,12 @@ public class TestNfaNoSubmatchParity
         return compile(pattern, FLAGS);
     }
 
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         return compile(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
     }
 
-    private static Prog compile(Slice pattern, int flags)
+    private static Prog compile(Slice pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(pattern, flags);
 

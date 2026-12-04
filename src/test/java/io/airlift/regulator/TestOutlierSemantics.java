@@ -38,7 +38,7 @@ public class TestOutlierSemantics
     public void testRepeatedClassCountAvoidsDfaConstruction()
     {
         Slice expression = utf8Slice("[a-q][^u-z]{80}x");
-        int flags = JavaRegexp.Options.defaults().parseFlags();
+        long flags = JavaRegexp.Options.defaults().parseFlags();
         ParseResult parsed = JavaRegexpParser.parse(expression, flags);
         Slice input = utf8Slice("b".repeat(100_000) + "x");
         // RE2's Latin-1 mode and Rust's byte mode read [^u-z] one byte per character.
@@ -195,7 +195,7 @@ public class TestOutlierSemantics
     public void testMalformedInputRetainsSemanticEngineBehavior()
     {
         for (String expression : List.of("(?s)^((.*)()()($))", "\\b\\w+\\b", "[a-q][^u-z]{3}x")) {
-            int flags = JavaRegexp.Options.defaults().parseFlags();
+            long flags = JavaRegexp.Options.defaults().parseFlags();
             ParseResult parsed = JavaRegexpParser.parse(utf8Slice(expression), flags);
             Prog semanticProgram = Compiler.compile(parsed.regexp(), false, Re2.Options.DEFAULT_MAX_MEMORY);
             JavaRegexp pattern = JavaRegexp.compile(utf8Slice(expression));

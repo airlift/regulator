@@ -39,8 +39,8 @@ import java.util.Set;
 final class ScanPlan
 {
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(ScanPlan.class);
-    private static final int UNSUPPORTED_ATOM_FLAGS = Regexp.LATIN1;
-    private static final int UNSUPPORTED_FLAGS = UNSUPPORTED_ATOM_FLAGS | Regexp.NON_GREEDY;
+    private static final long UNSUPPORTED_ATOM_FLAGS = Regexp.LATIN1;
+    private static final long UNSUPPORTED_FLAGS = UNSUPPORTED_ATOM_FLAGS | Regexp.NON_GREEDY;
     private static final int MAX_RECURSIVE_DEPTH = 32;
     static final int RETRY_OPERATION_BITS = 6;
     static final int RETRY_OPERATION_MASK = (1 << RETRY_OPERATION_BITS) - 1;

@@ -124,7 +124,7 @@ public class TestDfaAnchoredSearch
 
     private static void assertAnchoredEndBoundary(String pattern, String text)
     {
-        int flags = Regexp.LIKE_PERL | Regexp.LATIN1;
+        long flags = Regexp.LIKE_PERL | Regexp.LATIN1;
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(UTF_8)), flags);
 
         Prog prog = Compiler.compile(parsed.regexp(), false, 0);

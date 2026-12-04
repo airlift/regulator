@@ -179,7 +179,7 @@ final class CharClassBuilder
         addSortedRanges(other.ranges);
     }
 
-    public void addCharClass(CharClass characterClass, int parseFlags, CaseFolding caseFolding)
+    public void addCharClass(CharClass characterClass, long parseFlags, CaseFolding caseFolding)
     {
         boolean excludeNewline = ((parseFlags & Regexp.CLASS_NEWLINE) == 0) || ((parseFlags & Regexp.NEVER_NEWLINE) != 0);
         boolean foldCase = (parseFlags & (Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE)) != 0;
@@ -355,7 +355,7 @@ final class CharClassBuilder
         return copy;
     }
 
-    public void addRangeFlags(int low, int high, int parseFlags, CaseFolding caseFolding)
+    public void addRangeFlags(int low, int high, long parseFlags, CaseFolding caseFolding)
     {
         // Exclude \n unless CLASS_NEWLINE is set, or NEVER_NEWLINE forces exclusion.
         boolean excludeNewline = ((parseFlags & Regexp.CLASS_NEWLINE) == 0) || ((parseFlags & Regexp.NEVER_NEWLINE) != 0);

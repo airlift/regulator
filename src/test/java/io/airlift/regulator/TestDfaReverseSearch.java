@@ -81,7 +81,7 @@ public class TestDfaReverseSearch
         // to the last of them, once a search has computed the transitions the probe follows. UTF-8
         // takes the high-byte scan and Latin-1 the plain one. A 100-byte search takes the object
         // loop, a 10,000-byte one the absolute-pointer loop.
-        for (int flags : new int[] {Regexp.LIKE_PERL, Regexp.LIKE_PERL | Regexp.LATIN1}) {
+        for (long flags : new long[] {Regexp.LIKE_PERL, Regexp.LIKE_PERL | Regexp.LATIN1}) {
             ParseResult parsed = RegexpParser.parse(Slices.utf8Slice(".*.*=.*"), flags);
             Prog reverse = Compiler.compile(parsed.regexp(), true, 0);
             Dfa.DfaInstance dfa = reverse.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);

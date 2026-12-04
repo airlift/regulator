@@ -39,14 +39,14 @@ public class TestUpstreamCompileDump
                 .as("patterns list")
                 .isEqualTo(cases.stream().map(c -> c.getString("pattern")).toList());
 
-        int flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1;
+        long flags = Regexp.PERL_EXTENSIONS | Regexp.LATIN1;
 
         for (GoldenJsonl.JsonObject obj : cases) {
             assertThat(obj.getBoolean("ok")).as("ok: %s", obj).isTrue();
             String pattern = obj.getString("pattern");
             String expectedDump = obj.getString("dump");
             String flagsValue = obj.getString("flags");
-            assertThat(Integer.decode(flagsValue)).as("flags: %s", pattern).isEqualTo(flags);
+            assertThat(Long.decode(flagsValue)).as("flags: %s", pattern).isEqualTo(flags);
             ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 
             Prog prog = Compiler.compile(parsed.regexp());

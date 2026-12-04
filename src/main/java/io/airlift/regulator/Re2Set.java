@@ -37,7 +37,7 @@ public final class Re2Set
 
     /// The inputs of a set's compile, which decide equality: the patterns in ID order and every
     /// option the set compiles with. A set reads no other option.
-    private record CompileInputs(List<Slice> patterns, int parseFlags, long maxMemory, MatchMode matchMode) {}
+    private record CompileInputs(List<Slice> patterns, long parseFlags, long maxMemory, MatchMode matchMode) {}
 
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(Re2Set.class);
     private static final int COMPILE_INPUTS_INSTANCE_SIZE = SizeOf.instanceSize(CompileInputs.class);
@@ -189,7 +189,7 @@ public final class Re2Set
             requireNotBuilt();
             requireNonNull(pattern, "pattern is null");
 
-            int parseFlags = options.parseFlags();
+            long parseFlags = options.parseFlags();
             Slice patternCopy = pattern.copy();
             ParseResult result = RegexpParser.parse(patternCopy, parseFlags);
             int patternId = patterns.size();
@@ -224,7 +224,7 @@ public final class Re2Set
             requireNotBuilt();
             built = true;
 
-            int parseFlags = options.parseFlags();
+            long parseFlags = options.parseFlags();
             CompileInputs compileInputs = new CompileInputs(List.copyOf(sources), parseFlags, options.maxMemory(), matchMode);
             sources.clear();
             int patternCount = patterns.size();

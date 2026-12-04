@@ -253,7 +253,7 @@ public class TestRe2BugRegression
     @Test
     public void testOnePassPriorityMatchPreservesCaptures()
     {
-        int parseFlags = (Regexp.LIKE_PERL & ~Regexp.ONE_LINE) | Regexp.NON_GREEDY;
+        long parseFlags = (Regexp.LIKE_PERL & ~Regexp.ONE_LINE) | Regexp.NON_GREEDY;
         Re2 regexp = Re2.compile(utf8("(?:(b)(?:(b)?))"), parseFlags);
 
         int[] groups = new int[6];

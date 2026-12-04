@@ -314,7 +314,7 @@ public class TestRe2ScanPlan
                 // Never-newline takes the newline out of a leading run, which then stops at more
                 // than its delimiter, and never-capture leaves an unanchored pattern without the
                 // capture its plan needs, so the ordinary engine keeps those patterns.
-                int flags = options.options().parseFlags();
+                long flags = options.options().parseFlags();
                 boolean leadingRun = planCase.expression().startsWith("([^");
                 boolean unanchored = !planCase.expression().startsWith("^");
                 // A pattern with an ASCII-folded literal keeps the engine too.

@@ -115,7 +115,7 @@ public sealed class TrinoRegexp
     }
 
     // TrinoRegexp.Options has no syntax settings, so parsing always starts from the same flags.
-    private static final int PARSE_FLAGS = Regexp.LIKE_PERL;
+    private static final long PARSE_FLAGS = Regexp.LIKE_PERL;
     // The result of an extraction that finds no match without building a matcher: the list the
     // matcher loop returns then, which unlike List.of() answers contains(null), as a list with
     // unmatched groups does.

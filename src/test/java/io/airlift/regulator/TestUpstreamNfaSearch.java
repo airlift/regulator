@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Adapted from upstream RE2: re2/testing/search_test.cc.
 public class TestUpstreamNfaSearch
 {
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 

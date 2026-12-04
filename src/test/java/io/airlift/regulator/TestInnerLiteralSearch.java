@@ -410,7 +410,7 @@ public class TestInnerLiteralSearch
     public void testRetainedSearchUsesReverseBudget()
     {
         Slice pattern = utf8Slice("\\w+\\s+Holmes");
-        int flags = JavaRegexp.Options.defaults().parseFlags();
+        long flags = JavaRegexp.Options.defaults().parseFlags();
         ParseResult parsed = JavaRegexpParser.parse(pattern, flags);
         long maxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         Prog control = Compiler.compile(parsed.regexp(), false, maxMemory - maxMemory / 3);
@@ -467,7 +467,7 @@ public class TestInnerLiteralSearch
         // search does, so the forward DFA gives up only what the required bytes and the position
         // automaton reserve, and the full reverse program takes what the search leaves.
         Slice pattern = utf8Slice("(?:xy|z){0,2}xyz");
-        int flags = Re2.Options.defaults().parseFlags();
+        long flags = Re2.Options.defaults().parseFlags();
         ParseResult parsed = RegexpParser.parse(pattern, flags);
         long maxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
         Prog control = Compiler.compile(parsed.regexp(), false, maxMemory - maxMemory / 3);

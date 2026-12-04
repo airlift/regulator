@@ -66,7 +66,7 @@ public class TestUpstreamSyntaxModes
         }
     }
 
-    private static ParseResult parse(String pattern, int flags)
+    private static ParseResult parse(String pattern, long flags)
     {
         Slice pat = Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8));
         return RegexpParser.parse(pat, flags);

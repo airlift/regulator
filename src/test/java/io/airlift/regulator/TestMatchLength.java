@@ -68,7 +68,7 @@ public class TestMatchLength
     @Test
     public void testSaturatedMinimumLength()
     {
-        int parseFlags = Regexp.LIKE_PERL;
+        long parseFlags = Regexp.LIKE_PERL;
         Regexp literal = Regexp.literal(parseFlags, 0x1F4B0);
         Regexp saturated = Regexp.repeat(parseFlags, literal, Integer.MAX_VALUE, Integer.MAX_VALUE);
 
@@ -88,7 +88,7 @@ public class TestMatchLength
         assertLength(pattern, Regexp.LIKE_PERL, minimum, fixed);
     }
 
-    private static void assertLength(String pattern, int parseFlags, int minimum, int fixed)
+    private static void assertLength(String pattern, long parseFlags, int minimum, int fixed)
     {
         Regexp regexp = RegexpParser.parse(utf8Slice(pattern), parseFlags).regexp();
         assertThat(MatchLength.analyze(regexp, CaseFolding.RE2)).isEqualTo(new MatchLength.Analysis(minimum, fixed));

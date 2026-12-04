@@ -54,14 +54,14 @@ public class TestUpstreamParseEscape
         assertBadEscape("\\x{100}", Regexp.LIKE_PERL | Regexp.LATIN1);
     }
 
-    private static void assertBadEscape(String pattern, int flags)
+    private static void assertBadEscape(String pattern, long flags)
     {
         assertThatThrownBy(() -> parse(pattern, flags))
                 .isInstanceOfSatisfying(RegexpParseException.class, parseException ->
                         assertThat(parseException.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
     }
 
-    private static ParseResult parse(String pattern, int flags)
+    private static ParseResult parse(String pattern, long flags)
     {
         return RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(UTF_8)), flags);
     }

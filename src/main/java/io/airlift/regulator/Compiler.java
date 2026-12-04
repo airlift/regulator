@@ -949,7 +949,7 @@ final class Compiler
             this.caseFolding = requireNonNull(caseFolding, "caseFolding is null");
         }
 
-        void setup(int flags, long maxMemory, Dialect dialect)
+        void setup(long flags, long maxMemory, Dialect dialect)
         {
             this.dialect = requireNonNull(dialect, "dialect is null");
             this.maxMemory = maxMemory;

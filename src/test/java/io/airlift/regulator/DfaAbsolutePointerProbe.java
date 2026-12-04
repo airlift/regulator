@@ -987,7 +987,7 @@ public final class DfaAbsolutePointerProbe
 
     private static Prog compileReverse(String pattern, boolean latin1)
     {
-        int flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
+        long flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
         ParseResult parsed = RegexpParser.parse(utf8Slice(pattern), flags);
         Prog reverseProgram = Compiler.compile(parsed.regexp(), true, 0);
         reverseProgram.setDfaMemory(64L << 20);

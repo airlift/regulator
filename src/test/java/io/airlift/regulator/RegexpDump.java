@@ -143,7 +143,7 @@ public final class RegexpDump
         return operatorName;
     }
 
-    private static void appendRune(StringBuilder output, int flags, int rune)
+    private static void appendRune(StringBuilder output, long flags, int rune)
     {
         if ((flags & Regexp.LATIN1) != 0) {
             output.append((char) rune);

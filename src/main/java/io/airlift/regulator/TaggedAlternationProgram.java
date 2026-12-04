@@ -62,7 +62,7 @@ final class TaggedAlternationProgram
             return null;
         }
 
-        int parseFlags = expression.parseFlags();
+        long parseFlags = expression.parseFlags();
         List<Regexp> taggedBranches = new ArrayList<>(expression.childCount());
         int expectedCaptureIndex = 1;
         for (Regexp branch : expression.children()) {

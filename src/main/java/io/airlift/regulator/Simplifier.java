@@ -144,7 +144,7 @@ final class Simplifier
             return toRegexp(new SimplifyWalker(mode, budget, caseFolding).walk(regexp, null));
         }
 
-        int flags = regexp.parseFlags();
+        long flags = regexp.parseFlags();
 
         return switch (regexp.op()) {
             case NO_MATCH,
@@ -201,7 +201,7 @@ final class Simplifier
         if (depth == MAX_RECURSIVE_DEPTH) {
             return new SimplifyWalker(mode, budget, caseFolding).walk(regexp, pending ? SimplifyWalker.PENDING_PARENT : null);
         }
-        int flags = regexp.parseFlags();
+        long flags = regexp.parseFlags();
         if (regexp.op() == RegexpOp.ALTERNATE) {
             List<Object> children = new ArrayList<>(regexp.childCount());
             for (Regexp child : regexp.children()) {
@@ -288,7 +288,7 @@ final class Simplifier
             return builder.add(toRegexp(child));
         }
 
-        Object build(int flags, Regexp original)
+        Object build(long flags, Regexp original)
         {
             return (pending != null) ? concatOfPending(flags, pending) : builder.build(flags, original);
         }
@@ -335,7 +335,7 @@ final class Simplifier
             if (neverMatches(budget, regexp)) {
                 return neverMatchingResult(regexp);
             }
-            int flags = regexp.parseFlags();
+            long flags = regexp.parseFlags();
 
             return switch (regexp.op()) {
                 case NO_MATCH,
@@ -434,7 +434,7 @@ final class Simplifier
 
     /// Simplifies a unary operator over an already simplified child. Returns `original`, a node
     /// with this operator and these flags, when rebuilding would produce an equal node.
-    private static Regexp simplifyUnary(int flags, Regexp childRegexp, UnaryOp operator, Regexp original)
+    private static Regexp simplifyUnary(long flags, Regexp childRegexp, UnaryOp operator, Regexp original)
     {
         // Simplify repetition over known-empty / known-impossible expressions.
         if (childRegexp.op() == RegexpOp.EMPTY_MATCH) {
@@ -464,7 +464,7 @@ final class Simplifier
         };
     }
 
-    private static Regexp simplifyRepeat(Mode mode, ExpansionBudget budget, CaseFolding caseFolding, int flags, Regexp regexp, Regexp childRegexp)
+    private static Regexp simplifyRepeat(Mode mode, ExpansionBudget budget, CaseFolding caseFolding, long flags, Regexp regexp, Regexp childRegexp)
     {
         int min = regexp.min();
         int max = regexp.max();
@@ -566,7 +566,7 @@ final class Simplifier
     // An empty child is kept as the result, as simplifyRepeat keeps it. Upstream simplifies the
     // child first and keeps it when it simplifies to an empty match, so skipping the child changes
     // only the flags of the empty match returned, which nothing observes.
-    private static Regexp simplifyZeroRepeat(int flags, Regexp regexp)
+    private static Regexp simplifyZeroRepeat(long flags, Regexp regexp)
     {
         Regexp childRegexp = regexp.child(0);
         return childRegexp.op() == RegexpOp.EMPTY_MATCH ? childRegexp : Regexp.emptyMatch(flags);
@@ -665,7 +665,7 @@ final class Simplifier
         }
 
         /// Charges what [#simplifyRepeat] builds for `child{min,max}`, after it caps the bounds.
-        private void addRepeat(int flags, Regexp child, int min, int max)
+        private void addRepeat(long flags, Regexp child, int min, int max)
         {
             if (maxMemory <= 0) {
                 return;
@@ -933,7 +933,7 @@ final class Simplifier
         // What simplification makes of the node, from what it made of the node's children.
         private Summary summarize(Regexp node)
         {
-            int flags = node.parseFlags();
+            long flags = node.parseFlags();
             return switch (node.op()) {
                 case NO_MATCH -> NO_MATCH;
                 case EMPTY_MATCH -> EMPTY;
@@ -967,7 +967,7 @@ final class Simplifier
         }
 
         // As simplifyUnary does.
-        private Summary simplifyUnary(RegexpOp operator, int flags, Summary child)
+        private Summary simplifyUnary(RegexpOp operator, long flags, Summary child)
         {
             if (child.kind() == Kind.EMPTY) {
                 return EMPTY;
@@ -982,7 +982,7 @@ final class Simplifier
         }
 
         // As Regexp.star, plus and quest do, squashing an operator over one with the same flags.
-        private Summary squashedUnary(RegexpOp operator, int flags, Summary child)
+        private Summary squashedUnary(RegexpOp operator, long flags, Summary child)
         {
             if (child.kind() == Kind.UNARY && child.flags() == flags) {
                 if (child.operator() == operator || child.operator() == RegexpOp.STAR) {
@@ -996,7 +996,7 @@ final class Simplifier
         // As simplifyRepeat does, after the repetition's child was simplified.
         private Summary simplifyRepeat(Regexp node, Summary child)
         {
-            int flags = node.parseFlags();
+            long flags = node.parseFlags();
             int min = node.min();
             int max = node.max();
             if (child.kind() == Kind.EMPTY) {
@@ -1120,7 +1120,7 @@ final class Simplifier
         // in place, and runs of literals and classes merge into one class.
         private Summary alternate(Regexp node)
         {
-            int flags = node.parseFlags();
+            long flags = node.parseFlags();
             List<Summary> simplifiedAlternatives = new ArrayList<>();
             for (int childIndex = 0; childIndex < node.childCount(); childIndex++) {
                 Summary child = child(node, childIndex);
@@ -1190,7 +1190,7 @@ final class Simplifier
             return new Summary(Kind.ALTERNATE, add(instructions, Math.max(0, matching - 1)), nullable, noMatch, assertions, null, merged, null, flags, null);
         }
 
-        private static boolean mergeable(Summary summary, int flags)
+        private static boolean mergeable(Summary summary, long flags)
         {
             return summary.kind() == Kind.LEAF && FlatAlternation.admits(summary.leaf(), flags);
         }
@@ -1206,7 +1206,7 @@ final class Simplifier
         // The compiler compiles a star of a body that can match empty as an optional plus, or, in
         // Java and Trino, as a loop that needs an exit, a copy of the body's start, and a choice;
         // a plus of such a body is that loop too.
-        private Summary unary(RegexpOp operator, int flags, Summary operand)
+        private Summary unary(RegexpOp operator, long flags, Summary operand)
         {
             long instructions = operand.instructions();
             return switch (operator) {
@@ -1247,7 +1247,7 @@ final class Simplifier
 
         private long leafInstructions(Regexp node)
         {
-            int flags = node.parseFlags() | (latin1 ? Regexp.LATIN1 : 0);
+            long flags = node.parseFlags() | (latin1 ? Regexp.LATIN1 : 0);
             return leafInstructions.computeIfAbsent(
                     new Leaf(node.op(), flags, node.op() == RegexpOp.CHAR_CLASS ? node.charClass() : null),
                     _ -> Compiler.leafInstructions(node, caseFolding, latin1));
@@ -1298,14 +1298,14 @@ final class Simplifier
                 Regexp leaf,
                 List<Summary> alternatives,
                 RegexpOp operator,
-                int flags,
+                long flags,
                 Summary operand) {}
 
         // A leaf the compiler emits the same instructions for wherever it appears.
-        private record Leaf(RegexpOp op, int flags, CharClass charClass) {}
+        private record Leaf(RegexpOp op, long flags, CharClass charClass) {}
     }
 
-    private static Regexp simplifyConcat(int flags, Regexp regexp, List<Object> simplifiedChildren, CaseFolding caseFolding)
+    private static Regexp simplifyConcat(long flags, Regexp regexp, List<Object> simplifiedChildren, CaseFolding caseFolding)
     {
         ConcatBuilder builder = new ConcatBuilder(caseFolding);
         // Nested concatenations add their children in place, so a deep nesting is not flattened
@@ -1518,7 +1518,7 @@ final class Simplifier
             closeRun(enclosingRunIndex, enclosingRunNodes, enclosingRunStart, enclosingRunEnd);
         }
 
-        Regexp build(int flags, Regexp original)
+        Regexp build(long flags, Regexp original)
         {
             closeOpenRun();
             if (children.isEmpty()) {
@@ -1688,7 +1688,7 @@ final class Simplifier
     /// alternatives stay a list, so an enclosing alternation takes them over without copying them.
     /// A lone class that the merges built stays a list of one too, so an enclosing alternation can
     /// merge it further without building it.
-    private static Object simplifyAlternateForFull(CaseFolding caseFolding, int flags, List<Object> children, boolean pending)
+    private static Object simplifyAlternateForFull(CaseFolding caseFolding, long flags, List<Object> children, boolean pending)
     {
         FlatAlternation alternation = new FlatAlternation(flags);
         for (Object child : children) {
@@ -1731,19 +1731,19 @@ final class Simplifier
     /// [PendingClass], so a class that grows at each level is not copied at each.
     private static final class FlatAlternation
     {
-        private final int flags;
+        private final long flags;
         private FlatNode first;
         private FlatNode last;
         private int size;
         // The left node of each pair of neighbors that would merge under a flags value, by that
         // value. Entries go stale once a merge removes their node. Allocated when the first pair
         // is recorded.
-        private Map<Integer, List<FlatNode>> pairs;
+        private Map<Long, List<FlatNode>> pairs;
         // The number of nodes recorded in pairs, stale ones included, so addAll can add the smaller
         // set of pairs to the larger.
         private int pairCount;
 
-        private FlatAlternation(int flags)
+        private FlatAlternation(long flags)
         {
             this.flags = flags;
         }
@@ -1768,13 +1768,13 @@ final class Simplifier
         void addAll(FlatAlternation child)
         {
             if (child.pairCount > pairCount) {
-                Map<Integer, List<FlatNode>> smaller = pairs;
+                Map<Long, List<FlatNode>> smaller = pairs;
                 pairs = child.pairs;
                 pairCount = child.pairCount;
                 child.pairs = smaller;
             }
             if (child.pairs != null) {
-                for (Map.Entry<Integer, List<FlatNode>> entry : child.pairs.entrySet()) {
+                for (Map.Entry<Long, List<FlatNode>> entry : child.pairs.entrySet()) {
                     for (FlatNode left : entry.getValue()) {
                         addPair(entry.getKey(), left);
                     }
@@ -1820,7 +1820,7 @@ final class Simplifier
         }
 
         // The alternative an alternation with these flags merges a run of two or more it admits into.
-        static Regexp mergeRun(int flags, List<Regexp> run, CaseFolding caseFolding)
+        static Regexp mergeRun(long flags, List<Regexp> run, CaseFolding caseFolding)
         {
             FlatAlternation alternation = new FlatAlternation(flags);
             run.forEach(alternation::add);
@@ -1894,7 +1894,7 @@ final class Simplifier
         // Records the pair of left and its next neighbor under each flags value both admit.
         private void addPairs(FlatNode left)
         {
-            int leftFlags;
+            long leftFlags;
             switch (left.alternative) {
                 case PendingClass pendingClass -> leftFlags = pendingClass.flags;
                 case Regexp regexp when regexp.op() == RegexpOp.LITERAL || regexp.op() == RegexpOp.CHAR_CLASS -> leftFlags = regexp.parseFlags();
@@ -1906,13 +1906,13 @@ final class Simplifier
                 addPair(leftFlags, left);
             }
             // A class also admits its flags with FOLD_CASE; a literal never admits those.
-            int foldedFlags = leftFlags | Regexp.FOLD_CASE;
+            long foldedFlags = leftFlags | Regexp.FOLD_CASE;
             if (foldedFlags != leftFlags && admits(left.alternative, foldedFlags) && admits(left.next.alternative, foldedFlags)) {
                 addPair(foldedFlags, left);
             }
         }
 
-        private void addPair(int pairFlags, FlatNode left)
+        private void addPair(long pairFlags, FlatNode left)
         {
             if (pairs == null) {
                 pairs = new HashMap<>();
@@ -1922,7 +1922,7 @@ final class Simplifier
         }
 
         // Whether an alternation with these flags merges the alternative into a class.
-        private static boolean admits(Object alternative, int flags)
+        private static boolean admits(Object alternative, long flags)
         {
             return switch (alternative) {
                 case PendingClass pendingClass -> pendingClass.flags == flags || pendingClass.flags == (flags & ~Regexp.FOLD_CASE);
@@ -1965,7 +1965,7 @@ final class Simplifier
     /// alternatives into a character or byte wildcard among them, and factors the rest. When
     /// pending, the factored alternatives stay pending (see PendingAlternation), so an enclosing
     /// alternation takes them over without copying them.
-    private static Object simplifyAlternateForParse(CaseFolding caseFolding, int flags, List<Object> children, boolean pending)
+    private static Object simplifyAlternateForParse(CaseFolding caseFolding, long flags, List<Object> children, boolean pending)
     {
         // Each part is one alternative, or a child alternation's pending alternatives.
         List<Object> parts = new ArrayList<>(children.size());
@@ -2131,7 +2131,7 @@ final class Simplifier
     /// each level updates for the alternatives it replaces.
     private static final class PendingAlternation
     {
-        private final int flags;
+        private final long flags;
         private final Node first;
         private final Node last;
         private final int size;
@@ -2141,7 +2141,7 @@ final class Simplifier
         // The alternatives the summary does not count yet.
         private List<Factorable> unsummarized;
 
-        private PendingAlternation(int flags, Node first, Node last, int size, List<Node> merged, CollapseSummary summary, List<Factorable> unsummarized)
+        private PendingAlternation(long flags, Node first, Node last, int size, List<Node> merged, CollapseSummary summary, List<Factorable> unsummarized)
         {
             this.flags = flags;
             this.first = first;
@@ -2166,7 +2166,7 @@ final class Simplifier
         }
 
         // Builds the list from factored alternatives, linking each gap's stretch back in place.
-        static PendingAlternation splice(int flags, List<Factorable> factored, List<Integer> mergedIndexes, int size, CollapseSummary summary)
+        static PendingAlternation splice(long flags, List<Factorable> factored, List<Integer> mergedIndexes, int size, CollapseSummary summary)
         {
             Node first = null;
             Node last = null;
@@ -2275,9 +2275,9 @@ final class Simplifier
     private static final class CollapseSummary
     {
         // Most alternations share one flags value, which needs no map.
-        private int mainFlags;
+        private long mainFlags;
         private int mainCount;
-        private Map<Integer, Integer> otherFlags;
+        private Map<Long, Integer> otherFlags;
         private int count;
         private int anyBytes;
         private int anyChars;
@@ -2287,7 +2287,7 @@ final class Simplifier
 
         void add(Factorable alternative, CaseFolding caseFolding, int sign)
         {
-            int flags;
+            long flags;
             RegexpOp op;
             boolean scalar;
             switch (alternative) {
@@ -2343,7 +2343,7 @@ final class Simplifier
             scalars += other.scalars;
         }
 
-        private void addFlags(int flags, int flagCount)
+        private void addFlags(long flags, int flagCount)
         {
             if (flagCount == 0) {
                 return;
@@ -2363,7 +2363,7 @@ final class Simplifier
             }
         }
 
-        private boolean allHaveFlags(int flags)
+        private boolean allHaveFlags(long flags)
         {
             if (count == 0) {
                 return true;
@@ -2376,14 +2376,14 @@ final class Simplifier
 
         // Whether more alternatives could still let these collapse: all have the flags, and all
         // are any bytes or all are scalars.
-        boolean mayCollapse(int flags)
+        boolean mayCollapse(long flags)
         {
             return allHaveFlags(flags) && (anyBytes == count || scalars == count);
         }
 
         // Returns the alternation of both summaries' alternatives collapsed, or null when it does
         // not collapse.
-        static Regexp collapse(int flags, CollapseSummary first, CollapseSummary second)
+        static Regexp collapse(long flags, CollapseSummary first, CollapseSummary second)
         {
             if (!first.allHaveFlags(flags) || !second.allHaveFlags(flags)) {
                 return null;
@@ -2428,7 +2428,7 @@ final class Simplifier
         // cleared, the flags its own runes are added under when round 3 merges it again. A
         // full-mode merge sets its alternation's flags, which admits and addPairs read as a class
         // node's flags.
-        private int flags;
+        private long flags;
 
         int rangeCount()
         {
@@ -2439,7 +2439,7 @@ final class Simplifier
         // the member's flags, with a literal's flags adjusted by literalMergeFlags.
         void addRunes(Regexp member, CaseFolding caseFolding)
         {
-            int memberFlags = (member.op() == RegexpOp.LITERAL) ? literalMergeFlags(member) : member.parseFlags();
+            long memberFlags = (member.op() == RegexpOp.LITERAL) ? literalMergeFlags(member) : member.parseFlags();
             if ((memberFlags & (Regexp.ASCII_FOLD_CASE | Regexp.FOLD_CASE)) == 0) {
                 boolean excludeNewline = excludesNewline(memberFlags);
                 if (member.op() == RegexpOp.LITERAL) {
@@ -2581,7 +2581,7 @@ final class Simplifier
             return ((upper ^ lower) & ALPHA_MASK) == 0;
         }
 
-        private static boolean excludesNewline(int flags)
+        private static boolean excludesNewline(long flags)
         {
             return ((flags & Regexp.CLASS_NEWLINE) == 0) || ((flags & Regexp.NEVER_NEWLINE) != 0);
         }
@@ -2674,7 +2674,7 @@ final class Simplifier
     /// whole prefix extends the suffix. A remainder has lost part of its prefix's leading string to
     /// an enclosing round 1 factoring. What is left of the string leads it, which is never a round 2
     /// prefix, so it is treated as having none.
-    private record PendingProduct(Alternative prefix, boolean remainder, int flags, Factorable suffix)
+    private record PendingProduct(Alternative prefix, boolean remainder, long flags, Factorable suffix)
             implements Factorable {}
 
     // An alternative during factoring, or a gap standing for an untouched stretch of them.
@@ -2728,7 +2728,7 @@ final class Simplifier
     // A concatenation of empty matches and one pending value is what a ConcatBuilder makes of the
     // value's node: an alternation or class itself, and a product's two children in a
     // concatenation with the concatenation's flags.
-    private static Object concatOfPending(int flags, Object pending)
+    private static Object concatOfPending(long flags, Object pending)
     {
         if (pending instanceof PendingProduct product) {
             PendingProduct whole = (PendingProduct) whole(product);
@@ -2739,7 +2739,7 @@ final class Simplifier
 
     /// Simplifies a character class. Returns `original` when it is a node with these flags and
     /// this class and rebuilding would produce an equal node; `original` may be null.
-    private static Regexp simplifyCharClass(Mode mode, int flags, CharClass charClass, Regexp original)
+    private static Regexp simplifyCharClass(Mode mode, long flags, CharClass charClass, Regexp original)
     {
         if (charClass.isEmpty()) {
             return Regexp.noMatch(flags);
@@ -2799,7 +2799,7 @@ final class Simplifier
     /// factoring inside another per prefix piece. The nested factorings wait on an explicit stack,
     /// so their depth is not limited by the thread stack. The classes that the outermost round 3
     /// merged have their indexes in the returned list added to `mergedIndexes`.
-    private static List<Factorable> factorAlternationForParse(List<Factorable> alternatives, int flags, CaseFolding caseFolding, List<Integer> mergedIndexes)
+    private static List<Factorable> factorAlternationForParse(List<Factorable> alternatives, long flags, CaseFolding caseFolding, List<Integer> mergedIndexes)
     {
         Deque<FactorTask> waiting = new ArrayDeque<>();
         FactorTask task = new FactorTask(alternatives);
@@ -2950,7 +2950,7 @@ final class Simplifier
     // Round 3: merge runs of literals and classes into one class. Returns the finished alternatives,
     // with no views left, and adds the indexes of the merged classes to mergedIndexes when
     // recordMerges is set. mergedIndexes is never null; see factorAlternationForParse.
-    private static List<Factorable> factorAlternationRound3(List<Factorable> alternatives, int flags, CaseFolding caseFolding, List<Integer> mergedIndexes, boolean recordMerges)
+    private static List<Factorable> factorAlternationRound3(List<Factorable> alternatives, long flags, CaseFolding caseFolding, List<Integer> mergedIndexes, boolean recordMerges)
     {
         ArrayList<Factorable> factoredAlternatives = new ArrayList<>(alternatives.size());
         int alternativeIndex = 0;
@@ -2989,7 +2989,7 @@ final class Simplifier
     }
 
     // A remainder of a literal string or concatenation is neither a literal nor a class.
-    private static boolean isRound3CharClassCandidate(Factorable alternative, int flags, CaseFolding caseFolding)
+    private static boolean isRound3CharClassCandidate(Factorable alternative, long flags, CaseFolding caseFolding)
     {
         return switch (alternative) {
             case Alternative view -> view.isWhole() && isRound3CharClassCandidate(view.regexp(), flags, caseFolding);
@@ -2998,7 +2998,7 @@ final class Simplifier
         };
     }
 
-    private static boolean isRound3CharClassCandidate(Regexp regexp, int flags, CaseFolding caseFolding)
+    private static boolean isRound3CharClassCandidate(Regexp regexp, long flags, CaseFolding caseFolding)
     {
         return (regexp.op() == RegexpOp.LITERAL || regexp.op() == RegexpOp.CHAR_CLASS) &&
                 ((regexp.parseFlags() ^ flags) & Regexp.LATIN1) == 0 &&
@@ -3022,7 +3022,7 @@ final class Simplifier
         return view.leadingStringRequiresFullCaseFold;
     }
 
-    private static boolean requiresFullCaseFold(int flags, int[] runes, CaseFolding caseFolding)
+    private static boolean requiresFullCaseFold(long flags, int[] runes, CaseFolding caseFolding)
     {
         // Full folds can consume multiple code points, including across a new factored
         // prefix boundary. Keep those literals intact; simple folding still factors.
@@ -3033,7 +3033,7 @@ final class Simplifier
     // member's flags, with a literal's flags adjusted by literalMergeFlags. The members' order
     // does not change the union, so the largest pending member takes in the others, and a class
     // that grows at each level is not copied at each.
-    private static PendingClass mergeAlternativesIntoCharClass(List<Factorable> alternatives, int startIndex, int endIndex, int flags, CaseFolding caseFolding)
+    private static PendingClass mergeAlternativesIntoCharClass(List<Factorable> alternatives, int startIndex, int endIndex, long flags, CaseFolding caseFolding)
     {
         PendingClass merged = null;
         for (int mergeIndex = startIndex; mergeIndex < endIndex; mergeIndex++) {
@@ -3064,16 +3064,16 @@ final class Simplifier
 
     // The compiler matches a literal folded without full case folding, the form [Kk] simplifies
     // to, as its ASCII letter pair, so it merges as that pair rather than its whole orbit.
-    private static int literalMergeFlags(Regexp literal)
+    private static long literalMergeFlags(Regexp literal)
     {
-        int literalFlags = literal.parseFlags();
+        long literalFlags = literal.parseFlags();
         if ((literalFlags & (Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD)) == Regexp.FOLD_CASE) {
             literalFlags = (literalFlags & ~Regexp.FOLD_CASE) | Regexp.ASCII_FOLD_CASE;
         }
         return literalFlags;
     }
 
-    private static Regexp alternateNoFactor(int flags, List<Regexp> alternatives)
+    private static Regexp alternateNoFactor(long flags, List<Regexp> alternatives)
     {
         if (alternatives.isEmpty()) {
             return Regexp.noMatch(flags);
@@ -3197,7 +3197,7 @@ final class Simplifier
     }
 
     // The leading literal runes of an alternative: runes[start, start + length).
-    private record LeadingString(int[] runes, int start, int length, int flags)
+    private record LeadingString(int[] runes, int start, int length, long flags)
     {
         int rune(int index)
         {
@@ -3212,7 +3212,7 @@ final class Simplifier
             cursor = (cursor.head() != null) ? cursor.head() : Alternative.of(cursor.regexp().child(cursor.start()));
         }
         Regexp regexp = cursor.regexp();
-        int runeFlags = regexp.parseFlags() & (Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD | Regexp.LATIN1);
+        long runeFlags = regexp.parseFlags() & (Regexp.FOLD_CASE | Regexp.FULL_CASE_FOLD | Regexp.LATIN1);
         if (regexp.op() == RegexpOp.LITERAL) {
             return new LeadingString(new int[] {regexp.rune()}, 0, 1, runeFlags);
         }
@@ -3528,7 +3528,7 @@ final class Simplifier
 
     // The concatenation of a prefix with the alternation of its factored suffixes. A lone pending
     // suffix stays pending, so an enclosing alternation can still extend it.
-    private static Factorable product(int flags, Regexp prefix, List<Factorable> suffixes)
+    private static Factorable product(long flags, Regexp prefix, List<Factorable> suffixes)
     {
         if (suffixes.size() == 1 && !(suffixes.getFirst() instanceof Alternative)) {
             return new PendingProduct(Alternative.of(prefix), false, flags, suffixes.getFirst());

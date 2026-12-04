@@ -254,11 +254,11 @@ public sealed class RustRegexp
             return flags;
         }
 
-        int compileFlags()
+        long compileFlags()
         {
             // Byte mode sets the pattern-level Latin-1 flag, so a search advances one byte past an
             // empty match, and the matcher lets an empty match split a UTF-8 character.
-            int flags = Regexp.LIKE_PERL | Regexp.RUST_SEARCH;
+            long flags = Regexp.LIKE_PERL | Regexp.RUST_SEARCH;
             if (bytes) {
                 flags |= Regexp.LATIN1;
             }
@@ -361,7 +361,7 @@ public sealed class RustRegexp
         Slice patternCopy = pattern.copy();
         CompileInputs inputs = new CompileInputs(patternCopy, options.syntaxFlags(), options.nestLimit(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         ParseResult parsed = RustRegexpParser.parse(patternCopy, inputs.syntaxFlags(), inputs.nestLimit());
-        int compileFlags = options.compileFlags();
+        long compileFlags = options.compileFlags();
         // Byte mode keeps its scan plan. A plan never matches empty, so byte mode's one-byte advance
         // past an empty match never applies, and the analysis declines every byte construct that
         // can match a byte above 0x7F: byte classes and literals by their Latin-1 node flag, and

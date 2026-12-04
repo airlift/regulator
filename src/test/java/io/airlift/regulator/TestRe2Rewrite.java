@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 // Ported from upstream RE2: re2/testing/re2_test.cc.
 public class TestRe2Rewrite
 {
-    private static final int DEFAULT_FLAGS = Regexp.LIKE_PERL;
+    private static final long DEFAULT_FLAGS = Regexp.LIKE_PERL;
 
     private record ReplaceCase(String regexp, String rewrite, String original, String single, String global, int count) {}
 

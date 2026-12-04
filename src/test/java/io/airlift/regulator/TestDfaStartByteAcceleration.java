@@ -1736,7 +1736,7 @@ public class TestDfaStartByteAcceleration
         return compile(pattern, Regexp.LIKE_PERL);
     }
 
-    private static Prog compile(String pattern, int parseFlags)
+    private static Prog compile(String pattern, long parseFlags)
     {
         Regexp regexp = RegexpParser.parse(Slices.utf8Slice(pattern), parseFlags).regexp();
         return Compiler.compile(regexp, false, 0);

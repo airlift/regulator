@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Adapted from upstream RE2 compiler anchor behavior.
 public class TestUpstreamCompileAnchorFlags
 {
-    private static Regexp parse(String pattern, int flags)
+    private static Regexp parse(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
         return parsed.regexp();

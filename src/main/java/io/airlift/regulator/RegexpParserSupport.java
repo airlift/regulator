@@ -26,7 +26,7 @@ final class RegexpParserSupport
     private RegexpParserSupport() {}
 
     // Copies runes[0, count); callers reuse the buffer after this returns.
-    static Regexp makeLiteralString(int flags, int[] runes, int count)
+    static Regexp makeLiteralString(long flags, int[] runes, int count)
     {
         if (count == 1) {
             return Regexp.literal(flags, runes[0]);
@@ -73,7 +73,7 @@ final class RegexpParserSupport
 
     private record RepetitionFrame(Regexp regexp, int budget) {}
 
-    static void addGroup(CharClassBuilder targetClassBuilder, CharClass group, int sign, int parseFlags, CaseFolding caseFolding)
+    static void addGroup(CharClassBuilder targetClassBuilder, CharClass group, int sign, long parseFlags, CaseFolding caseFolding)
     {
         if (sign == 1) {
             targetClassBuilder.addCharClass(group, parseFlags, caseFolding);

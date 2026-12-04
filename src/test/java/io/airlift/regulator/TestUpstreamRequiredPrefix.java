@@ -55,7 +55,7 @@ public class TestUpstreamRequiredPrefix
 
         for (PrefixTestCase t : tests) {
             for (boolean latin1 : List.of(true, false)) {
-                int flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
+                long flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
                 ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(t.regexp().getBytes(StandardCharsets.UTF_8)), flags);
 
                 Regexp.RequiredPrefixResult result = parsed.regexp().requiredPrefix(parsed.caseFolding());
@@ -106,7 +106,7 @@ public class TestUpstreamRequiredPrefix
 
         for (PrefixTestCase t : tests) {
             for (boolean latin1 : List.of(true, false)) {
-                int flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
+                long flags = Regexp.LIKE_PERL | (latin1 ? Regexp.LATIN1 : 0);
                 ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(t.regexp().getBytes(StandardCharsets.UTF_8)), flags);
 
                 Regexp.RequiredPrefixForAccelResult result = parsed.regexp().requiredPrefixForAccel(parsed.caseFolding());

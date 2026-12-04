@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 // Adapted from upstream RE2: re2/onepass.cc and re2/testing/search_test.cc.
 public class TestUpstreamOnePassSearch
 {
-    private static Prog compile(String pattern, int flags)
+    private static Prog compile(String pattern, long flags)
     {
         ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), flags);
 
@@ -104,7 +104,7 @@ public class TestUpstreamOnePassSearch
     @Test
     public void testNonGreedyOptionalCapture()
     {
-        int flags = (Regexp.LIKE_PERL & ~Regexp.ONE_LINE) | Regexp.NON_GREEDY;
+        long flags = (Regexp.LIKE_PERL & ~Regexp.ONE_LINE) | Regexp.NON_GREEDY;
         Prog prog = compile("(?:(b)(?:(b)?))", flags);
         assertThat(prog.isOnePass()).isTrue();
 
@@ -183,7 +183,7 @@ public class TestUpstreamOnePassSearch
                 .isEqualTo(nfaResult);
     }
 
-    private static void assertScalarGroupZeroEnd(String pattern, int flags, Slice context, int start, int end, Prog.MatchKind matchKind, int expectedEnd)
+    private static void assertScalarGroupZeroEnd(String pattern, long flags, Slice context, int start, int end, Prog.MatchKind matchKind, int expectedEnd)
     {
         Prog prog = compile(pattern, flags);
         assertThat(prog.isOnePass()).as("one-pass eligibility for %s", pattern).isTrue();
