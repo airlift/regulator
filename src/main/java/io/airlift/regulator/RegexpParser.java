@@ -1159,6 +1159,7 @@ final class RegexpParser
 
         private void parseUnicodeGroupInto(CharClassBuilder characterClassBuilder, int sign, long parseFlags, int sequenceStart)
         {
+            boolean extended = (parseFlags & Regexp.EXTENDED_UNICODE_PROPERTIES) != 0;
             // Supports \pL and \p{...}. Only a braced name takes a leading '^' to invert; a bare
             // \p^ names the unknown group ^.
             if (!atEnd() && peekByte() == '{') {
@@ -1178,7 +1179,29 @@ final class RegexpParser
                 }
 
                 String name = new String(bytes, nameStart, nameEnd - nameStart, StandardCharsets.UTF_8);
-                CharClass group = lookupUnicodeGroup(name);
+                CharClass group;
+                if (extended) {
+                    int separator = name.indexOf("!=");
+                    if (separator >= 0) {
+                        sign = -sign;
+                        group = RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 2), true).charClass();
+                    }
+                    else {
+                        separator = name.indexOf(':');
+                        if (separator < 0) {
+                            separator = name.indexOf('=');
+                        }
+                        if (separator >= 0) {
+                            group = RustUnicodeProperties.resolveValue(name.substring(0, separator), name.substring(separator + 1), true).charClass();
+                        }
+                        else {
+                            group = RustUnicodeProperties.resolveName(name, true).charClass();
+                        }
+                    }
+                }
+                else {
+                    group = lookupUnicodeGroup(name);
+                }
                 if (group == null) {
                     throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                 }
@@ -1190,7 +1213,9 @@ final class RegexpParser
             readRune(parseFlags);
 
             String name = new String(bytes, nameStart, index - nameStart, StandardCharsets.UTF_8);
-            CharClass group = lookupUnicodeGroup(name);
+            CharClass group = extended
+                    ? RustUnicodeProperties.resolveName(name, true).charClass()
+                    : lookupUnicodeGroup(name);
             if (group == null) {
                 throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
             }

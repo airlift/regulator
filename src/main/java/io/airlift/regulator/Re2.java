@@ -68,6 +68,7 @@ public sealed class Re2
         private boolean perlClasses;
         private boolean wordBoundary;
         private boolean oneLine;
+        private boolean extendedUnicodeProperties;
 
         private Options() {}
 
@@ -111,6 +112,7 @@ public sealed class Re2
             copy.perlClasses = perlClasses;
             copy.wordBoundary = wordBoundary;
             copy.oneLine = oneLine;
+            copy.extendedUnicodeProperties = extendedUnicodeProperties;
             return copy;
         }
 
@@ -243,6 +245,20 @@ public sealed class Re2
             return this;
         }
 
+        /// Enables extended Unicode property classes in `\p` and `\P` expressions using
+        /// Regulator's pinned Unicode 18.0 database. When enabled, property lookup supports
+        /// General_Category (including `Cn`, `Assigned`, `ASCII`, `Any`, `LC`, and `Cs`),
+        /// `Script`, `Script_Extensions`, `Age`, `Grapheme_Cluster_Break`, `Word_Break`,
+        /// `Sentence_Break`, binary properties such as `White_Space` and `Emoji`, loose alias
+        /// matching, and `name=value`, `name:value`, and `name!=value` forms in addition to
+        /// RE2's `\p{^...}` negation. Has no effect when POSIX syntax disables Unicode groups.
+        /// Disabled by default for upstream RE2 compatibility.
+        public Options setExtendedUnicodeProperties(boolean extendedUnicodeProperties)
+        {
+            this.extendedUnicodeProperties = extendedUnicodeProperties;
+            return this;
+        }
+
         long parseFlags()
         {
             long flags = Regexp.CLASS_NEWLINE;
@@ -275,6 +291,9 @@ public sealed class Re2
             }
             if (oneLine) {
                 flags |= Regexp.ONE_LINE;
+            }
+            if (extendedUnicodeProperties) {
+                flags |= Regexp.EXTENDED_UNICODE_PROPERTIES;
             }
             return flags;
         }

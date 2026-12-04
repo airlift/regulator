@@ -69,6 +69,7 @@ public class TestRe2Options
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setCaseSensitive(false))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setMaxMemory(16 << 20))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setByteFrequencies(ByteFrequencies.englishText()))).isNotEqualTo(compiled);
+        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setExtendedUnicodeProperties(true))).isNotEqualTo(compiled);
     }
 
     @Test
@@ -145,6 +146,114 @@ public class TestRe2Options
         Re2 re = Re2.compile(utf8("(_________$)"), Re2.Options.defaults().setMaxMemory(20000));
         Slice text = utf8("xxxxxxxxxxxxxxxxxxxxxxxxxx_________x");
         assertThat(re.findInto(text, null)).isFalse();
+    }
+
+    @Test
+    public void testExtendedUnicodePropertiesDisabledByDefault()
+    {
+        for (String pattern : new String[] {
+                "\\p{White_Space}",
+                "\\p{Emoji}",
+                "\\p{Script=Greek}",
+                "\\p{gc:L}",
+                "\\p{gc!=Nd}",
+                "\\p{ASCII}",
+                "\\p{Assigned}",
+                "\\p{Cn}",
+                "\\p{greek}",
+                "\\pl",
+        }) {
+            assertThatThrownBy(() -> Re2.compile(utf8(pattern)))
+                    .as("default compile rejects %s", pattern)
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                            assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_CHAR_RANGE));
+            assertThatThrownBy(() -> Re2.parse(utf8(pattern)))
+                    .as("default parse rejects %s", pattern)
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                            assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_CHAR_RANGE));
+        }
+    }
+
+    @Test
+    public void testExtendedUnicodeProperties()
+    {
+        Re2.Options options = Re2.Options.defaults().setExtendedUnicodeProperties(true);
+
+        // Binary properties (including PropList, DerivedCoreProperties, Emoji, and loose aliases)
+        assertThat(Re2.compile(utf8("^\\p{White_Space}+$"), options).matches(utf8(" \t\u00A0\u2003"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{whitespace}$"), options).matches(utf8("\u00A0"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Emoji}$"), options).matches(utf8("\uD83D\uDE00"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Hex_Digit}+$"), options).matches(utf8("09afAF"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{ASCII}+$"), options).matches(utf8("abc123"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{ASCII}+$"), options).matches(utf8("caf\u00E9"))).isFalse();
+        assertThat(Re2.compile(utf8("^\\p{Assigned}$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Cn}$"), options).matches(utf8("\u0378"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{C}$"), options).matches(utf8("\u0378"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Any}$"), options).matches(utf8("\u0378"))).isTrue();
+
+        // Key=Value, Key:Value, Key!=Value, Script_Extensions, Age, and break properties
+        assertThat(Re2.compile(utf8("^\\p{Script=Greek}+$"), options).matches(utf8("\u03B1\u03B2"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{sc:greek}+$"), options).matches(utf8("\u03B1\u03B2"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Script_Extensions=Greek}$"), options).matches(utf8("\u0342"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Age=1.1}$"), options).matches(utf8("A"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Age=1.1}$"), options).matches(utf8("\uD83D\uDE00"))).isFalse();
+        assertThat(Re2.compile(utf8("^\\p{Grapheme_Cluster_Break=Regional_Indicator}$"), options).matches(utf8("\uD83C\uDDFA"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Word_Break=ALetter}$"), options).matches(utf8("A"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{Sentence_Break=ATerm}$"), options).matches(utf8("."))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{gc!=Nd}$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{gc!=Nd}$"), options).matches(utf8("5"))).isFalse();
+
+        // Negation combinations: \P, \p{^...}, and !=
+        assertThat(Re2.compile(utf8("^\\p{^White_Space}$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{^White_Space}$"), options).matches(utf8("\u00A0"))).isFalse();
+        assertThat(Re2.compile(utf8("^\\P{White_Space}$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\P{^White_Space}$"), options).matches(utf8("\u00A0"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\P{gc!=Nd}$"), options).matches(utf8("5"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{^gc!=Nd}$"), options).matches(utf8("5"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{^gc:Nd}$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{^gc:Nd}$"), options).matches(utf8("5"))).isFalse();
+
+        // Single-letter loose matching and character-class nesting
+        assertThat(Re2.compile(utf8("^\\pl$"), options).matches(utf8("a"))).isTrue();
+        assertThat(Re2.compile(utf8("^[a\\p{White_Space}]+$"), options).matches(utf8("a\u00A0a"))).isTrue();
+
+        // Case-insensitive matching with extended properties
+        assertThat(Re2.compile(utf8("(?i)^\\p{Lowercase_Letter}$"), options).matches(utf8("A"))).isTrue();
+        assertThat(Re2.compile(utf8("(?i)^\\p{^Lowercase_Letter}$"), options).matches(utf8("A"))).isFalse();
+
+        // Preserves RE2's \p{Cs} surrogate category
+        Slice encodedSurrogate = Slices.wrappedBuffer(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80});
+        for (String surrogatePattern : new String[] {"\\p{Cs}", "\\p{Surrogate}", "\\p{gc=Cs}"}) {
+            assertThat(Re2.parse(utf8(surrogatePattern), options).capturingGroupCount()).isEqualTo(0);
+            Re2 compiled = Re2.compile(utf8(surrogatePattern), options);
+            assertThat(compiled.matches(encodedSurrogate)).as(surrogatePattern).isTrue();
+            assertThat(compiled.find(utf8("abc"))).as(surrogatePattern).isFalse();
+        }
+
+        // Latin-1 clips extended properties to 0x00..0xFF
+        Re2.Options latin1Extended = Re2.Options.latin1().setExtendedUnicodeProperties(true);
+        assertThat(Re2.compile(utf8("^\\p{White_Space}$"), latin1Extended).matches(Slices.wrappedBuffer(new byte[] {(byte) 0xA0}))).isTrue();
+        assertThat(Re2.compile(utf8("^\\p{White_Space}$"), latin1Extended).matches(utf8("a"))).isFalse();
+
+        // POSIX syntax still rejects \p escapes even when extended properties are enabled
+        Re2.Options posixExtended = Re2.Options.posix().setExtendedUnicodeProperties(true);
+        assertThatThrownBy(() -> Re2.parse(utf8("\\p{White_Space}"), posixExtended))
+                .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                        assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
+
+        // Unknown properties and values still fail with BAD_CHAR_RANGE
+        for (String invalid : new String[] {"\\p{NotAProperty}", "\\p{Script=NotAScript}", "\\p{Script=Unknown}", "\\p{}", "\\p{^}", "\\p{gc=}"}) {
+            assertThatThrownBy(() -> Re2.parse(utf8(invalid), options))
+                    .as("extended parse rejects %s", invalid)
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                            assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_CHAR_RANGE));
+        }
+
+        // Re2Set honors extended Unicode properties via Re2.Options
+        Re2Set.Builder setBuilder = Re2Set.builder(options, Re2Set.MatchMode.FIND);
+        setBuilder.add(utf8("\\p{White_Space}"));
+        Re2Set set = setBuilder.build();
+        assertThat(set.matchingPatternIds(utf8("a\u00A0b"))).containsExactly(0);
     }
 
     private static Slice utf8(String value)

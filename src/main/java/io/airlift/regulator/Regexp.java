@@ -81,11 +81,12 @@ final class Regexp
     static final long RUST_ASSERTION = 1L << 28;
     static final long RUST_WORD_END = 1L << 29;
     static final long RUST_WORD_HALF = 1L << 30;
+    static final long EXTENDED_UNICODE_PROPERTIES = 1L << 31;
 
     // Composite flag groups and masks.
     static final long MATCH_NEWLINE = CLASS_NEWLINE | DOT_MATCHES_NEWLINE;
     static final long LIKE_PERL = CLASS_NEWLINE | ONE_LINE | PERL_CLASSES | PERL_WORD_BOUNDARY | PERL_EXTENSIONS | UNICODE_GROUPS;
-    static final long ALL_PARSE_FLAGS = (1L << 31) - 1;
+    static final long ALL_PARSE_FLAGS = (1L << 32) - 1;
 
     // util/utf.h Runemax
     static final int RUNEMAX = 0x10FFFF;

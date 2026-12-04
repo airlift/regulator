@@ -49,7 +49,7 @@ Compare the complete operation on your workload.
 Counted repetitions reject minimum or maximum counts above 1,000. Unbounded
 forms such as `x*` and `x{3,}` remain supported.
 
-Unicode property groups are upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
+Unicode property groups default to upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
 `\PL`, and `\P{Name}` name a General_Category value, the union of a major
 class such as `L`, a script under its long name such as `Greek`, or `Any`, with
 an exact, case-sensitive match. Unassigned code points are in no group except
@@ -58,7 +58,14 @@ data from Regulator's pinned database on every JVM, where upstream's tables are
 Unicode 15.1 data, so scripts and characters added since then, such as Garay,
 match only in Regulator, and code points Unicode has reclassified since then,
 such as U+0295 from `Ll` to `Lo` and U+1171E from `Mn` to `Mc`, are in
-different groups. Case-insensitive matching uses Unicode 18.0 simple case
+different groups. Setting `Re2.Options.setExtendedUnicodeProperties(true)`
+extends `\p` and `\P` lookup to Regulator's pinned Unicode 18.0 property set
+used by `RustRegexp` — General_Category (including `Cn`, `Assigned`, `ASCII`,
+`Any`, `LC`, and `C` including `Cn`), `Script`, `Script_Extensions`, `Age`,
+`Grapheme_Cluster_Break`, `Word_Break`, `Sentence_Break`, binary properties
+such as `White_Space` and `Emoji`, loose alias matching, and `name=value`,
+`name:value`, and `name!=value` forms — while preserving RE2's `\p{Cs}` and
+`\p{^...}` negation. Case-insensitive matching uses Unicode 18.0 simple case
 folding, upstream RE2's rule, on every JVM:
 `(?i)k` matches the Kelvin sign, but `(?i)i` matches neither dotted capital `İ`
 nor dotless small `ı`. Upstream's tables are Unicode 15.1 data, so characters
@@ -82,6 +89,10 @@ literal parsing, newline behavior, captures, case sensitivity, Perl classes,
 word boundaries, one-line mode, and leftmost-longest matching.
 `setNeverCapture` makes every group non-capturing, named groups included,
 where upstream RE2's parser keeps named groups capturing.
+`setExtendedUnicodeProperties` extends `\p` and `\P` beyond upstream RE2's
+category and script names to the supported Unicode 18.0 property families
+listed above, loose alias matching, and `name=value` / `name:value` /
+`name!=value` syntax while keeping `\p{Cs}` and `\p{^...}`.
 `setByteFrequencies` chooses which literal byte an unanchored search scans for;
 it affects speed, not results. It also ranks the folded byte pairs and folded
 runs that case-insensitive prefix scans probe, and decides whether a find scans
