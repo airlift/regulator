@@ -275,6 +275,36 @@ final class Utf8
         return offset == input.length() || (input.getByte(offset) & 0xC0) != 0x80;
     }
 
+    /// Returns whether `offset` does not split a valid multi-byte UTF-8 character that lies within
+    /// `[contextStart, contextEnd)`. The context's ends and offsets outside it are boundaries.
+    /// Unlike [#isCharacterBoundary(Slice,int)], which assumes valid input and so treats every
+    /// continuation byte as inside a character, this treats an offset inside malformed bytes, such
+    /// as a stray continuation byte, a truncated sequence, or an encoded surrogate, as a boundary.
+    static boolean isCharacterBoundary(Slice input, int contextStart, int contextEnd, int offset)
+    {
+        if (offset <= contextStart || offset >= contextEnd) {
+            return true;
+        }
+        byte[] bytes = input.byteArray();
+        int base = input.byteArrayOffset();
+        int absoluteOffset = base + offset;
+        if ((bytes[absoluteOffset] & 0xC0) != 0x80) {
+            return true;
+        }
+        int absoluteStart = base + contextStart;
+        int absoluteEnd = base + contextEnd;
+        int lead = absoluteOffset - 1;
+        int limit = Math.max(absoluteStart, absoluteOffset - 3);
+        while (lead > limit && (bytes[lead] & 0xC0) == 0x80) {
+            lead--;
+        }
+        if ((bytes[lead] & 0xC0) == 0x80) {
+            return true;
+        }
+        int width = decodedWidth(decode(bytes, lead, absoluteEnd));
+        return lead + width <= absoluteOffset;
+    }
+
     /// Returns the start of the valid UTF-8 character that ends at `end` and starts at or after
     /// `start`, or `-1` when the bytes before `end` do not end in one. Requires `start < end`.
     static int previousRuneStart(byte[] bytes, int start, int end)

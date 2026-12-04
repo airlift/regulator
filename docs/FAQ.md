@@ -105,12 +105,15 @@ change must pass.
 
 ## Does matching run in linear time?
 
-Yes, per search. Every search, including specialized routes, runs in time
-linear in its input with bounded memory, so it avoids the catastrophic cases
-of backtracking engines. Operations over every match, such as `count`,
+Yes, per search, by default. Every search, including specialized routes, runs
+in time linear in its input with bounded memory, so it avoids the catastrophic
+cases of backtracking engines. Operations over every match, such as `count`,
 repeated `find` calls, and replacement, can total quadratic time, as in RE2
 and the Rust crate. The price is that features which need backtracking are
-not supported. See the
+not supported. RE2's opt-in `setUtf8EmptyMatchBoundaries(true)` is an
+exception to linear-time search: a search that finds an empty match inside a
+character searches again one byte later, so one search can take quadratic
+time. See the
 [execution contract](reference/languages/UNSUPPORTED_FEATURES.md#current-execution-contract).
 
 Compile-time hash tables mix

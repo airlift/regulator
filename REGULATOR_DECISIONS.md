@@ -69,7 +69,11 @@ authority's Unicode data, as Pinned Unicode Properties describes.
   matches by one code point, permits one terminal empty match, and exposes
   zero-copy Slice group views. A Rust pattern follows the crate instead and
   skips only an empty match that ends where the previous match ended or, outside
-  byte mode, inside a character; see [Rust Frontend](#rust-frontend). All public
+  byte mode, inside a character; see [Rust Frontend](#rust-frontend). An RE2
+  pattern can opt into each of those skips separately: one option skips an
+  empty match that ends where the previous match ended, and another, in UTF-8
+  mode, one that splits a valid character; see
+  [RE2 Empty-Match Options](#re2-empty-match-options). All public
   offsets are relative to the complete logical input Slice, including matchers
   restricted to a region. Matchers are mutable and not thread-safe; compiled
   `Re2` instances remain thread-safe.
@@ -290,7 +294,48 @@ accepts it by default, as upstream does. Opt-in
 `Re2.Options.setAnyByteEscape(false)` rejects `\C` with `BAD_ESCAPE` in both
 UTF-8 and Latin-1 modes, for callers whose non-empty UTF-8 matches must keep
 whole characters. Only UTF-8 mode gains that guarantee: in Latin-1 mode every
-byte is a character, so `.` still matches one byte of a UTF-8 `é`.
+byte is a character, so `.` still matches one byte of a UTF-8 `é`. An empty
+match such as `\B` can still split a character unless
+`setUtf8EmptyMatchBoundaries(true)` is set too; see
+[RE2 Empty-Match Options](#re2-empty-match-options).
+
+## RE2 Empty-Match Options
+
+Upstream RE2 lets a zero-width assertion such as `\B` match inside a multi-byte
+UTF-8 character, and Regulator does too by default. Upstream has no matcher or
+count: `FindAndConsume` consumes one match and does not advance past an empty
+one, and the C++ library's only all-match loop, `GlobalReplace`, skips an
+empty match at the end of the previous match, as Go's `FindAll` does.
+Regulator's `replaceAll` follows `GlobalReplace`, while `RegexpMatcher.find()`
+and the pattern's `count()` and `forEachMatch()` keep the JDK's rule of
+permitting one empty match where the previous match ended. Two opt-in
+`Re2.Options` serve callers who need otherwise:
+
+- `setUtf8EmptyMatchBoundaries(true)` skips, in UTF-8 mode, an empty match that
+  splits a valid multi-byte character of the search context in an unanchored
+  search, and fails it in an anchored search. The context is the whole Slice
+  for one-shot calls and the region for a matcher. A UTF-8 `Re2Set` in `FIND`
+  mode cannot filter spans it never computes, so with this option it rejects a
+  pattern whose structure allows an empty match when the pattern is added.
+- `setEmptyMatchAfterMatch(false)` skips, in both encodings, an empty match at
+  the end of the previous match in a matcher's `find()` and the pattern's
+  `count()` and `forEachMatch()`, as upstream's `GlobalReplace` and
+  Regulator's `replaceAll` do.
+
+Only a pattern that can match empty is affected, and only such a pattern
+compiles to the class that applies the filters, so every other pattern keeps
+its routes, and only that class's searches and matchers run the filters.
+A compile without the options never links the class. When every compile
+linked it, one-shot no-match searches of default patterns ran 3–5% slower on
+Intel, because HotSpot no longer saw a single implementation of the methods the
+class overrides and stopped inlining them. Unlinked, default patterns measure
+the same as before the options existed, on AWS Graviton and Intel.
+
+With `setUtf8EmptyMatchBoundaries(true)`, a search that finds an empty match
+splitting a character searches again one byte later, so one search of a
+pattern that can match empty can take time quadratic in its input. This is
+accepted because only an RE2 pattern whose caller opts in, and that can match
+empty, pays it.
 
 ## RE2 Never-Capture Option
 
@@ -2245,7 +2290,10 @@ kernel, whether a start-anchored plan counts with one attempt, and whether
 short boolean calls run on the ordinary engine. The literal-kernel routes each
 switch on their own plan kind, so the kind one operation runs stays out of
 another's branch profile. Only a pattern that cannot match empty takes a shape
-other than the engine. With compressed references, the `Re2` layout is 120
+other than the engine. RE2 has a second engine-shape class,
+`EmptyMatchFilterRe2`, for a pattern that can match empty and whose options ask
+for the filters of [RE2 Empty-Match Options](#re2-empty-match-options). With
+compressed references, the `Re2` layout is 120
 bytes, including references to the shared single-byte table, the
 [matcher counter](#bounded-character-class-counting), and the
 [required bytes](#short-window-required-bytes-reject), plus the base pattern's

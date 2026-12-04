@@ -41,7 +41,8 @@ public final class Re2Set
     }
 
     /// The inputs of a set's compile, which decide equality: the patterns in ID order and every
-    /// option the set compiles with. A set reads no other option.
+    /// option the set compiles with. The empty-match options decide only which patterns a set
+    /// accepts, not how it matches them, so they take no part.
     private record CompileInputs(List<Slice> patterns, int parseFlags, byte syntaxOptions, long maxMemory, MatchMode matchMode) {}
 
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(Re2Set.class);
@@ -66,8 +67,13 @@ public final class Re2Set
     }
 
     /// Creates a single-use builder. The supplied options are copied immediately. A set has no
-    /// literal prefix scan or scan plan, so it ignores the options' byte frequencies and
-    /// bytecode generation.
+    /// literal prefix scan, scan plan, or match iteration, so it ignores the options' byte
+    /// frequencies, bytecode generation, and `setEmptyMatchAfterMatch`. A [MatchMode#LOOKING_AT]
+    /// or [MatchMode#FULL] set matches only at the input start, which is a character boundary,
+    /// so it also ignores `setUtf8EmptyMatchBoundaries`. A UTF-8 [MatchMode#FIND] set cannot skip
+    /// an empty match, so with that option its [Builder#add(Slice)] rejects a pattern whose
+    /// structure allows an empty match, even one such as `\b\B|a` whose assertions never hold
+    /// together.
     public static Builder builder(Re2.Options options, MatchMode matchMode)
     {
         return new Builder(options, matchMode);
@@ -203,6 +209,8 @@ public final class Re2Set
     {
         private final Re2.Options options;
         private final MatchMode matchMode;
+        // Whether add rejects a pattern that can match empty; see builder.
+        private final boolean rejectsEmptyMatches;
         private final List<Regexp> patterns = new ArrayList<>();
         private final List<Slice> sources = new ArrayList<>();
         private boolean built;
@@ -213,10 +221,17 @@ public final class Re2Set
                     .copy()
                     .setNeverCapture(true);
             this.matchMode = requireNonNull(matchMode, "matchMode is null");
+            this.rejectsEmptyMatches = matchMode == MatchMode.FIND && this.options.encoding() == Re2.Options.Encoding.UTF8 && this.options.utf8EmptyMatchBoundaries();
         }
 
         /// Adds a copied pattern and returns its stable pattern ID. If validation or parsing fails,
         /// the builder remains unchanged.
+        ///
+        /// @throws IllegalArgumentException if this is a UTF-8 [MatchMode#FIND] set whose options
+        ///         enable `setUtf8EmptyMatchBoundaries` and the structure of `pattern` allows an
+        ///         empty match. The set reports which patterns match, not where, so it cannot skip
+        ///         an empty match that splits a character, as [Re2#find(Slice)] of the pattern
+        ///         would.
         public int add(Slice pattern)
         {
             requireNotBuilt();
@@ -225,6 +240,12 @@ public final class Re2Set
             int parseFlags = options.parseFlags();
             Slice patternCopy = pattern.copy();
             ParseResult result = RegexpParser.parse(patternCopy, parseFlags, options.syntaxOptions());
+            // The set compiles no program of the pattern alone, so its parse tree decides, by
+            // structure: assertions that never hold together still count as matching empty.
+            if (rejectsEmptyMatches && MatchLength.analyze(result.regexp(), CaseFolding.RE2).minimum() == 0) {
+                throw new IllegalArgumentException("a UTF-8 FIND set with setUtf8EmptyMatchBoundaries cannot hold a pattern whose structure allows an empty match: " +
+                        patternCopy.toStringUtf8());
+            }
             int patternId = patterns.size();
             Regexp matchMarker = Regexp.haveMatch(parseFlags, patternId);
             Regexp regexp = result.regexp();

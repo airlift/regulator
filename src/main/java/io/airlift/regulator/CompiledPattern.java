@@ -286,7 +286,8 @@ abstract sealed class CompiledPattern
     private final boolean findsInnerLiteralFirst;
     // Whether a matcher's search clears its groups before matching. Every shape class clears,
     // since a shape may override matchInternal to answer without the ordinary engine; the language
-    // classes themselves need not, since the ordinary engine writes every slot of a match.
+    // classes themselves need not, since the ordinary engine writes every slot of a match, and
+    // neither does RE2's empty-match filter class, which only filters that engine's matches.
     private final boolean clearsGroupsBeforeMatch;
     // Whether a matcher's find over its whole input, from the input start with nothing matched
     // since reset, may take matchAnchoredSubmatch: an ordinary pattern without longest-match
@@ -2265,11 +2266,12 @@ abstract sealed class CompiledPattern
         return booleanPlans.matches();
     }
 
-    // The language classes themselves run every program call on the ordinary engine; their
-    // shape subclasses may not.
+    // The language classes themselves, and RE2's empty-match filter class, run every program call
+    // on the ordinary engine; their shape subclasses may not. A class literal loads a class without
+    // linking it, so default compiles never link the filter class.
     private static boolean isOrdinaryEngineClass(Class<?> type)
     {
-        return type == Re2.class || type == RustRegexp.class || type == JavaRegexp.class || type == TrinoCompiledPattern.class;
+        return type == Re2.class || type == Re2.EmptyMatchFilterRe2.class || type == RustRegexp.class || type == JavaRegexp.class || type == TrinoCompiledPattern.class;
     }
 
     // The constructor calls this after assigning every field it reads.
@@ -2404,7 +2406,8 @@ abstract sealed class CompiledPattern
         return fanout(prog);
     }
 
-    /// Returns whether the pattern has a match anywhere in `input` without allocating capture storage.
+    /// Returns whether the pattern has a match anywhere in `input` without allocating capture storage,
+    /// except as [Re2.Options#setUtf8EmptyMatchBoundaries(boolean)] describes.
     public boolean find(Slice input)
     {
         return findOnEngine(input);
@@ -2931,6 +2934,9 @@ abstract sealed class CompiledPattern
         requireInput(input);
         return matchInto(input, start, end, Anchor.ANCHOR_BOTH, null);
     }
+
+    // RE2's EmptyMatchFilterRe2 overrides each matcher factory below to give its matchers their
+    // empty-match filter, so a new factory needs an override there too.
 
     /// Creates a mutable matcher retaining every capturing group.
     public RegexpMatcher matcher(Slice input)
@@ -3863,14 +3869,15 @@ abstract sealed class CompiledPattern
         // The one-shot unanchored searches come here, unless a literal-kernel, exact-literal, or
         // fixed-width override answers them first through oneShotDotStarLiteral,
         // oneShotExactLiteral, or oneShotFixedWidth: find and findInto of a range, findInto,
-        // findResult, RE2's replaceFirst and extract, and each retry of a Rust search after an
-        // empty match that splits a character. A pattern with a required literal never makes such
-        // a retry, since none of its matches is empty. None of these callers has checked for the
-        // required literal yet. A matcher's searches take matchRegionInto after their own check,
-        // and RE2's replaceAll takes matchIntoAfterLoopCheck after its loop's check. A caller's own
-        // loop of range finds checks on every call, without the back-off, since each call is one
-        // search and the pattern keeps no state between them. The capture buffer is checked
-        // first, as the engine checks it before it reads any input.
+        // findResult, RE2's replaceFirst and extract, and each retry of a Rust search or of RE2's
+        // empty-match filter after an empty match that splits a character. A pattern with a
+        // required literal never makes such a retry, since none of its matches is empty. None of
+        // these callers has checked for the required literal yet. A matcher's searches take
+        // matchRegionInto after their own check, and RE2's replaceAll takes
+        // matchIntoAfterLoopCheck after its loop's check. A caller's own loop of range finds
+        // checks on every call, without the back-off, since each call is one search and the
+        // pattern keeps no state between them. The capture buffer is checked first, as the engine
+        // checks it before it reads any input.
         if (groups != null) {
             checkGroupsLength(groups);
         }
@@ -3913,8 +3920,9 @@ abstract sealed class CompiledPattern
 
     /// The unanchored [#matchInto] of a range without its long-window check, for a library loop
     /// that has made the check with [#nearRequiredLiteralScansInLoop]. The search it runs checks
-    /// the text and the capture buffer, so only the range is checked here.
-    final boolean matchIntoAfterLoopCheck(Slice text, int start, int end, int[] groups)
+    /// the text and the capture buffer, so only the range is checked here. RE2's empty-match
+    /// filter overrides it to skip an empty match that splits a character.
+    boolean matchIntoAfterLoopCheck(Slice text, int start, int end, int[] groups)
     {
         validateRange(text, start, end);
         return matchRegionInto(

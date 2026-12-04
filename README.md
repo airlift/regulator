@@ -9,8 +9,9 @@ Regulator is a high-performance regular-expression engine for UTF-8
 [Slice](https://github.com/airlift/slice) data. It supports five pattern
 languages: the Rust `regex` crate, RE2, Java `Pattern`, and Trino regular
 expressions compile onto one engine, and Trino SQL `LIKE` has its own matcher.
-Each search runs in linear time with bounded memory, making it a good fit for
-data-processing systems that compile patterns once and apply them repeatedly.
+By default, each search runs in linear time with bounded memory, making it a
+good fit for data-processing systems that compile patterns once and apply them
+repeatedly.
 
 For many common patterns, Regulator can also generate a dedicated JVM class at
 compile time. A caller that holds the pattern as a constant calls that code
