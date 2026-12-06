@@ -4907,6 +4907,33 @@ initialization. Keep the public counting APIs with these trade-offs and retain
 the existing matcher paths. A future change to counting initialization or
 fallback routing requires its own qualification.
 
+## Prefilter Atoms
+
+A pattern's prefilter atoms come from how the engine simplifies it, not from
+the RE2 language, so `FilteredRe2` keeps the atoms its own simplifier yields
+rather than reproducing upstream `FilteredRE2`'s. Either set is sound: every
+pattern that matches the text is a candidate.
+
+Regulator's atoms can be longer and more selective than upstream's. Both build
+a concatenation's exact strings as the cross product of its pieces' strings and
+stop tracking them once that product would pass 16 (upstream's `BuildInfo`,
+`prefilter.cc` line 581). Upstream's simplifier keeps an expanded repetition as
+a concatenation nested in its parent (`simplify.cc` line 490), so the limit
+applies inside the repetition first. Regulator's `Simplifier` flattens it into
+the enclosing concatenation (`ConcatBuilder`), so the limit applies to the
+whole. For `abc[0-9]{2}`, the ten-by-ten digit product fails before reaching
+`abc` upstream, which leaves the atom `abc`; Regulator joins `abc` with the
+first digit and keeps `abc0` through `abc9`. Other rewrites that change
+nesting, such as factoring a common prefix out of an alternation, change atoms
+the same way. On the uap-core rules, two user-agent rules have different atoms
+(945 in all against upstream's 926), no OS rule does, and every test user agent
+gets the same candidates.
+
+`atoms()` lists the atoms in the order the patterns first reach them, each
+pattern's depth first. Upstream's `AssignUniqueIds` (`prefilter_tree.cc` lines
+117-165) numbers them by walking a breadth-first list of every pattern's
+prefilter from its end, so the same atom can have a different ID in each.
+
 ## Prefilter Source Tree
 
 `FilteredRe2` builds each pattern's prefilter from the parse tree it compiles

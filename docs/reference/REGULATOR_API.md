@@ -749,7 +749,9 @@ operations, either throws `RegexpMatchMemoryLimitException` when the atom
 search exhausts its budget.
 
 A caller with its own atom scanner uses the two-step methods instead. The
-compiled collection exposes the distinct canonical atoms through `atoms()`. The
+compiled collection exposes the distinct canonical atoms through `atoms()`;
+they and their IDs can differ from upstream `FilteredRE2`'s, as
+[Prefilter Atoms](../../REGULATOR_DECISIONS.md#prefilter-atoms) records. The
 caller scans `filtered.canonicalizeText(input)` for those atoms, then passes the
 found atom IDs to `potentialPatternIds`, `matchingPatternIds`, or
 `firstMatchingPatternId`, which ignore IDs that name no atom and count a

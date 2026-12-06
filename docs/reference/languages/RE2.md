@@ -33,6 +33,12 @@ workspace on each call. Iterating with a matcher can cost less for short inputs
 or one-off counts; reusing that matcher can also avoid workspace allocations.
 Compare the complete operation on your workload.
 
+`FilteredRe2` prefilters a large collection of RE2 patterns by the literal
+atoms each one requires; see
+[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). Its atoms
+can be longer than upstream `FilteredRE2`'s and are numbered differently, as
+[Prefilter Atoms](../../../REGULATOR_DECISIONS.md#prefilter-atoms) records.
+
 ## Supported constructs
 
 | Category | Constructs |
