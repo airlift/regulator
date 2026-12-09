@@ -36,7 +36,7 @@ class TestPublicationData(unittest.TestCase):
         self.campaign = {
             'sources': {'currentLabel': 'Complete campaign', 'currentCandidate': '0123456789abcdef' * 2 + 'a' * 8,
                         'releaseVersion': '2.0'},
-            'provenance': {'collectors': {}},
+            'methodology': ['Fixture only'], 'provenance': {'collectors': {}},
             # Hidden rows interleave with public ones.
             'rows': [row for pair in zip(public, hidden) for row in pair] + public[len(hidden):],
         }
@@ -58,6 +58,28 @@ class TestPublicationData(unittest.TestCase):
         self.assertEqual({'status': 'preliminary', 'sourcePolicy': 'candidate-build',
                           'note': 'Preliminary results from candidate build 0123456789ab, '
                                   'measured before the 2.0 release.'}, preliminary['publication'])
+        # A later candidate's targeted re-measure replaced a public row and a hidden one.
+        mixed = copy.deepcopy(self.campaign)
+        replaced = [self.public[0], next(row for row in self.campaign['rows'] if publication_data.hidden(row))]
+        mixed['provenance']['targetedRemeasure'] = {
+            'campaignId': 'remeasure.main', 'candidateCommit': 'c' * 40,
+            'replacedRowKeys': [list(publication_data.row_key(row)) for row in replaced]}
+        result = publication_data.publication_data(mixed)
+        self.assertEqual({'status': 'preliminary', 'sourcePolicy': 'mixed-development-revisions',
+                          'note': 'Preliminary results from candidate build 0123456789ab, measured before the 2.0 '
+                                  'release. 1 row was re-measured on candidate cccccccccccc after later fixes; each '
+                                  'names its source in the download.'}, result['publication'])
+        self.assertEqual([list(publication_data.row_key(replaced[0]))],
+                         result['provenance']['targetedRemeasure']['replacedRowKeys'])
+        self.assertEqual(['Fixture only', 'Rows re-measured in the targeted campaign remeasure.main on candidate '
+                          "cccccccccccc, comparators included, replace the base campaign's rows; each keeps the base "
+                          'result as its original result.'], result['methodology'])
+        # A re-measure that replaced only hidden rows publishes the base candidate build's results alone.
+        mixed['provenance']['targetedRemeasure']['replacedRowKeys'] = [list(publication_data.row_key(replaced[1]))]
+        hidden_only = publication_data.publication_data(mixed)
+        self.assertEqual(preliminary['publication'], hidden_only['publication'])
+        self.assertEqual(self.campaign['provenance'], hidden_only['provenance'])
+        self.assertEqual(self.campaign['methodology'], hidden_only['methodology'])
         released = copy.deepcopy(self.campaign)
         released['provenance']['releasedArtifact'] = {'version': '2.0'}
         final = publication_data.publication_data(released)

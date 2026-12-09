@@ -351,11 +351,21 @@ class TestReportData(unittest.TestCase):
         mixed['provenance']['targetedRemeasure'] = {
             'campaignId': build['campaign_id'], 'candidateCommit': build['candidate_commit'],
             'engineTree': build['engine_tree'], 'collectors': {'baseline': dict(build)},
-            'replacedRowKeys': [[mixed['rows'][0][field] for field in ('id', 'language', 'platform', 'memoryMode')]]}
+            'replacedRowKeys': [list(report_data.publication_data.row_key(mixed['rows'][0]))]}
         original = copy.deepcopy(mixed['rows'][0]['result'])
         for host in original['hosts']:
             host['instanceId'] = f"base-{host['instanceId']}"
         mixed['rows'][0].update(measurementSource=dict(build), originalResult=original)
+        # The base campaign's language collector built another commit of the same tree.
+        pinned = copy.deepcopy(mixed)
+        pinned['provenance']['collectors']['language-bulk'] = {'candidate_commit': 'd' * 40,
+                                                               'engine_tree': release['engine_tree']}
+        for row in pinned['rows']:
+            if row['source'] == 'language':
+                for host in row['result']['hosts'] + row.get('originalResult', {}).get('hosts', []):
+                    host['collector'] = 'd' * 40
+        for host in pinned['rows'][0]['result']['hosts']:
+            host['collector'] = build['candidate_commit']
 
         def unreleased(report):
             del report['sources']['releaseVersion'], report['publicationScope']
@@ -381,6 +391,11 @@ class TestReportData(unittest.TestCase):
             ('candidate commit', preliminary, lambda report: report['sources'].update(currentCandidate='d' * 40),
              'collector commit'),
             ('candidate unreleased', preliminary, unreleased, 'requires a release version'),
+            # The re-measure's language collector built a commit other than the build its baseline collector names.
+            ('mixed collectors of two builds', mixed,
+             lambda report: report['provenance']['targetedRemeasure']['collectors'].update(
+                 language={'candidate_commit': 'd' * 40, 'engine_tree': build['engine_tree']}),
+             'targeted re-measure collectors differ'),
             ('mixed without measurement source', mixed, lambda report: report['rows'][0].pop('measurementSource'),
              'replaced row 0'),
             ('mixed without original result', mixed, lambda report: report['rows'][0].pop('originalResult'),
@@ -401,6 +416,7 @@ class TestReportData(unittest.TestCase):
             report_data.validate_publication_scope(final, [])
             report_data.validate_publication_scope(preliminary, [])
             report_data.validate_publication_scope(mixed, [])
+            report_data.validate_publication_scope(pinned, [])
             # Replaced rows still need three hosts.
             two_hosts = copy.deepcopy(mixed)
             two_hosts['rows'][0]['result']['hosts'].pop()

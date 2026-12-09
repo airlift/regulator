@@ -21,6 +21,11 @@ PUBLIC_CASES = {'imported/rsc/no-exponential'}
 LIKE_DFA_PATTERNS = {'ANY_ASCII', 'ANY_MULTIBYTE'}
 
 
+def row_key(row):
+    """A row's identity across campaigns, as a targeted re-measure's replaced-row inventory records it."""
+    return row['id'], row['language'], row['platform'], row['memoryMode']
+
+
 def hidden(row):
     identifier = row['id']
     if row['family'] in HIDDEN_FAMILIES:
@@ -47,11 +52,31 @@ def publication_data(campaign):
         result['sources']['currentLabel'] = f'Regulator {version} results'
     else:
         result['sources']['currentLabel'] = f'Regulator {version} preliminary results'
-        result['publication'] = {
-            'status': 'preliminary', 'sourcePolicy': 'candidate-build',
-            'note': f"Preliminary results from candidate build {campaign['sources']['currentCandidate'][:12]}, "
-                    f"measured before the {version} release.",
-        }
+        note = (f"Preliminary results from candidate build {campaign['sources']['currentCandidate'][:12]}, "
+                f"measured before the {version} release.")
+        remeasure = result.get('provenance', {}).get('targetedRemeasure')
+        if remeasure is not None:
+            # The published inventory lists only the published rows the re-measure replaced; a re-measure that
+            # replaced only hidden rows leaves one candidate build's results.
+            published = {row_key(row) for row in result['rows']}
+            remeasure['replacedRowKeys'] = [key for key in remeasure['replacedRowKeys'] if tuple(key) in published]
+            if not remeasure['replacedRowKeys']:
+                del result['provenance']['targetedRemeasure']
+                remeasure = None
+        if remeasure is None:
+            result['publication'] = {'status': 'preliminary', 'sourcePolicy': 'candidate-build', 'note': note}
+        else:
+            count = len(remeasure['replacedRowKeys'])
+            result['publication'] = {
+                'status': 'preliminary', 'sourcePolicy': 'mixed-development-revisions',
+                'note': f"{note} {count} {'row was' if count == 1 else 'rows were'} re-measured on candidate "
+                        f"{remeasure['candidateCommit'][:12]} after later fixes; each names its source in the "
+                        "download.",
+            }
+            result['methodology'].append(
+                f"Rows re-measured in the targeted campaign {remeasure['campaignId']} on candidate "
+                f"{remeasure['candidateCommit'][:12]}, comparators included, replace the base campaign's rows; each "
+                'keeps the base result as its original result.')
     result['publicationScope'] = {
         'policy': POLICY,
         'completeCampaignRows': len(campaign['rows']),

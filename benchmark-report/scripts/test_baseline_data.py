@@ -193,6 +193,13 @@ class TestSpecializedPatternRows(unittest.TestCase):
                          {('baseline/trino-specialized-patterns/urlHostPort/extract', 'extract'),
                           ('baseline/trino-specialized-patterns/urlHostPort/replace', 'replace')})
 
+    def test_trino_operations_rows_need_the_lifecycle_cases(self):
+        # Trino-operations rows read their input size from the lifecycle plan's cases, which this capture lacks.
+        operations = [row for row in read_rows(BENCHMARK_TOOLS / 'baseline/rows.tsv')
+                      if row['row_id'].startswith('trino-operations/everyday/delimiter/contains/')]
+        with self.assertRaisesRegex(ValueError, "needs the language-lifecycle plan's case everyday/delimiter"):
+            self.rows(operations)
+
     def test_duplicate_catalog_entries_fail(self):
         with self.catalog([*self.CATALOG, self.CATALOG[1]]), self.assertRaisesRegex(ValueError, 'duplicate specialized pattern'):
             specialized_patterns()

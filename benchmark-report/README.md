@@ -93,13 +93,28 @@ regenerate the README. A campaign of the released artifact publishes as
 release, publishes as `Regulator <version> preliminary results` with a
 `publication` object whose `sourcePolicy` is `candidate-build`; a later
 campaign of the released JAR supersedes it as the current report. When a
-targeted re-measure of a later candidate replaces some of its rows, the report
-keeps the base campaign's identity in `sources` and marks `sourcePolicy` as
-`mixed-development-revisions`. `provenance.targetedRemeasure` records the
-re-measure's campaign and build, and lists the replaced rows in
+targeted re-measure of a later candidate replaces some of its published rows,
+the report keeps the base campaign's identity in `sources` and marks
+`sourcePolicy` as `mixed-development-revisions`. `provenance.targetedRemeasure`
+records the re-measure's campaign and build, and lists the replaced rows in
 `replacedRowKeys`. Exactly those rows must name that campaign and build in
 `measurementSource` and keep the base campaign's result, measured on other
-hosts, as `originalResult`.
+hosts, as `originalResult`. To build such a report, also pass
+`scripts/build_capture_data.py` the re-measure's campaign paths as
+`--targeted-remeasure`, and a TSV naming the replaced rows by `id`, `language`,
+`platform` and `memoryMode` columns as `--replaced-rows`. The re-measure's
+campaign paths file has the base campaign's form; its language plans may select
+cases, and `baseline.shards` lists its baseline shards. Rows re-measured only as
+stability controls keep their base rows and are listed, by the same columns, in
+`--control-rows`. The build refuses a released-artifact campaign on either side,
+a re-measure of another release, and a re-measure whose collectors built
+different commits. It refuses a replaced row either campaign lacks, a control
+row the re-measure lacks or that is also replaced, and a re-measured row neither
+list names. It refuses a re-measure whose language manifest defines a measured
+case differently from the base campaign's, and a replaced row whose report
+fields differ from its base row's or that leaves in the base campaign a row the
+report compares with it: another variant of its specialized pattern, its
+literal-probe distribution partner, or its lifecycle partner.
 `publicationScope` records the complete, published, and hidden row counts, the
 last as `excludedCampaignRows`, and import validation rejects a publication
 that contains a hidden row. The 1.0 publication instead kept the rows of a
@@ -135,12 +150,13 @@ page files must stay below 1,100 KB uncompressed and 210 KB gzipped. These limit
 apply to each page's data, not the shared JavaScript and stylesheet.
 
 Keep released-version reports when historical comparisons are useful. The
-historical preliminary 1.0 snapshot and candidate-build preliminary reports are
-the only committed preliminary reports. Other development snapshots belong in
-an external evidence archive, not the report manifest. Before removing a
-snapshot, archive its exact bytes, manifest entry, and SHA-256 so it can be
-recovered. Leave the current dataset and underlying raw evidence unchanged.
-Schema tests use small synthetic fixtures instead of old measurement datasets.
+historical preliminary 1.0 snapshot, candidate-build preliminary reports, and
+the preliminary reports a targeted re-measure updated are the only committed
+preliminary reports. Other development snapshots belong in an external evidence
+archive, not the report manifest. Before removing a snapshot, archive its exact
+bytes, manifest entry, and SHA-256 so it can be recovered. Leave the current
+dataset and underlying raw evidence unchanged. Schema tests use small synthetic
+fixtures instead of old measurement datasets.
 
 ## Local standalone report
 
@@ -223,6 +239,12 @@ baseline-only protocol repair to retain unaffected language collection. Every
 component still requires one exact collector commit and archive, the same
 measured production tree, the release JAR when measuring the released artifact,
 and its complete independent-host matrix.
+A targeted re-measure's paths file needs at least one `language` entry, whose
+plan may select cases, and its `baseline.shards` names the baseline shards it
+measured, all shards when absent. A re-measure that selects Trino-operations
+baseline shards also needs a `language-lifecycle` plan, whose cases give those
+rows their input sizes. Every component still needs complete independent-host
+coverage of the cases and shards it measured.
 The report records collector identities by suite.
 The importer checks published-JAR receipts separately from collector identity,
 R-family topology, manifest and receipt checksums, independent-host coverage,

@@ -300,7 +300,8 @@ def validate_publication_scope(data: dict, releases: list[tuple[dict, Path, dict
 
 def validate_targeted_remeasure(data: dict) -> None:
     """Each row the re-measure replaced names its build and keeps the base campaign's result; no other row does."""
-    base = data['sources']['currentCandidate']
+    # Each base suite's collector may have built its own commit of the measured tree.
+    base = {collector.get('candidate_commit') for collector in data['provenance']['collectors'].values()}
     remeasure = data['provenance'].get('targetedRemeasure')
     collectors = remeasure.get('collectors') if isinstance(remeasure, dict) else None
     if (not isinstance(collectors, dict) or not collectors
@@ -308,7 +309,7 @@ def validate_targeted_remeasure(data: dict) -> None:
         raise ValueError('mixed-revision report requires targeted re-measure collector provenance')
     build = {'campaign_id': remeasure.get('campaignId'), 'candidate_commit': remeasure.get('candidateCommit'),
              'engine_tree': remeasure.get('engineTree')}
-    if (not all(isinstance(value, str) and value for value in build.values()) or build['candidate_commit'] == base
+    if (not all(isinstance(value, str) and value for value in build.values()) or build['candidate_commit'] in base
             or any(collector.get('candidate_commit') != build['candidate_commit']
                    or collector.get('engine_tree') != build['engine_tree'] for collector in collectors.values())):
         raise ValueError('targeted re-measure collectors differ from its candidate build')
@@ -319,16 +320,14 @@ def validate_targeted_remeasure(data: dict) -> None:
             or any(not isinstance(key, list) or len(key) != 4 for key in inventory)):
         raise ValueError('mixed-revision report requires its replaced-row inventory')
     replaced = {tuple(key) for key in inventory}
-    if (len(replaced) != len(inventory)
-            or not replaced <= {(row['id'], row['language'], row['platform'], row['memoryMode'])
-                                for row in data['rows']}):
+    if len(replaced) != len(inventory) or not replaced <= {publication_data.row_key(row) for row in data['rows']}:
         raise ValueError('replaced-row inventory repeats a row or names a row the report lacks')
     for index, row in enumerate(data['rows']):
         # Language hosts name the build that measured them; baseline hosts name none.
         hosts = row['result'].get('hosts', [])
         builds = {host.get('collector') for host in hosts}
-        if (row['id'], row['language'], row['platform'], row['memoryMode']) not in replaced:
-            if 'measurementSource' in row or 'originalResult' in row or not builds <= {base, None}:
+        if publication_data.row_key(row) not in replaced:
+            if 'measurementSource' in row or 'originalResult' in row or not builds <= base | {None}:
                 raise ValueError(f'row {index} carries replacement evidence outside the replaced-row inventory')
             continue
         source, original = row.get('measurementSource'), row.get('originalResult')
@@ -339,8 +338,9 @@ def validate_targeted_remeasure(data: dict) -> None:
         # The original is the base campaign's evidence, measured on other hosts.
         original_hosts = original.get('hosts', [])
         instances = {host.get('instanceId') for host in hosts}
+        original_builds = {host.get('collector') for host in original_hosts}
         if (not original_hosts
-                or {host.get('collector') for host in original_hosts} != ({None} if builds <= {None} else {base})
+                or not (original_builds == {None} if builds <= {None} else original_builds <= base - {None})
                 or any(host.get('instanceId') in instances for host in original_hosts)):
             raise ValueError(f'replaced row {index} original result is not the base campaign evidence')
 

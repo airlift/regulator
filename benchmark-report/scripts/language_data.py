@@ -42,6 +42,28 @@ HARNESS_OPERATIONS = ('reusedContains', 'reusedCount', 'reusedFind')
 # Specialized-pattern case suffixes in report column order: the regular engine,
 # the specialized engine, then compiled.
 SPECIALIZED_VARIANT_SUFFIXES = ('/regular-engine', '', '/generated')
+# Each single-use lifecycle operation and the reused operation the report pairs it with.
+LIFECYCLE_PAIRS = (('singleUse', 'matches'), ('singleUseContains', 'reusedContains'), ('singleUseCount', 'reusedCount'))
+
+
+def specialized_variant(case_id):
+    """A specialized-pattern case's variant suffix, empty for the specialized engine."""
+    return next((suffix for suffix in SPECIALIZED_VARIANT_SUFFIXES if suffix and case_id.endswith(suffix)), '')
+
+
+def comparison_group(row):
+    """Return this row's comparison-group key, or None when the report compares it with no other row.
+
+    A specialized pattern's variants, a literal probe's uniform and tuned distributions, and a lifecycle's single-use
+    and reused operations are each compared in one language, CPU and memory mode."""
+    view = row['language'], row['platform'], row['memoryMode']
+    if row['population'] == 'specialized-patterns':
+        pattern = row['caseId'].removesuffix(specialized_variant(row['caseId']))
+        return (*view, row['population'], row['operation'], pattern)
+    if row['population'] == 'literal-probe':
+        return (*view, row['population'], row['operation'], row['caseId'].removesuffix('/tuned'))
+    pair = next((pair for pair in LIFECYCLE_PAIRS if row['operation'] in pair), None)
+    return None if pair is None else (*view, 'lifecycle', pair, row['caseId'])
 
 
 def digest(path):
@@ -396,7 +418,7 @@ def validate_language_report(data):
                 raise ValueError('literal-probe rows must be regex-language executions')
             probes[language, platform, mode][row['caseId']] = row['family']
         if row['population'] == 'specialized-patterns':
-            variant = next((suffix for suffix in SPECIALIZED_VARIANT_SUFFIXES if suffix and row['caseId'].endswith(suffix)), '')
+            variant = specialized_variant(row['caseId'])
             variants = specialized[language, platform, mode][row['caseId'].removesuffix(variant), row['operation']]
             if variant in variants:
                 raise ValueError('duplicate specialized-pattern variant')
@@ -456,7 +478,7 @@ def validate_language_report(data):
                 if identities[language, platform, mode] != identities[language, next(iter(platforms)), 'native']:
                     raise ValueError('workload identities differ across CPUs or memory modes')
     for operations in lifecycle.values():
-        for single, reused in (('singleUse', 'matches'), ('singleUseContains', 'reusedContains'), ('singleUseCount', 'reusedCount')):
+        for single, reused in LIFECYCLE_PAIRS:
             if single in operations and reused not in operations:
                 raise ValueError('missing reused lifecycle partner')
     # Each literal-probe workload pairs the default uniform distribution with a tuned one.
