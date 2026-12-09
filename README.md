@@ -26,13 +26,13 @@ text-processing workloads:
 <!-- benchmark-summary:start -->
 | Compared with | Everyday expressions | Text processing |
 |---|---:|---:|
-| Rust regex crate | 2.0× faster | 1.7× faster |
-| Native RE2 | 4.4× faster | 6.6× faster |
-| Java regex | 5.7× faster | 34.3× faster |
-| Trino regex (Joni) | 4.7× faster | 26.1× faster |
+| Rust regex crate | 2.5× faster | 1.8× faster |
+| Native RE2 | 5.5× faster | 6.9× faster |
+| Java regex | 6.7× faster | 38.1× faster |
+| Trino regex (Joni) | 5.7× faster | 33.3× faster |
 | Trino LIKE | 6.0× faster | — |
 
-_Source: Regulator 2.1 preliminary results `47eaddfd9abc40519b1349278716a2fc49ae7d5d`. R9g with native access enabled and patterns reused. Geometric mean of per-workload time ratios; input conversion excluded._
+_Source: Regulator 2.2 preliminary results. Development builds with targeted updates; per-row sources are in the report. R9g with native access enabled and patterns reused. Geometric mean of per-workload time ratios; input conversion excluded._
 <!-- benchmark-summary:end -->
 
 See the [interactive benchmark report](https://airlift.github.io/regulator/benchmarks/)
@@ -48,19 +48,19 @@ library's own input and output types. Input conversion is outside the timings.
 <!-- language-comparison:start -->
 Regulator's four regex languages compile onto the same matching engines, so the
 language barely changes matching speed. On everyday expressions they run within
-about 1% of each other:
+about 2% of each other:
 
 | Time relative to Rust | R9g | R8i |
 |---|---:|---:|
 | Rust regex | 1.00× | 1.00× |
-| RE2 | 0.99× (0.98–1.00) | 1.00× (0.99–1.02) |
-| Java regex | 1.00× (0.99–1.02) | 1.01× (0.98–1.03) |
-| Trino regex | 1.00× (0.95–1.06) | 1.01× (0.94–1.10) |
+| RE2 | 1.00× (1.00–1.00) | 1.00× (0.99–1.01) |
+| Java regex | 1.00× (0.99–1.00) | 1.00× (0.99–1.01) |
+| Trino regex | 1.01× (0.95–1.07) | 1.02× (0.97–1.08) |
 
-_Regulator's own time for each language, relative to its Rust language: geometric mean of per-workload ratios, with the 10th–90th percentile range, over reused contains and count. Native access enabled. Source: Regulator 2.1 preliminary results `47eaddfd9abc40519b1349278716a2fc49ae7d5d`._
+_Regulator's own time for each language, relative to its Rust language: geometric mean of per-workload ratios, with the 10th–90th percentile range, over reused contains and count. Native access enabled. Source: Regulator 2.2 preliminary results. Development builds with targeted updates; per-row sources are in the report._
 
-Text processing shows larger differences: Java takes about 1.1× and Trino about
-1.3× Rust's time (geometric mean), though the median workload takes the same
+Text processing shows larger differences: Java takes about 1.03× and Trino about
+1.04× Rust's time (geometric mean), though the median workload takes the same
 time in every language. Rust's byte mode and RE2's Latin-1 mode match bytes,
 while Java and Trino match characters, and a few workloads take slower routes in
 Java and Trino today, mainly Unicode word boundaries and Trino's full case
