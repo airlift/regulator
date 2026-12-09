@@ -525,7 +525,7 @@ class TestReportData(unittest.TestCase):
         self.assertIn('| Rust regex | 1.00× | 1.00× |', comparison)
         self.assertIn('| RE2 | 1.00× (1.00–1.00) | 1.00× (1.00–1.00) |', comparison)
         # The median clause holds only when every language's median workload is within 2% of Rust's.
-        self.assertIn("Java takes about 1.1× and Trino about 1.3× Rust's time (geometric mean). Rust's",
+        self.assertIn("Java takes about 1.10× and Trino about 1.30× Rust's time (geometric mean). Rust's",
                       ' '.join(comparison.split()))
         # Reports without Rust, or without everyday workloads to compare, leave the section empty.
         empty = f'{report_data.LANGUAGE_COMPARISON_START}\n{report_data.LANGUAGE_COMPARISON_END}'

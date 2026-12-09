@@ -479,8 +479,8 @@ def language_comparison_markdown(data: dict, ratios: dict | None = None) -> str:
                   if all(ratios is not None and ratio_text(ratios['median']) == "within 2%" for ratios in text.values())
                   else "")
         lines.extend(("", prose(
-            f"Text processing shows larger differences: Java takes about {text['java']['geometricMean']:.1f}× and "
-            f"Trino about {text['trino']['geometricMean']:.1f}× Rust's time (geometric mean){median}. Rust's byte "
+            f"Text processing shows larger differences: Java takes about {text['java']['geometricMean']:.2f}× and "
+            f"Trino about {text['trino']['geometricMean']:.2f}× Rust's time (geometric mean){median}. Rust's byte "
             "mode and RE2's Latin-1 mode match bytes, while Java and Trino match characters, and a few workloads "
             "take slower routes in Java and Trino today, mainly Unicode word boundaries and Trino's full case "
             "folding.")))

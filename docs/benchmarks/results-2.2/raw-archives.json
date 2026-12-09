@@ -1,0 +1,21 @@
+{
+  "access": "Private evidence storage. Use credentials authorized to read the benchmark archive bucket.",
+  "archives": [
+    {
+      "name": "r22-20261208a/root-82f5fa0c29145f6f6c0c53a8d3cec27f0b40a013559cc95ad85abe10828b802a.tar.zst",
+      "campaign": "r22-20261208a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r22-20261208a/root-82f5fa0c29145f6f6c0c53a8d3cec27f0b40a013559cc95ad85abe10828b802a.tar.zst",
+      "bytes": 4083146926,
+      "archive_sha256": "c91b003248003cc29474d24bbcf798c77bccff3a3ce8e4e545d81e5c6df74ef0",
+      "manifest_sha256": "82f5fa0c29145f6f6c0c53a8d3cec27f0b40a013559cc95ad85abe10828b802a"
+    },
+    {
+      "name": "r22r-20261209a/root-dfc331aacf90906b5fea10645fba65196202c8c757f30023fb81d97caf9cb606.tar.zst",
+      "campaign": "r22r-20261209a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r22r-20261209a/root-dfc331aacf90906b5fea10645fba65196202c8c757f30023fb81d97caf9cb606.tar.zst",
+      "bytes": 1560644341,
+      "archive_sha256": "a3b89071f0d26abf594110826690bae2d6ec61bcabbbd326dec1c544b543ed70",
+      "manifest_sha256": "dfc331aacf90906b5fea10645fba65196202c8c757f30023fb81d97caf9cb606"
+    }
+  ]
+}
