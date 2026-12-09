@@ -1,14 +1,20 @@
-"""Build report data from complete verified captures, never from prior HTML."""
+"""Build report data from complete verified captures, never from prior HTML. A later candidate's targeted re-measure
+may replace some of their rows."""
 
 import argparse
+from collections import Counter, defaultdict
+import copy
 import json
 from pathlib import Path
 import sys
 
 from baseline_data import read_rows
-from language_data import digest
-from publication_data import publication_data
-from report_data import validate_report
+from language_data import comparison_group, digest
+from publication_data import publication_data, row_key
+from report_data import validate_publication_scope, validate_report, validate_targeted_remeasure
+
+# A replaced row brings its own measurements; its other fields must describe the base row's work.
+MEASUREMENTS = {'result', 'variantGainWarnings'}
 
 
 def load(path):
@@ -23,24 +29,35 @@ def write_report(report, path):
         report, allow_nan=False, ensure_ascii=False, separators=(',', ':')) + '\n')
 
 
-def validate_released_campaign_paths(arguments):
-    inputs = {'--released-campaign': arguments.released_campaign}
-    if arguments.released_campaign.exists():
-        plan = load(arguments.released_campaign)
+def campaign_inputs(option, path):
+    """The campaign paths file and every evidence path it names."""
+    inputs = {option: path}
+    if path.exists():
+        plan = load(path)
         if plan.get('candidate_provenance'):
-            inputs['campaign candidate provenance'] = Path(plan['candidate_provenance'])
+            inputs[f'{option} candidate provenance'] = Path(plan['candidate_provenance'])
         for index, item in enumerate(plan.get('language', [])):
             for field in ('plan', 'export', 'candidate_provenance'):
                 if item.get(field):
-                    inputs[f'language[{index}].{field}'] = Path(item[field])
+                    inputs[f'{option} language[{index}].{field}'] = Path(item[field])
             if item.get('export'):
                 # The campaign's result root holds the export beside its ledgers and accepted unit attempts;
                 # a linked export names it by its target.
-                inputs[f'language[{index}] result root'] = Path(item['export']).resolve().parent
+                inputs[f'{option} language[{index}] result root'] = Path(item['export']).resolve().parent
         baseline = plan.get('baseline', {})
         for field in ('primary', 'confirmation', 'reduction', 'candidate_provenance'):
             if baseline.get(field):
-                inputs[f'baseline.{field}'] = Path(baseline[field])
+                inputs[f'{option} baseline.{field}'] = Path(baseline[field])
+    return inputs
+
+
+def validate_campaign_paths(arguments):
+    inputs = campaign_inputs('--released-campaign', arguments.released_campaign)
+    if arguments.targeted_remeasure is not None:
+        inputs |= campaign_inputs('--targeted-remeasure', arguments.targeted_remeasure)
+        for option, path in (('--replaced-rows', arguments.replaced_rows), ('--control-rows', arguments.control_rows)):
+            if path is not None:
+                inputs[option] = path
     outputs = {
         '--output': arguments.output,
         '--complete-output': arguments.complete_output,
@@ -69,6 +86,114 @@ def validate_reduction(directory):
             raise ValueError(f'baseline reduction changed: {path}')
 
 
+def counted(number, noun):
+    """A number and its noun, plural unless the number is one."""
+    return f'{number} {noun}' if number == 1 else f'{number} {noun}s'
+
+
+def read_row_keys(path):
+    """The rows a TSV names by its id, language, platform and memoryMode columns; other columns are ignored."""
+    try:
+        keys = [row_key(row) for row in read_rows(path)]
+    except KeyError as error:
+        raise ValueError(f'{path} lacks the {error.args[0]} column') from None
+    if not keys:
+        raise ValueError(f'{path} names no rows')
+    repeated = sorted(key for key, number in Counter(keys).items() if number > 1)
+    if repeated:
+        raise ValueError(f'{path} names {counted(len(repeated), "row")} more than once, e.g. {repeated[:3]}')
+    return keys
+
+
+def language_cases(paths):
+    """A campaign's language case definitions, by suite and case ID, from its plans' frozen manifests, and the suite
+    and case of each case its plans measured."""
+    cases, measured = {}, set()
+    for item in load(paths)['language']:
+        directory = Path(item['plan'])
+        manifest = load(directory / 'source/manifest.json')
+        cases[manifest['suite']] = {case['id']: case for case in manifest['cases']}
+        measured |= {(manifest['suite'], part['case']) for part in load(directory / 'plan.json')['partitions']}
+    return cases, measured
+
+
+def validate_remeasured_cases(base_paths, remeasure_paths):
+    """Require the targeted re-measure's language manifests to define each case it measured as the base campaign's
+    do. A report row keeps only a pattern preview and the mean input size, which cannot show the same inputs."""
+    base, _ = language_cases(base_paths)
+    remeasure, measured = language_cases(remeasure_paths)
+    changed = defaultdict(list)
+    for suite, case in sorted(measured):
+        if remeasure[suite][case] != base.get(suite, {}).get(case):
+            changed[suite].append(case)
+    if changed:
+        suite, cases = min(changed.items())
+        raise ValueError(f"the targeted re-measure's {suite} manifest defines {counted(len(cases), 'measured case')} "
+                         f"differently from the base campaign's, e.g. {cases[:3]}")
+
+
+def replace_remeasured_rows(base, remeasure, replaced, controls):
+    """Replace a candidate-build campaign's rows with a later candidate's targeted re-measure of them.
+
+    Each replaced row keeps the base result as its original result and names the re-measure's build. Every row the
+    re-measure measured is either replaced or a named control, a stability check that keeps its base row. Rows the
+    report compares with each other are replaced together, so no comparison spans two campaigns."""
+    if 'releasedArtifact' in base['provenance'] or 'releasedArtifact' in remeasure['provenance']:
+        raise ValueError("a targeted re-measure replaces a candidate build's rows with another candidate build's")
+    base_version, remeasure_version = base['sources'].get('releaseVersion'), remeasure['sources'].get('releaseVersion')
+    if base_version != remeasure_version:
+        raise ValueError(f'the targeted re-measure of release {remeasure_version} cannot replace rows of release '
+                         f'{base_version}')
+    measured = {row_key(row): row for row in remeasure['rows']}
+    replaced, controls = set(replaced), set(controls)
+    campaigns = (('base campaign', {row_key(row) for row in base['rows']}), ('targeted re-measure', measured.keys()))
+    for name, keys in campaigns:
+        missing = sorted(replaced - keys)
+        if missing:
+            raise ValueError(f'the {name} lacks {counted(len(missing), "replaced row")}, e.g. {missing[:3]}')
+    unmeasured = sorted(controls - measured.keys())
+    if unmeasured:
+        raise ValueError(f'the targeted re-measure lacks {counted(len(unmeasured), "control row")}, '
+                         f'e.g. {unmeasured[:3]}')
+    both = sorted(replaced & controls)
+    if both:
+        raise ValueError(f'the replaced rows include {counted(len(both), "control row")}, e.g. {both[:3]}')
+    unlisted = sorted(measured.keys() - replaced - controls)
+    if unlisted:
+        raise ValueError(f'the targeted re-measure has {counted(len(unlisted), "row")} neither replaced nor named as '
+                         f'a control, e.g. {unlisted[:3]}')
+    groups = defaultdict(set)
+    for row in base['rows']:
+        group = comparison_group(row)
+        if group is not None:
+            groups[group].add(row_key(row))
+    split = sorted(key for group in groups.values() if group & replaced for key in group - replaced)
+    if split:
+        raise ValueError(f'the replaced rows leave {counted(len(split), "base row")} the report compares with them, '
+                         f'e.g. {split[:3]}')
+    sources, provenance = remeasure['sources'], remeasure['provenance']
+    build = {'campaign_id': provenance['campaignId'], 'candidate_commit': sources['currentCandidate'],
+             'engine_tree': sources['engineTree']}
+    label = f"{base['provenance']['campaignId']} on candidate {base['sources']['currentCandidate'][:12]}"
+    merged = copy.deepcopy(base)
+    for index, row in enumerate(merged['rows']):
+        key = row_key(row)
+        if key not in replaced:
+            continue
+        new = measured[key]
+        changed = sorted(field for field in (row.keys() | new.keys()) - MEASUREMENTS
+                         if row.get(field) != new.get(field))
+        if changed:
+            raise ValueError(f"the targeted re-measure changed the {', '.join(changed)} of row {key}")
+        merged['rows'][index] = {**copy.deepcopy(new), 'originalResult': row['result'], 'originalResultLabel': label,
+                                 'measurementSource': dict(build)}
+    merged['provenance']['targetedRemeasure'] = {
+        **copy.deepcopy(provenance), 'candidateCommit': build['candidate_commit'], 'engineTree': build['engine_tree'],
+        'replacedRowKeys': [list(key) for key in sorted(replaced)]}
+    validate_targeted_remeasure(merged)
+    return merged
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--released-campaign', type=Path, required=True,
@@ -77,22 +202,44 @@ def main():
     parser.add_argument('--complete-output', type=Path, required=True,
                         help='complete campaign capture for the private evidence archive')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--targeted-remeasure', type=Path,
+                        help="campaign paths of a later candidate build's targeted re-measure, whose rows replace the "
+                             "candidate-build campaign's")
+    parser.add_argument('--replaced-rows', type=Path,
+                        help='TSV naming, by id, language, platform and memoryMode, the rows the re-measure replaces')
+    parser.add_argument('--control-rows', type=Path,
+                        help='TSV naming the re-measured stability controls, which keep the base rows')
     arguments = parser.parse_args()
+    if ((arguments.targeted_remeasure is None) != (arguments.replaced_rows is None)
+            or (arguments.control_rows is not None and arguments.targeted_remeasure is None)):
+        parser.error('--targeted-remeasure and --replaced-rows go together, '
+                     'and --control-rows requires --targeted-remeasure')
     try:
-        validate_released_campaign_paths(arguments)
+        validate_campaign_paths(arguments)
     except ValueError as error:
         parser.error(str(error))
     from release_capture import build as build_release
     # The statistical analysis needs NumPy, which only this step, not the report build, requires.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'analysis'))
     from estimates import estimate_comparisons
-    complete = build_release(arguments.released_campaign)
     try:
+        complete = build_release(arguments.released_campaign)
         estimate_comparisons(complete)
+        if arguments.targeted_remeasure is not None:
+            remeasure = build_release(arguments.targeted_remeasure, targeted=True)
+            estimate_comparisons(remeasure)
+            validate_remeasured_cases(arguments.released_campaign, arguments.targeted_remeasure)
+            complete = replace_remeasured_rows(
+                complete, remeasure, read_row_keys(arguments.replaced_rows),
+                read_row_keys(arguments.control_rows) if arguments.control_rows else [])
+        report = publication_data(complete)
+        # Validate the complete capture and publication before writing either output.
+        validate_report(complete)
+        validate_report(report)
+        validate_publication_scope(report, [])
     except ValueError as error:
         parser.error(str(error))
     write_report(complete, arguments.complete_output)
-    report = publication_data(complete)
     write_report(report, arguments.output)
     print(f"Built {len(report['rows'])} report rows from verified captures: {arguments.output}")
 

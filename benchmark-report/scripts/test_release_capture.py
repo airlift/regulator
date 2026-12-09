@@ -61,10 +61,11 @@ class TestReleaseCapture(unittest.TestCase):
             self.data['hosts'].append({'receipt': dict(receipt), 'partitions': [
                 {'id': part['id'], 'export_sha256': 'f' * 64, 'provenance': provenance}]})
 
-    def normalize(self, released=True):
+    def normalize(self, released=True, targeted=False):
         # A candidate-build campaign measures the release's tree without its JAR.
         return release_capture.normalize_language(self.data, self.manifest, self.release if released else None,
-                                                  self.release['engine_tree'], self.collector, self.receipts, self.units)
+                                                  self.release['engine_tree'], self.collector, self.receipts,
+                                                  self.units, targeted)
 
     def test_released_artifact_and_collector_remain_separate(self):
         data = self.normalize()
@@ -445,9 +446,12 @@ class TestReleaseCapture(unittest.TestCase):
         self.data['hosts'][0]['partitions'][0]['export_sha256'] = '0' * 64
         with self.assertRaisesRegex(ValueError, 'accepted exports'):
             self.normalize()
+        self.setUp()
         self.data['plan']['selection'] = [['example', 'java']]
         with self.assertRaisesRegex(ValueError, 'complete matrix'):
             self.normalize()
+        # Only a targeted re-measure measures a selection of the matrix.
+        self.assertEqual(len(self.normalize(targeted=True)['hosts']), 3)
 
 
 if __name__ == '__main__':

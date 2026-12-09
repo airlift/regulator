@@ -90,6 +90,12 @@ class TestLanguageData(unittest.TestCase):
         reduced = language_rows(data, [manifest])
         self.assertEqual(len(reduced), 18)
         self.assertTrue(all(row['workContract'] == 'public-find-count-v2' for row in reduced if row['language'] != 'trino'))
+        # A targeted re-measure measures only its selection of the matrix, and all of it.
+        selection = [('language-bulk', 'fixture', 'trino')]
+        pruned = {key: [item for item in items if item['logical_identity'][2] == 'trino'] for key, items in data.items()}
+        self.assertEqual({'trino'}, {row['language'] for row in language_rows(pruned, [manifest], selection)})
+        with self.assertRaisesRegex(ValueError, 'language coverage mismatch'):
+            language_rows(pruned, [manifest], [*selection, ('language-bulk', 'fixture', 'java')])
         changed = deepcopy(data)
         changed['comparisons'][0]['work_contract'] = 'different-contract'
         with self.assertRaisesRegex(ValueError, 'mixed benchmark call contracts'):

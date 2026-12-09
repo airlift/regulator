@@ -237,6 +237,9 @@ def baseline_rows(directory, lifecycle_manifest):
         elif suite == 'trino-everyday-operations':
             workload = parameters['workload']
             case_id = 'everyday/' + workload
+            if case_id not in cases:
+                raise ValueError(f"Trino-operations baseline row {row['logical_row_id']} needs the language-lifecycle "
+                                 f"plan's case {case_id}")
             size = sizes[case_id]
             family = cases[case_id]['family']
             name = workload

@@ -1,5 +1,5 @@
-"""Import complete release campaigns, of the released artifact or a candidate build, while retaining artifact and
-collector identities."""
+"""Import complete release campaigns, of the released artifact or a candidate build, and a later candidate build's
+targeted re-measures, while retaining artifact and collector identities."""
 
 import csv
 import hashlib
@@ -44,12 +44,12 @@ def load_collector(item, plan, engine_tree):
     return collectors[0]
 
 
-def normalize_language(data, manifest, release, engine_tree, collector, receipts, units):
+def normalize_language(data, manifest, release, engine_tree, collector, receipts, units, targeted=False):
     """Import a plan's export. Its hosts must be exactly the accepted unit groups in receipts, and each must hold
     exactly its group's rows of the plan's units. Each host must measure engine_tree, using release's JAR when given
-    and a candidate build otherwise."""
+    and a candidate build otherwise. Only a targeted re-measure's plan may select some of the matrix."""
     plan = data['plan']
-    if 'selection' in plan:
+    if 'selection' in plan and not targeted:
         raise ValueError('release language capture requires the complete matrix')
     allocations = fleet.platform_allocations(manifest['suite'], plan['platforms'])
     if plan.get('schema_version') != 4 or plan.get('platform_allocations') != allocations:
@@ -141,9 +141,10 @@ def validate_language_ledger(ledger, plans):
     return receipts
 
 
-def validate_baseline(baseline, release, engine_tree, collector):
-    """Require a complete unit campaign of the collector measuring engine_tree, reduced from exactly its accepted
-    unit attempts. Require it to measure release's JAR when given and a candidate build otherwise."""
+def validate_baseline(baseline, release, engine_tree, collector, shards=None):
+    """Require a complete unit campaign of the collector measuring engine_tree, of every shard or the selected
+    shards, reduced from exactly its accepted unit attempts. Require it to measure release's JAR when given and a
+    candidate build otherwise."""
     from build_capture_data import validate_reduction
     platforms = BASELINE / 'platforms.tsv'
     if digest(platforms) != collector['platform_manifest_sha256']:
@@ -154,7 +155,7 @@ def validate_baseline(baseline, release, engine_tree, collector):
     # The confirmation ledger needs the receipt schema the primary ledger's acceptance requires.
     confirmations = unit_session.read_tsv(confirmation, fields, fields) if confirmation else []
     unit_session.validate_unit_campaign(BASELINE / 'rows.tsv', platforms, BASELINE / 'shards.tsv', primary,
-                                        baseline['campaign_id'], confirmations=confirmations)
+                                        baseline['campaign_id'], selected_shards=shards, confirmations=confirmations)
     # The reducer refuses a phase whose correctness stage rejected any attempt; checking again here also
     # refuses a rejection recorded after the reduction was made.
     for ledger in (primary, confirmation):
@@ -215,9 +216,12 @@ def language_receipts(items, plans):
              if receipt['shard_id'] == plans[Path(item['plan'])]['shard_id']] for item in items]
 
 
-def build(plan_path):
+def build(plan_path, targeted=False):
     """Import a campaign of the plan's release JAR, or, when its baseline reduction proved no release, of the
-    candidate build its baseline collector names."""
+    candidate build its baseline collector names.
+
+    A targeted re-measure measures only its language plans' selections and its baseline's selected shards. Its rows
+    are not a report of their own; they replace rows of a complete campaign's report."""
     plan = load(plan_path)
     version = plan['release_version']
     if not isinstance(version, str) or re.fullmatch(RELEASE_VERSION, version) is None:
@@ -237,7 +241,7 @@ def build(plan_path):
         source_commit, engine_tree = candidate['candidate_commit'], candidate['engine_tree']
     collectors = {}
     combined = {'hosts': [], 'observations': [], 'comparisons': [], 'harness_overhead': []}
-    manifests, exports = [], []
+    manifests, exports, selection = [], [], []
     # Each plan's capture ran at the memory budgets its manifest recorded.
     plans = {Path(item['plan']): fleet.validate(Path(item['plan']), recorded_budgets=True) for item in plan['language']}
     for item, receipts in zip(plan['language'], language_receipts(plan['language'], plans)):
@@ -252,20 +256,26 @@ def build(plan_path):
             raise ValueError('release capture repeats a language suite')
         collectors[manifest['suite']] = collector
         normalized = normalize_language(data, manifest, release, engine_tree, collector, receipts,
-                                        work_units.load(directory))
+                                        work_units.load(directory), targeted)
+        pairs = (frozen['selection'] if 'selection' in frozen else
+                 [(case['id'], language) for case in manifest['cases'] for language in case['mappings']])
+        selection.extend((manifest['suite'], case, language) for case, language in pairs)
         for key in combined:
             combined[key].extend(normalized[key])
         manifests.append(manifest)
         exports.append(digest(item['export']))
-    validate_inventory(manifests)
+    if not targeted:
+        validate_inventory(manifests)
     baseline = plan['baseline']
     # A candidate build's measured tree is its baseline collector's own.
     collector = candidate if release is None else load_collector(baseline, plan, engine_tree)
     collectors['baseline'] = collector
-    validate_baseline(baseline, release, engine_tree, collector)
+    validate_baseline(baseline, release, engine_tree, collector, baseline.get('shards') if targeted else None)
     reduction = Path(baseline['reduction'])
-    rows = language_rows(combined, manifests, platforms=CURRENT_PLATFORMS)
-    lifecycle = next(manifest for manifest in manifests if manifest['suite'] == 'language-lifecycle')
+    rows = language_rows(combined, manifests, selection=selection, platforms=CURRENT_PLATFORMS)
+    # Only Trino-operations baseline rows read the lifecycle cases, and refuse to import without them.
+    lifecycle = next((manifest for manifest in manifests if manifest['suite'] == 'language-lifecycle'),
+                     {'cases': []})
     # The current baseline already includes all LIKE lifecycle shards.
     rows.extend(baseline_rows(reduction, lifecycle))
     report = {'schemaVersion': 2,
@@ -286,11 +296,13 @@ def build(plan_path):
                              'languageExportSha256': exports, 'logicalLanguageJobs': len(combined['hosts']),
                              'baselineReductionChecksumsSha256': digest(reduction / 'output-checksums.tsv'),
                              'baselineReducerSha256': digest(ROOT / 'tools/re2-benchmark/baseline/aggregate_results.py'),
+                             'campaignId': baseline['campaign_id'],
                              'campaignPlanSha256': digest(plan_path)}}
     if release is not None:
         report['provenance']['releasedArtifact'] = release
     overhead = harness_overhead(combined, CURRENT_PLATFORMS)
     if overhead is not None:
         report['harnessOverhead'] = overhead
-    validate_report(report)
+    if not targeted:
+        validate_report(report)
     return report
