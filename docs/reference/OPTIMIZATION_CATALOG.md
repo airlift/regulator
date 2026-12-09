@@ -136,7 +136,10 @@ answer, or reject the input before any engine runs.
   counts as one unless only the class-run proof admits it. A
   [window literal search](#window-literal-search) also keeps the long-window
   check, because finds that use BitState for captures, or that skip the DFA,
-  never run the window search. A pattern whose every match spans at least 256
+  never run the window search. When the
+  [final-line reverse search](#reverse-only-search-for-a-final-line-end) is
+  available and the window ends its context, the check is deferred until that
+  search fails. A pattern whose every match spans at least 256
   bytes keeps its literal for this check alone. A pattern kept from the check
   by another literal route keeps the short-window check alone. If the full
   charge does not fit beside the forward DFAs, the pattern keeps only the
@@ -216,6 +219,54 @@ answer, or reject the input before any engine runs.
   instead of setting them up for every match. Finds on Java and Trino letter
   rows take 0.55 to 0.61 of their earlier time, and `.*` rows with native
   access 0.27 to 0.62 ([#77]).
+
+### Reverse-only search for a final-line end
+
+- **Origin:** Adapted from RE2's reverse-only search of an end-anchored
+  program ([re2.cc][re2-re2], [O-RE2-009]); First described by Hyperscan for
+  lowering a final-line `$` to an optional line feed and the end of text
+  ([ComponentBoundary.cpp][hs-boundary], [buildstate.cpp][hs-buildstate]).
+  Regulator: lowering only the reverse program, so the forward program and
+  the routes ahead of the ordinary engine are unchanged, and recovering group
+  zero from the reverse match start ([design][d-trino-assertions]).
+- **Where:** `FinalLineEndLowering.lowerTerminalFinalLineEnds`,
+  `CompiledPattern.finalLineReverseRegexp`,
+  `CompiledPattern.matchOnOrdinaryEngine`,
+  `CompiledPattern.searchFinalLineReverse`
+- **Applies when:** Trino `$`, and Java `$` and `\Z` under `UNIX_LINES`
+  (`(?d)`), are the last element of every alternative, through captures and
+  concatenations, with none anywhere else, and the program's only assertions the
+  DFA cannot run, in a pattern with no Java directional repetition (a counted
+  repeat whose match depends on the reading direction); the call is an
+  unanchored search, whether boolean, one-shot, or a matcher's find, whose
+  window ends its context; and the lowered reverse program fits the reverse
+  share. Group zero comes straight from the search only for a pattern that
+  cannot consume LF; any other call that needs groups runs the submatch engines
+  anchored at the found start. A reverse DFA that fails leaves the call to the
+  semantic program, after the long-window required-literal check deferred to it
+- **What it does:** A final-line `$` is an assertion the DFA cannot run, so
+  such a pattern had no reverse program and its unanchored searches ran
+  BitState or the Pike NFA across the whole window. Its reverse program now
+  compiles from the suffix with that `$` lowered to `\n?\z`, and the search
+  runs its longest-match DFA back from the window end, as RE2 runs an
+  end-anchored program: a window without a match is rejected, often within a
+  few bytes, a boolean call with no start to check stops at the first match
+  start it reaches, and otherwise the leftmost match start is found, where the
+  group-zero end is the window end or the final LF. When this search is
+  available and the window ends its context, the long-window required-literal
+  check is deferred until the search fails; every other window keeps it.
+  Timed against the 2.2 candidate before it and 2.1 in one round on Graviton
+  and Xeon [#298], it ran Trino's rebar `\w$` and medium and hard rsc rows
+  118,000 to 370,000 times faster on 1 MiB and 3,700 to 8,300 times on 32
+  KiB, and the easy1 rows 630 to 830 and 24 to 31 times, which brings them
+  back to 0.90 to 1.12 of 2.1's time; Java's per-line `(?d)^.*$` ran in 0.20
+  to 0.22 of the candidate's time. With engine-call counters, each `\w$` and
+  rsc row went from up to 1,048,578 NFA steps per call to one reverse DFA
+  search of two to four DFA reads, and Java's per-line finds went from OnePass
+  to the reverse DFA, which reads the whole line. Host replace without its
+  scan plan takes 1.04 to 1.07 of the candidate's time: a start-anchored call
+  that needs captures reads the URL backward before the anchored capture
+  pass.
 
 ### Match start set for dense all-match searches
 
@@ -2527,7 +2578,7 @@ change is described.
 | Forward and reverse memory split | [O-RE2-002] | `CompiledPattern.build`, `CompiledPattern.reverseProgramMemory` |
 | Required literal prefix split | [O-RE2-003] | `CompiledPattern.build`, `CompiledPattern.matchesRequiredPrefix` |
 | Capture engine cascade and DFA result checks | [O-RE2-005], [O-RE2-006], [O-RE2-007], [O-RE2-010] | `CompiledPattern.runSubmatchEngine`, `CompiledPattern.matchOnOrdinaryEngine` |
-| Explicit anchors and reverse-only end-anchored search | [O-RE2-008], [O-RE2-009] | `CompiledPattern.matchOnOrdinaryEngine` |
+| Explicit anchors and reverse-only end-anchored search; a terminal final-line end takes it as [Reverse-only search for a final-line end](#reverse-only-search-for-a-final-line-end) describes | [O-RE2-008], [O-RE2-009] | `CompiledPattern.matchOnOrdinaryEngine` |
 | Instruction flattening | [O-PROG-004] | `Prog.flatten` |
 | Skip hints for byte-range instructions; Regulator gives a run of one byte range its hint directly | [O-PROG-005] | `Prog.computeHints`, `Prog.computeRunHints` |
 | RE2 compiler reductions: the rune cache, ASCII folding, the U+0080–U+10FFFF any-character case, NOP elision, anchor removal, UTF-8 suffix sharing, nullable stars, and the unanchored `.*?` prefix | [O-COMP-001] through [O-COMP-005], [O-COMP-006-016] | `Compiler.compileInternal`, `Compiler.CompilerState.addRuneRangeUtf8` |
@@ -2635,6 +2686,7 @@ change is described.
 [#245]: https://github.com/airlift/regulator/pull/245
 [#291]: https://github.com/airlift/regulator/pull/291
 [#292]: https://github.com/airlift/regulator/pull/292
+[#298]: https://github.com/airlift/regulator/pull/298
 [d-boolean]: ../../REGULATOR_DECISIONS.md#boolean-partial-match-specializations
 [d-byte-gates]: ../../REGULATOR_DECISIONS.md#inner-literal-byte-gates
 [d-candidate-cursor]: ../../REGULATOR_DECISIONS.md#bounded-candidate-start-cursor
@@ -2792,6 +2844,8 @@ change is described.
 [hs-accel]: https://github.com/intel/hyperscan/blob/v5.4.2/src/nfa/accel.c#L138-L141
 [hs-accel-dfa]: https://github.com/intel/hyperscan/blob/v5.4.2/src/nfa/accel_dfa_build_strat.cpp#L517-L534
 [hs-accelcompile]: https://github.com/intel/hyperscan/blob/v5.4.2/src/nfa/accelcompile.cpp
+[hs-boundary]: https://github.com/intel/hyperscan/blob/v5.4.2/src/parser/ComponentBoundary.cpp#L134-L140
+[hs-buildstate]: https://github.com/intel/hyperscan/blob/v5.4.2/src/parser/buildstate.cpp#L234-L282
 [hs-check-prefix]: https://github.com/intel/hyperscan/blob/v5.4.2/src/rose/program_runtime.c#L2496-L2505
 [hs-check-shufti]: https://github.com/intel/hyperscan/blob/v5.4.2/src/rose/program_runtime.c#L991-L1021
 [hs-limex]: https://github.com/intel/hyperscan/blob/v5.4.2/src/nfa/limex_runtime_impl.h#L164-L238

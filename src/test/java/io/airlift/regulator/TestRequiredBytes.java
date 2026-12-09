@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
@@ -815,6 +816,69 @@ public class TestRequiredBytes
     }
 
     @Test
+    public void testFinalLineReverseSearchDefersLongWindowCheckUntilFailure()
+    {
+        // A pattern whose every match ends at a final-line `$` keeps its long-window check, but
+        // leaves a window that ends its context to the reverse search of the pattern with that `$`
+        // lowered, which rejects the window from its end. A Java Unix-lines range that ends before
+        // the input is no such window, so the check still rejects it before any engine runs.
+        Slice letters = utf8Slice("a".repeat(34_000) + "\n");
+        JavaRegexp java = JavaRegexp.compile(utf8Slice("(?d)[a-z]*NEEDLE[0-9]+$"));
+        assertThat(java.longWindowLacksRequiredLiteral(letters, 0, 34_000)).isTrue();
+        assertThat(java.find(letters, 0, 34_000)).isFalse();
+        assertRejectsBeforeSubmatchEngines(java, letters, 0, 34_000);
+        assertThat(java.longWindowLacksRequiredLiteral(letters, 0, letters.length())).isFalse();
+        RegexpMatcher javaMatcher = java.matcher(letters);
+        assertThat(javaMatcher.find()).isFalse();
+        assertThat(javaMatcher.requiredLiteralScanCountForDiagnostics()).isZero();
+        assertThat(javaMatcher.nfaWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(javaMatcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+
+        // A pattern whose reverse program does not fit its budget runs no reverse search, so the
+        // check rejects every long window that lacks the literal, as it did before the route. A
+        // scan of budgets found this one, at which the reverse program's input fits the reverse
+        // share by itself but the program compiled from it does not.
+        Slice words = utf8Slice("abc def ".repeat(131_072));
+        Slice expression = utf8Slice("[\\p{L}\\p{N}]+QQQQ$");
+        TrinoRegexp small = compileTrinoWithMaxMemory(expression, 271_568);
+        assertThat(small.re2().hasReverseProgramInputForDiagnostics()).isTrue();
+        assertThat(small.contains(words)).isFalse();
+        assertThat(small.re2().isReverseProgramComputed()).isTrue();
+        assertThat(small.re2().reverseProgramIfComputedForDiagnostics()).isNull();
+        RegexpMatcher smallMatcher = small.re2().matcher(words);
+        assertThat(smallMatcher.find()).isFalse();
+        assertThat(smallMatcher.requiredLiteralScanCountForDiagnostics()).isEqualTo(1);
+
+        // A reverse search whose DFA initializes but fails partway, here as its cache thrashes,
+        // leaves the window to the engines, so the pattern runs the check it skipped, which
+        // rejects the window. The check runs inside the pattern, not the matcher, so the
+        // matcher's scan count stays zero.
+        Random random = new Random(123);
+        StringBuilder letterPairs = new StringBuilder();
+        for (int i = 0; i < 40_000; i++) {
+            letterPairs.append(random.nextBoolean() ? 'a' : 'b');
+        }
+        Slice pairs = utf8Slice(letterPairs.toString());
+        Slice thrashingExpression = utf8Slice("[a-z]*QQQQ[ab]{8}a[ab]*$");
+        TrinoCompiledPattern fresh = compileTrinoWithMaxMemory(thrashingExpression, 32_768).re2();
+        assertThat(fresh.searchesFinalLineReverse()).isTrue();
+        Prog freshReverse = fresh.reverseProgramIfComputedForDiagnostics();
+        assertThat(Dfa.search(freshReverse, pairs, 0, pairs.length(), 0, pairs.length(), true, Prog.MatchKind.LONGEST_MATCH, true)).isEqualTo(Dfa.SEARCH_FAILED);
+        TrinoRegexp thrashing = compileTrinoWithMaxMemory(thrashingExpression, 32_768);
+        TrinoCompiledPattern thrashingPattern = thrashing.re2();
+        RegexpMatcher thrashingMatcher = thrashingPattern.matcher(pairs, 0);
+        assertThat(thrashingMatcher.find()).isFalse();
+        Dfa.DfaInstance reverse = thrashingPattern.reverseProgramIfComputedForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        assertThat(reverse.resetCount()).isPositive();
+        assertThat(thrashingMatcher.requiredLiteralScanCountForDiagnostics()).isZero();
+        assertThat(thrashingMatcher.nfaWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(thrashingMatcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(thrashing.contains(pairs)).isFalse();
+        assertThat(thrashing.count(pairs)).isZero();
+        assertRejectsBeforeSubmatchEngines(thrashingPattern, pairs, 0, pairs.length());
+    }
+
+    @Test
     public void testWindowLiteralSearchKeepsLongWindowCheck()
     {
         // A window literal search does not stand in for the long-window check, since the routes
@@ -1488,6 +1552,19 @@ public class TestRequiredBytes
                 assertNoForwardDfa(entry.getValue(), language + " count");
             }
         }
+    }
+
+    // Asserts that a one-shot search of `[start, end)` finds no match without touching the
+    // submatch engines' workspaces it is given.
+    private static void assertRejectsBeforeSubmatchEngines(CompiledPattern pattern, Slice input, int start, int end)
+    {
+        BitState.Workspace bitStateWorkspace = new BitState.Workspace();
+        Nfa.Workspace nfaWorkspace = new Nfa.Workspace();
+        long bitStateRetained = bitStateWorkspace.estimatedRetainedSize();
+        long nfaRetained = nfaWorkspace.estimatedRetainedSize();
+        assertThat(pattern.matchInto(input, start, end, CompiledPattern.Anchor.UNANCHORED, new int[2], bitStateWorkspace, nfaWorkspace)).isFalse();
+        assertThat(bitStateWorkspace.estimatedRetainedSize()).isEqualTo(bitStateRetained);
+        assertThat(nfaWorkspace.estimatedRetainedSize()).isEqualTo(nfaRetained);
     }
 
     private static void assertNoForwardDfa(CompiledPattern pattern, String description)

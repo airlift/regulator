@@ -374,7 +374,9 @@ A full-`Slice` boolean `find` (Trino `contains`) dispatches on the shape:
    limit (256 bytes for most forms) is rejected when its first byte cannot
    start an anchored match, when it is shorter than the minimum match, or when
    it lacks the bytes. A longer window is rejected when it lacks the literal
-   (`CP.longWindowLacksRequiredLiteral`).
+   (`CP.longWindowLacksRequiredLiteral`); when the
+   [final-line reverse search](#the-ordinary-engine) is available and the
+   window ends its context, the check is deferred until that search fails.
 3. A nullable pattern with no text-dependent assertions whose DFA can return an
    empty match at the start answers true
    (`CP.canReturnEmptyAtStartForBooleanMatch`).
@@ -427,7 +429,9 @@ APIs](REGULATOR_API.md#matching-apis) gives.
    `FIXED_WIDTH` (`CP.oneShotFixedWidth`, falling through on `BAILED`).
 2. An unanchored call over at least 256 bytes runs
    `CP.longWindowLacksRequiredLiteral`: a window that lacks the required
-   literal or [one-of bytes](#required-bytes) holds no match.
+   literal or [one-of bytes](#required-bytes) holds no match. When the
+   [final-line reverse search](#the-ordinary-engine) is available and the
+   window ends its context, the check is deferred until that search fails.
 3. `CP.matchRegionInto` calls `matchInternal`. When the caller's buffer is
    wider than the pattern's groups and at most 64 slots are needed, it
    allocates a smaller buffer filled with `-1` and sets the caller's slots past
@@ -632,15 +636,27 @@ back to. It runs these steps in order; each answers or falls through.
 4. **[Length rejects](#match-length-rejects):** a window under 4 KiB shorter
    than the minimum match; an anchored window longer than the maximum span; an
    anchored first byte that cannot start a match.
-5. **Direct BitState capture:** an unanchored search through a matcher that
+5. **Final-line reverse search:** an unanchored call on the forward program of
+   a pattern whose [reverse program](#reverse-program) lowers its final-line
+   end, over a window that ends its context, runs that reverse longest-match
+   DFA from the window end (`CP.searchFinalLineReverse`). No match is false,
+   and so is a match that does not start at the window start for a pattern
+   with a start anchor or stripped required prefix; otherwise a boolean call
+   is true, and for a pattern with neither its search stops at the first match
+   start it reaches. Group zero of a pattern that cannot consume LF ends at the
+   window end, or at a final LF the match starts before; other calls continue
+   anchored at the found start. A missing reverse program continues as without
+   this step; a DFA that fails first rejects a long window that lacks the
+   required literal, the check deferred to this search.
+6. **Direct BitState capture:** an unanchored search through a matcher that
    asks for groups beyond group zero, on a window from 4 KiB up to the
    program's unanchored BitState limit, of a program that is not one-pass, in a
    leftmost-first pattern, runs one [BitState](#bitstate) pass and returns its
    answer (`CP.canUseDirectBitStateCapture`). A pattern with an inner literal
    search first rejects a window that lacks the literal.
-6. **Any-byte full match:** a full match of `\C*`, or Latin-1 `(?s).*`, with
+7. **Any-byte full match:** a full match of `\C*`, or Latin-1 `(?s).*`, with
    at most group zero, is true.
-7. **Unanchored phase:**
+8. **Unanchored phase:**
    - A program with DFA-unsupported assertions, a matcher whose
      [quit streak](#matcher-iteration) reached 4 or whose cursor quit (in a
      program whose DFA can quit), or a group-zero search of a matcher marked
@@ -660,17 +676,17 @@ back to. It runs these steps in order; each answers or falls through.
      from the [reverse DFA](#reverse-program).
    - When the DFA was skipped, a window that lacks the inner literal is
      rejected.
-8. **Anchored phase:** the anchored DFA is skipped when OnePass can run on a
+9. **Anchored phase:** the anchored DFA is skipped when OnePass can run on a
    window of at most 4 KiB with groups beyond group zero, or of at most
    16 bytes without them, or when BitState can run on the window with groups
    beyond group zero; otherwise the anchored DFA runs and answers a boolean
    call.
-9. **Submatch phase:** with an exact range from the DFA or the literal search,
-   a submatch engine runs anchored over it; otherwise over the window. A call
-   with groups beyond group zero, in a program with text-dependent assertions
-   and a [tagged alternation program](#tagged-alternation-program), runs
-   `TaggedAlternationProgram.search`; every other call runs
-   `CP.runSubmatchEngine`.
+10. **Submatch phase:** with an exact range from the DFA or the literal search,
+    a submatch engine runs anchored over it; otherwise over the window. A call
+    with groups beyond group zero, in a program with text-dependent assertions
+    and a [tagged alternation program](#tagged-alternation-program), runs
+    `TaggedAlternationProgram.search`; every other call runs
+    `CP.runSubmatchEngine`.
 
 `CP.runSubmatchEngine` takes the first engine that applies:
 
@@ -759,7 +775,9 @@ any match start set it holds.
    required-bytes reject; then the long-window required-literal check. Later
    finds reuse the occurrence it found, and after 8 scans in a row that find
    the literal within 256 bytes, the check stops scanning until the matcher is
-   reset.
+   reset. A find's window ends the region, its context, so when the
+   [final-line reverse search](#the-ordinary-engine) is available, the check
+   is deferred until that search fails.
 2. A Rust search of a partial region runs with the whole input as context and
    skips the routes below; a non-empty Java region that starts on the line
    feed of a CR LF, in a pattern with no required prefix and a Java end
@@ -826,7 +844,8 @@ and kind, shared by every thread searching the pattern.
 - **Chosen:** by the ordinary engine, the counts, the cursors, and the literal
   searches' confirmations; never for a program with DFA-unsupported assertions:
   Java's `$`, `\Z`, `(?m)^`, and, outside `UNIX_LINES`, `(?m)$`, and Trino's
-  `$`.
+  `$`. A [reverse program](#reverse-program) that lowers a terminal final-line
+  end runs its longest-match DFA for such a program.
 - **Bounds:** `Prog.dfaBudget` gives each forward kind half the program's DFA
   allowance, a reverse longest-match DFA all of the reverse program's, and a
   many-match DFA all of its program's, except the match start set's, which
@@ -988,16 +1007,26 @@ another failure lets the ordinary engine run.
 #### Reverse program
 
 The forward program reversed, with its assertions swapped, compiled lazily on
-the first search that needs a match start (`CP.reverseProg`), in the reverse
-share less any inner or window literal search. It compiles from the normalized
-suffix. There is none when the forward program has DFA-unsupported assertions or
-a directional repetition (a Java counted repeat of at least two required copies
-whose body matches empty only through an assertion), when the stored reverse
-expression's retained size exceeds the reverse share at compile time, or when
-its compile runs out of memory; searches then run without it. Its longest-match
-DFA gets all of its DFA allowance and lends up to half of its free memory to the
-match start set's many-match DFA. See [Reverse DFA](REVERSE_DFA.md).
-[RE2 optimizations used as ported](OPTIMIZATION_CATALOG.md#re2-optimizations-used-as-ported).
+first use (`CP.reverseProg`), in the reverse share less any inner or window
+literal search. It compiles from the normalized suffix. Where the forward
+program's only DFA-unsupported assertions are final-line ends (Trino's `$`,
+Java's `$` and `\Z` under `UNIX_LINES`), and one is the last element of every
+alternative, through captures and concatenations, with none anywhere else, it
+compiles from the suffix with them lowered to `\n?\z`
+(`FinalLineEndLowering.lowerTerminalFinalLineEnds`,
+`CP.finalLineReverseRegexp`), and serves only the ordinary engine's [final-line
+reverse search](#the-ordinary-engine). When that search is available, because
+the program and its DFA fit (`CP.searchesFinalLineReverse`), and the window ends
+its context, the long-window [required-literal](#required-bytes) check is
+deferred until the search fails. There is none when the forward program has
+other DFA-unsupported assertions or a directional repetition (a Java counted
+repeat of at least two required copies whose body matches empty only through an
+assertion), when the stored reverse expression's retained size exceeds the
+reverse share at compile time, or when its compile runs out of memory; searches
+then run without it. Its longest-match DFA gets all of its DFA allowance and
+lends up to half of its free memory to the match start set's many-match DFA. See
+[Reverse DFA](REVERSE_DFA.md). [RE2 optimizations used as
+ported](OPTIMIZATION_CATALOG.md#re2-optimizations-used-as-ported).
 
 #### OnePass
 
@@ -1201,7 +1230,7 @@ two forms in the reverse order:
 | Form | Checked by | Chosen when |
 |---|---|---|
 | Short-window reject | `CP.shortWindowLacksRequiredBytes`, in full-`Slice` `find`, unanchored scan-plan `find`, and matcher finds | Required bytes and no single-byte table; windows under 256 bytes, less beside an inner literal search |
-| Long-window literal | `CP.longWindowLacksRequiredLiteral` in full-`Slice` `find`, DFA counts, unanchored one-shot calls, and `RM.findGeneral` | `CP.mayCheckRequiredLiteralOnLongWindows` and `CP.checksRequiredLiteralOnLongWindows`: a general pattern with no prefix, anchor, counter, scan plan, or other literal route that would search the same bytes |
+| Long-window literal | `CP.longWindowLacksRequiredLiteral` in full-`Slice` `find`, DFA counts, unanchored one-shot calls, and `RM.findGeneral`; deferred until the [final-line reverse search](#the-ordinary-engine) fails when that search is available and the window ends its context | `CP.mayCheckRequiredLiteralOnLongWindows` and `CP.checksRequiredLiteralOnLongWindows`: a general pattern with no prefix, anchor, counter, scan plan, or other literal route that would search the same bytes |
 
 [Required-byte and match-length rejects](OPTIMIZATION_CATALOG.md#required-byte-and-match-length-rejects),
 [Short-Window Required Bytes Reject](../../REGULATOR_DECISIONS.md#short-window-required-bytes-reject),
@@ -1494,7 +1523,7 @@ With `setGenerateBytecode(true)`:
 | Front end | shared analysis, longest-match option | shared analysis | shared analysis | own classes, then shared analysis | own planner, no program |
 | Memory budget | yes | yes | yes | yes | none |
 | [DFA-unsupported assertions](#lazy-dfa) | none | `$`, `\Z`, `(?m)^`, and, outside `UNIX_LINES`, `(?m)$` | none | `$` | — |
-| [Reverse program](#reverse-program) | yes | none with directional repetition or the assertions above | yes | none with `$` | — |
+| [Reverse program](#reverse-program) | yes | none with directional repetition or the assertions above, except `$` and `\Z` under `UNIX_LINES` that are the last element of every alternative, which it lowers | yes | none with `$`, except one that is the last element of every alternative, which it lowers | — |
 | [No-program routes](#compile-failure-routes) | literal set and compact class counter, leftmost-first only | literal set, compact class counter | literal set, compact class counter | literal alternation, literal set, fixed width, compact class counter | always |
 | [Literal search kernel](#literal-search-kernel) for a literal of 2 to 64 bytes | yields | yields | yields | fits | always |
 | Matcher rules | longest match turns off the cursors; opt-in empty-match filters (`EmptyMatchFilterRe2`) | a region starting on the LF of a CR LF may run the Pike NFA ([Matcher iteration](#matcher-iteration)) | outside bytes mode, empty matches that split a character are skipped and ranged calls check character boundaries ([Decision flow](#decision-flow-per-operation)) | span classes and a deferred capture matcher | — |

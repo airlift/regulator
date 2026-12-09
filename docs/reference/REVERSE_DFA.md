@@ -48,6 +48,17 @@ End-anchored programs can start with an anchored reverse search. This quickly
 rejects text whose suffix cannot match and avoids scanning every possible start
 position from the left.
 
+A pattern whose only assertions the DFA cannot run are final-line ends (Trino's
+`$`, or Java's `$` or `\Z` under `UNIX_LINES`), each the last element of every
+alternative and none left anywhere else, has a reverse program that lowers that
+final-line end to `\n?\z`
+([final-line reverse search](ENGINE_MAP.md#the-ordinary-engine)). An
+unanchored search whose window ends its context starts with that program's
+anchored reverse search from the window end, which rejects the window, answers a
+boolean call, or finds the match start. Group zero of a pattern that cannot
+consume a line feed ends at the window end or before its final line feed; other
+calls run a capture engine anchored at that start.
+
 If either DFA cannot be created, exhausts its cache without making progress, or
 quits on text it cannot evaluate, the public matcher falls back to OnePass,
 BitState, the position automaton, or the Pike NFA, in that order of preference,
@@ -89,12 +100,13 @@ not change.
 
 ## Lifetime and memory
 
-The reverse program is compiled lazily because boolean and capture-engine paths
-do not always need it. `Re2` keeps the simplified required-prefix suffix as that
-program's input only when it fits the reverse share by itself, and releases it
-after the first compile attempt; a pattern that keeps no input has no reverse
-program. An inner literal search's reverse prefix program is compiled eagerly
-with the pattern.
+The reverse program is compiled lazily, on first use, because boolean and
+capture-engine paths do not always need it; the final-line reverse search
+compiles it on its first search. `Re2` keeps the simplified required-prefix
+suffix, or that suffix with its final-line end lowered, as that program's input
+only when it fits the reverse share by itself, and releases it after the first
+compile attempt; a pattern that keeps no input has no reverse program. An inner
+literal search's reverse prefix program is compiled eagerly with the pattern.
 
 Following upstream RE2:
 
@@ -115,7 +127,8 @@ the current match falls back to another linear-time engine.
 ## Correct use
 
 - Run reverse matching only after a forward end boundary is known, unless using
-  the explicit end-anchored shortcut or an inner literal search, whose reverse
+  the explicit end-anchored shortcut, the final-line reverse search from the end
+  of a window that ends its context, or an inner literal search, whose reverse
   prefix search is anchored at a literal hit.
 - Search the exact prefix ending at the forward boundary, not the complete input.
 - Preserve the complete context slice when the search window is a subrange.

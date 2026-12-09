@@ -768,7 +768,8 @@ public final class RegexpMatcher
     /// engine run, so it stays right even if the input changes; a scan that found nothing is not
     /// reused, and every find reads the input, as the engine does. After
     /// [#NEAR_REQUIRED_LITERAL_SCAN_LIMIT] scans in a row find the literal or one-of bytes near
-    /// their start, the finds until the next reset skip the check.
+    /// their start, the finds until the next reset skip the check. A pattern that runs the
+    /// [final-line reverse search][CompiledPattern#searchesFinalLineReverse] skips it too.
     private boolean restOfRegionLacksRequiredLiteral()
     {
         RequiredBytes literal = longWindowRequiredLiteral;
@@ -777,6 +778,11 @@ public final class RegexpMatcher
             return false;
         }
         if (nearRequiredLiteralScans >= NEAR_REQUIRED_LITERAL_SCAN_LIMIT) {
+            return false;
+        }
+        // A find's window ends the region, its context, so the final-line reverse search rejects
+        // it from that end where the pattern runs one.
+        if (pattern.searchesFinalLineReverse()) {
             return false;
         }
         requiredLiteralScanCount++;

@@ -124,6 +124,13 @@ abstract sealed class CompiledPattern
     private static final int PRE_ENGINE_NO_MATCH = 0;
     private static final int PRE_ENGINE_MATCH = 1;
     private static final int PRE_ENGINE_CONTINUE = 2;
+    // The calls on each thread that the final-line reverse search answered alone, counted only
+    // when tests turn on the DFA's route counts: the boolean matches, and the group-zero matches
+    // it wrote. A count on the pattern would grow every compiled pattern, and each thread counts
+    // its own calls, so concurrent searches of a shared pattern do not race on one count.
+    private static final ThreadLocal<long[]> FINAL_LINE_REVERSE_ANSWER_COUNTS = Dfa.COUNTS_ROUTES ? ThreadLocal.withInitial(() -> new long[2]) : null;
+    private static final int FINAL_LINE_REVERSE_BOOLEAN_MATCH = 0;
+    private static final int FINAL_LINE_REVERSE_GROUP_ZERO_MATCH = 1;
 
     interface MatchWorkspaces {}
 
@@ -253,12 +260,18 @@ abstract sealed class CompiledPattern
     private final Map<Integer, String> capturingGroupNames;
     private volatile Map<String, Integer> namedCapturingGroups;
 
-    // A compiled pattern keeps no parse tree. The reverse program's input, the normalized
-    // semantic suffix, is kept until that program is compiled on first use, and only
+    // A compiled pattern keeps no parse tree. The reverse program's input, which is the
+    // normalized semantic suffix or, for a pattern whose reverse program lowers its final-line
+    // end, that suffix lowered, is kept until that program is compiled on first use, and only
     // where it fits the reverse share by itself; a pattern whose input does not fit, or whose
-    // reverse program could never run, keeps none and has no reverse program. This pattern's
-    // lock keeps the input, the program, and the computed flag consistent with each other.
+    // reverse program could never run, keeps none and has no reverse program. This pattern's lock
+    // keeps the input, the program, and the computed flag consistent with each other.
     private Regexp normalizedReverseRegexp;
+    // Whether the reverse program is that of the lowered suffix, for a program whose only
+    // assertions the DFA cannot run are final-line ends. The ordinary engine runs this reverse
+    // program from the end of a window that ends its context; see finalLineReverseRegexp and
+    // searchFinalLineReverse.
+    private final boolean reversesFinalLineEnd;
     // Whether the suffix is a greedy class repeat that the class counter takes, where the
     // program allows it.
     private final boolean hasClassRepeat;
@@ -363,14 +376,16 @@ abstract sealed class CompiledPattern
         // span routes.
         this.classRepeat = boundedCharacterClassCounter != null ? null : repeat != null ? repeat : singleMember;
         this.hasClassRepeat = holdsClassRepeatCounter || repeat != null;
-        // The reverse DFA cannot run assertions the forward DFA cannot, and a Java count whose
-        // match depends on the reading direction compiles no reverse program.
-        Regexp reverseRegexp = partialProg.hasDfaUnsupportedAssertions() || partialProg.hasDirectionalRepetition() ? null : analysis.normalizedReverseRegexp();
+        // The reverse DFA cannot run assertions the forward DFA cannot, so the compile passes the
+        // lowered suffix, or no input, for a program with one; see finalLineReverseRegexp. A Java
+        // count whose match depends on the reading direction compiles no reverse program.
+        Regexp reverseRegexp = partialProg.hasDirectionalRepetition() ? null : analysis.normalizedReverseRegexp();
         long reverseShare = reverseProgramMemory();
         if (reverseRegexp != null && reverseRegexp.estimatedRetainedSize(reverseShare) > reverseShare) {
             reverseRegexp = null;
         }
         this.normalizedReverseRegexp = reverseRegexp;
+        this.reversesFinalLineEnd = reverseRegexp != null && partialProg.hasDfaUnsupportedAssertions();
         // Every shape other than the engine answers its operations on the assumption that no
         // match is empty.
         if (analysis.shape() != Shape.ENGINE && canMatchEmpty()) {
@@ -428,6 +443,7 @@ abstract sealed class CompiledPattern
             this.reverseProg = pattern.reverseProg;
             this.reverseProgComputed = pattern.reverseProgComputed;
         }
+        this.reversesFinalLineEnd = pattern.reversesFinalLineEnd;
         this.boundedCharacterClassCounter = pattern.boundedCharacterClassCounter;
         this.matcherClassCounter = pattern.matcherClassCounter;
         this.requiredBytes = pattern.requiredBytes;
@@ -1183,6 +1199,12 @@ abstract sealed class CompiledPattern
         // from `partialProg`'s DFA budget after every route selection makes, and it yields to the
         // forward DFAs.
         PositionNfa positionNfa = PositionNfa.build(semanticProgram);
+        // The reverse program's input, compiled on first use: the normalized suffix, or for a
+        // program with an assertion the DFA cannot run, which the reverse DFA cannot run either,
+        // the suffix with its final-line ends lowered, or none.
+        Regexp reverseRegexp = semanticProgram.hasDfaUnsupportedAssertions()
+                ? finalLineReverseRegexp(suffixRegexp, semanticProgram, reverseProgramMemory(maxMemory, booleanPlans), compilerDialect, caseFolding)
+                : normalizedSuffixRegexp;
 
         return selectRoutes(
                 flags,
@@ -1192,7 +1214,7 @@ abstract sealed class CompiledPattern
                 pattern,
                 expressionAnalysis,
                 suffixRegexp,
-                normalizedSuffixRegexp,
+                reverseRegexp,
                 requiredPrefix,
                 prefixFoldCase,
                 encodedMatchLength,
@@ -1208,6 +1230,34 @@ abstract sealed class CompiledPattern
                 false,
                 null,
                 foldedStartRun);
+    }
+
+    /// Returns the reverse program's input for `semanticProgram`, compiled from `suffixRegexp`,
+    /// whose only assertions the DFA cannot run are final-line ends, Trino's `$` or Java's `$`
+    /// and `\Z` under UNIX_LINES, and whose every match ends at one: the suffix with those ends
+    /// lowered to an optional LF and the end of text, normalized. Every match of such a program
+    /// ends at the end of its context, or one byte before a final LF, so the reverse DFA of the
+    /// lowered suffix, run from the end of a window that ends its context, rejects the window or
+    /// finds where its leftmost match starts; see [#searchFinalLineReverse]. Returns `null` for any
+    /// other program, for a Java count whose match depends on the reading direction, and where the
+    /// lowered suffix cannot be normalized within `reverseShare`. The constructor drops an input
+    /// that does not fit the reverse share by itself.
+    private static Regexp finalLineReverseRegexp(Regexp suffixRegexp, Prog semanticProgram, long reverseShare, Compiler.Dialect compilerDialect, CaseFolding caseFolding)
+    {
+        if (!semanticProgram.hasOnlyFinalLineEndDfaUnsupportedAssertions() || semanticProgram.hasDirectionalRepetition()) {
+            return null;
+        }
+        Regexp loweredRegexp = FinalLineEndLowering.lowerTerminalFinalLineEnds(suffixRegexp);
+        if (loweredRegexp == null) {
+            return null;
+        }
+        try {
+            return Simplifier.simplify(loweredRegexp, caseFolding, compilerDialect, reverseShare);
+        }
+        catch (RegexpCompileMemoryLimitException ignored) {
+            // A reverse program that cannot fit leaves the pattern on its forward program.
+            return null;
+        }
     }
 
     /// Returns the bytes of `prefix`, sharing the literal sequence's first literal when it holds
@@ -2366,12 +2416,44 @@ abstract sealed class CompiledPattern
     /// Whether `[start, end)` of `text`, at least [RequiredBytes#SHORT_WINDOW_LIMIT] bytes, lacks
     /// the exact literal every match consumes, or every one of the one-of bytes, for a pattern
     /// whose long windows are checked for them, so it holds no match. A window that holds them is
-    /// scanned only up to their first occurrence, which the engine reads too. Out of line, so the
-    /// routes that call it stay small.
+    /// scanned only up to their first occurrence, which the engine reads too. A window that ends
+    /// its context, `text`, is left to the [final-line reverse search][#searchesFinalLineReverse]
+    /// where that runs, since it rejects from the window end. Out of line, so the routes that call
+    /// it stay small.
     final boolean longWindowLacksRequiredLiteral(Slice text, int start, int end)
     {
-        RequiredBytes literal = requiredBytes;
-        return literal != null && end - start >= RequiredBytes.SHORT_WINDOW_LIMIT && literal.searchesLongWindows() && literal.indexIn(text, start, end) < 0;
+        RequiredBytes literal = longWindowRequiredLiteral();
+        return literal != null && end - start >= RequiredBytes.SHORT_WINDOW_LIMIT &&
+                !(end == text.length() && searchesFinalLineReverse()) &&
+                literal.indexIn(text, start, end) < 0;
+    }
+
+    /// Whether a window that ends its context, which [#longWindowLacksRequiredLiteral] and a
+    /// matcher's find left to the final-line reverse search, lacks the required literal or one-of
+    /// bytes once that search failed, so that the window still skips the submatch engines when it
+    /// holds no match.
+    private boolean longWindowLacksRequiredLiteralAfterFailedReverse(Slice text, int start, int end)
+    {
+        RequiredBytes literal = longWindowRequiredLiteral();
+        return literal != null && end - start >= RequiredBytes.SHORT_WINDOW_LIMIT &&
+                searchesFinalLineReverse() &&
+                literal.indexIn(text, start, end) < 0;
+    }
+
+    /// Whether the ordinary engine runs the final-line reverse search, see [#searchFinalLineReverse],
+    /// for an unanchored search whose window ends its context: the pattern's reverse program
+    /// [lowers its final-line end][#reversesFinalLineEnd], compiles, and initializes its
+    /// longest-match DFA. That search rejects a window without a match from its end, often within
+    /// a few bytes, so a long-window literal check would add only its scan; a search that fails
+    /// checks the window then. A pattern whose reverse program or DFA does not fit keeps the
+    /// check.
+    final boolean searchesFinalLineReverse()
+    {
+        if (!reversesFinalLineEnd) {
+            return false;
+        }
+        Prog reverseProgram = reverseProg();
+        return reverseProgram != null && reverseProgram.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH) != null;
     }
 
     /// The required literal, or one-of bytes, that a matcher checks the rest of a long region
@@ -4633,6 +4715,46 @@ abstract sealed class CompiledPattern
         boolean writingCallerGroups = groupOffsets != null;
         int captureCount = (mutableGroupOffsets == null) ? 0 : (mutableGroupOffsets.length / 2);
 
+        // Every match of a pattern whose reverse program lowers its final-line end ends at the
+        // context end, or one byte before a final LF, so an unanchored call over a window that ends
+        // its context first runs the reverse DFA of the lowered suffix from the window end, as an
+        // end-anchored program runs its reverse DFA alone. It rejects the window, often within a
+        // few bytes, or finds where the leftmost match starts, which a start anchor or a required
+        // prefix requires to be the window start. A boolean call needs no more, and one without a
+        // start anchor or required prefix stops at the first match start the search reaches. Group
+        // zero of a pattern that cannot consume LF ends at the window end, or, where the match
+        // starts before an LF that ends the window, at that LF, which the match cannot hold; any
+        // other group zero, and every other group, comes from the submatch engines anchored at
+        // that start. A pattern whose reverse program did not fit continues as without the route,
+        // and so does a search whose reverse DFA fails, after the long-window literal check it
+        // skipped.
+        if (reversesFinalLineEnd && prog == partialProg && end == contextEnd && (anchor == null || anchor == Anchor.UNANCHORED)) {
+            long reverse = searchFinalLineReverse(text, contextStart, contextEnd, start, end, captureCount != 0 || anchored);
+            if (reverse == Dfa.SEARCH_NO_MATCH || (anchored && reverse > 0)) {
+                return false;
+            }
+            if (reverse == Dfa.SEARCH_FAILED && longWindowLacksRequiredLiteralAfterFailedReverse(text, start, end)) {
+                return false;
+            }
+            if (reverse >= 0) {
+                if (captureCount == 0) {
+                    countFinalLineReverseAnswer(FINAL_LINE_REVERSE_BOOLEAN_MATCH);
+                    return true;
+                }
+                int reverseMatchStart = start + (int) reverse;
+                if (captureCount == 1 && !expressionAnalysis.canConsumeLineFeed()) {
+                    mutableGroupOffsets[0] = reverseMatchStart - contextStart - strippedPrefixLength;
+                    mutableGroupOffsets[1] = (reverseMatchStart < end && text.getByte(end - 1) == '\n' ? end - 1 : end) - contextStart;
+                    countFinalLineReverseAnswer(FINAL_LINE_REVERSE_GROUP_ZERO_MATCH);
+                    return true;
+                }
+                start = reverseMatchStart;
+                searchLength = end - start;
+                anchorMode = Anchor.ANCHOR_START;
+                anchored = true;
+            }
+        }
+
         // A bounded BitState search can extract all groups in one pass. For eligible windows, this
         // avoids forward and reverse DFA boundary searches followed by an anchored capture pass.
         if (anchorMode == Anchor.UNANCHORED &&
@@ -4979,6 +5101,53 @@ abstract sealed class CompiledPattern
         }
 
         return true;
+    }
+
+    /// Runs the reverse DFA of a pattern whose reverse program
+    /// [lowers its final-line end][#reversesFinalLineEnd], leftmost-longest and anchored at `end`,
+    /// which is `contextEnd`, backwards from `end`, no earlier than `start`.
+    /// With `wantMatchStart`, returns the offset from `start` of the leftmost start of a lowered
+    /// match ending at `end`, which is where the semantic program's leftmost match in
+    /// `[start, end)` starts; without it, stops at the first start it reaches and returns a
+    /// nonnegative value. Otherwise returns [Dfa#SEARCH_NO_MATCH], or [Dfa#SEARCH_FAILED] where
+    /// the pattern has no reverse program or its DFA fails.
+    private long searchFinalLineReverse(Slice text, int contextStart, int contextEnd, int start, int end, boolean wantMatchStart)
+    {
+        Prog reverseProgram = reverseProg();
+        if (reverseProgram == null) {
+            return Dfa.SEARCH_FAILED;
+        }
+        return Dfa.search(reverseProgram, text, contextStart, contextEnd, start, end, true, Prog.MatchKind.LONGEST_MATCH, wantMatchStart);
+    }
+
+    // Out of line, so the counter bookkeeping stays out of the matching method.
+    private static void countFinalLineReverseAnswer(int answer)
+    {
+        if (Dfa.COUNTS_ROUTES) {
+            FINAL_LINE_REVERSE_ANSWER_COUNTS.get()[answer]++;
+        }
+    }
+
+    /// The boolean calls on the calling thread that the final-line reverse search answered with a
+    /// match, with no other engine run; only tests call it, with the DFA's route counts on.
+    static long finalLineReverseBooleanMatchCountForDiagnostics()
+    {
+        return finalLineReverseAnswerCount(FINAL_LINE_REVERSE_BOOLEAN_MATCH);
+    }
+
+    /// The calls on the calling thread whose group zero the final-line reverse search wrote, with
+    /// no other engine run; only tests call it, with the DFA's route counts on.
+    static long finalLineReverseGroupZeroMatchCountForDiagnostics()
+    {
+        return finalLineReverseAnswerCount(FINAL_LINE_REVERSE_GROUP_ZERO_MATCH);
+    }
+
+    private static long finalLineReverseAnswerCount(int answer)
+    {
+        if (!Dfa.COUNTS_ROUTES) {
+            throw new IllegalStateException("Final-line reverse search counting is off; set -Dio.airlift.regulator.dfa.route-counts=true");
+        }
+        return FINAL_LINE_REVERSE_ANSWER_COUNTS.get()[answer];
     }
 
     /// The whole-input capture and word-run matchers of the forward program, out of line so that
@@ -5586,6 +5755,10 @@ abstract sealed class CompiledPattern
     ///   from text end for constant-time rejection of non-matching text
     /// - Two-phase DFA search: forward DFA finds match end, reverse DFA finds match start
     ///
+    /// For a pattern whose reverse program [lowers its final-line end][#reversesFinalLineEnd], the
+    /// program matches the lowered suffix, and only the final-line reverse route,
+    /// [#searchFinalLineReverse], runs it.
+    ///
     /// **Memory Budget:**
     /// Reverse program gets 1/3 of `maxMemory`, forward gets 2/3.
     /// This split matches upstream RE2::Init behavior. An inner literal search shares the reverse
@@ -5613,8 +5786,8 @@ abstract sealed class CompiledPattern
     ///
     /// Memory allocation strategy (matching upstream):
     /// - Forward program: 2/3 of maxMemory (more common, can have 2 DFAs: first-match and longest-match)
-    /// - Reverse program: 1/3 of maxMemory (less frequent, only used in two-phase search), less
-    ///   what an inner or window literal search retains
+    /// - Reverse program: 1/3 of maxMemory (less frequent), less what an inner or window literal
+    ///   search retains
     ///
     /// The program replaces the retained input it is compiled from, which fit the share by
     /// itself, so the program alone must fit the share.
@@ -5644,9 +5817,14 @@ abstract sealed class CompiledPattern
         return prog;
     }
 
+    private long reverseProgramMemory()
+    {
+        return reverseProgramMemory(maxMemory, booleanPlans);
+    }
+
     /// Returns the reverse share of `maxMemory`, less what an inner or window literal search,
     /// which already holds part of it, retains.
-    private long reverseProgramMemory()
+    private static long reverseProgramMemory(long maxMemory, BooleanPlans booleanPlans)
     {
         long reverseMemory = Math.max(1, maxMemory / 3);
         InnerLiteralSearch innerLiteralSearch = booleanPlans.innerLiteralSearch();
