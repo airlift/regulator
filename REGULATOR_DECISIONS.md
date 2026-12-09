@@ -361,9 +361,12 @@ Upstream's own never-capture test uses only unnamed groups.
 - Java's `$`, `\Z`, multiline anchors, and combining-aware word boundaries use
   frontend-specific empty-width predicates, and a scan plan checks the same
   final-terminator rule for `$` and `\Z`. In the ordinary engine, programs
-  containing `$`, `\Z`, or a multiline anchor stay off the DFA; protected DFA
-  transition loops do not contain Java-language branches. OnePass evaluates `$`
-  and `\Z`, as
+  containing `$`, `\Z`, or a multiline anchor stay off the DFA, except that
+  under `UNIX_LINES` a program whose `$` or `\Z` ends every match lowers it in
+  its reverse program, whose DFA runs the final-line reverse search that
+  [Trino Text-Dependent Assertions And Full Case Folding](#trino-text-dependent-assertions-and-full-case-folding)
+  describes; protected DFA transition loops do not contain Java-language
+  branches. OnePass evaluates `$` and `\Z`, as
   [Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)
   describes; a multiline anchor keeps a program on BitState or NFA. The word
   boundaries run on the DFA as Rust's Unicode word assertions do (see
@@ -3379,8 +3382,14 @@ as a longest-match search whose DFA alone does not fit or a find after a count
 has given up on the DFA, reads the window as it did before. Neither program is
 anchored at either end: a start-anchored search fails at the first byte that
 cannot continue, and an end-anchored one runs the reverse DFA from the end, so
-either can stop long before a scan of the whole window would. A pattern with a
-single-byte table keeps no required bytes at all.
+either can stop long before a scan of the whole window would. A pattern whose
+reverse program
+[lowers its final-line end](#trino-text-dependent-assertions-and-full-case-folding)
+keeps its required literal. When the final-line reverse search is available and
+the window ends its context, the literal check is deferred until the reverse
+search fails, since that search rejects the window from its end; every other
+window, such as a Java Unix-lines range that ends early, is still checked. A
+pattern with a single-byte table keeps no required bytes at all.
 
 The long-window scan for a second literal beside another literal route, and its
 handoff to the inner literal search, were removed: the scan rejected no
@@ -5843,13 +5852,56 @@ and other nullable expressions retain ordinary matcher iteration.
 Boolean `find` and `lookingAt` of exact terminal-literal shapes such as
 `literal$` and `\Aliteral$` compare the literal at the absolute end or
 immediately before one final LF. Other expressions with a terminal final-line
-`$` run on the semantic program. A second program that lowered the terminal
-assertion to `(?:\n)?\z` for boolean and group-zero calls was removed: most
-rows it served ran faster without it, Trino's rust-src-tools rows in about a
-fifth of their time, and its one loss was a bimodal Trino host-and-port
-extraction on Graviton, 1.23 times as long on two of three forks. No warm DFA
-search loop contains a frontend-specific branch; the Trino check runs only
-while an uncached transition is constructed.
+`$` run on the semantic program, ahead of which a reverse-only search may
+answer or narrow the call. A second forward program that lowered the terminal
+assertion to `\n?\z` for boolean and group-zero calls was removed: scan
+plans, word-run, tagged-alternation, whole-input-capture, and ordered-literal
+routes had yielded to it, and without it most rows it served ran faster,
+Trino's rust-src-tools rows in about a fifth of their time, with one loss, a
+bimodal Trino host-and-port extraction on Graviton, 1.23 times as long on two
+of three forks. Its removal also took away the reverse program those patterns
+had: with no reverse DFA, an unanchored search for `\w$` or
+`[XYZ]ABCDEFGHIJKLMNOPQRSTUVWXYZ$` ran BitState or the Pike NFA over the whole
+window, so the 2.2 candidate before this change ran rebar's medium rsc rows on
+32 KiB and 1 MiB 60 to 92 times as long as Joni and `\w$` on 1 MiB 20 to 27
+times as long, while Java's `(?d)^.*$`, one find per line, ran on OnePass at
+4.3 to 5.2 times its 2.1 time. No warm DFA search loop contains a
+frontend-specific branch; the Trino check runs only while an uncached
+transition is constructed.
+
+So only the reverse program is lowered. Where the program's only assertions
+the DFA cannot run are final-line ends, and one is the last element of every
+alternative, through captures and concatenations, with none anywhere else, the
+reverse program compiles lazily from the suffix with those ends lowered to
+`\n?\z`, in the reverse share like every reverse program; such a pattern's
+reverse program lowers its final-line end. An unanchored ordinary-engine search
+whose window ends its context first runs that program's longest-match DFA back
+from the window end, as RE2 runs an end-anchored program's reverse DFA alone. A
+semantic match ends at the context end or one byte before a final LF, exactly
+where a lowered match's `\n?` begins, so the leftmost start of a lowered match
+ending at the window end is the semantic leftmost match's start. The search
+rejects a window without a match, often within a few bytes, or finds that start,
+which a start anchor or a stripped required prefix requires to be the window
+start. A boolean call needs no more; one without a start anchor or required
+prefix stops its search at the first match start it reaches, as RE2's
+earliest-match search does. For a pattern that cannot consume LF, group zero
+ends at the window end, or at a final LF when the match starts before it, since
+the match cannot hold that LF; a pattern that can match empty qualifies, because
+a match that starts at the window end is empty there. Other group-zero calls and
+captures run the submatch engines anchored at the found start. A window that
+ends before its context end, an anchored call, a reverse program that did not
+fit, and a reverse DFA that fails all continue on the semantic program as
+before. The routes that answer ahead of the ordinary engine keep their place.
+When the final-line reverse search is available and the window ends its context,
+the [long-window required literal
+check](#required-literal-absence-on-long-windows) is deferred until the reverse
+search fails; every other window is checked as before. The cost is a second
+simplification of the lowered suffix at compile time, and captures that now run
+the reverse DFA and an anchored submatch rather than one direct BitState pass.
+With engine-call counters in place of timing, each `\w$` and rsc row went from
+up to 1,048,578 NFA steps or 65,534 literal-scan units to one reverse DFA search
+of two to four DFA reads on a no-match input, and the per-line finds of
+`(?d)^.*$` went from OnePass to the reverse DFA.
 
 Boolean OnePass execution uses a dedicated primitive loop without capture
 scratch arrays. Keeping it separate prevents mixed capture and non-capture call
@@ -5962,8 +6014,8 @@ language rule; Oniguruma
 [b77e5f3](https://github.com/kkos/oniguruma/commit/b77e5f34d3640ae46cc63b71f08aafe5362c7092)
 fixed it ([Ruby #8210](https://bugs.ruby-lang.org/issues/8210)).
 `TrinoRegexp` follows the Java semantics and has a direct regression test for
-this case. The final benchmark matrix must cover direct, short OnePass,
-allocation, and ordinary-route final-line cases.
+this case. The final benchmark matrix must cover direct, reverse-only, short
+OnePass, allocation, and ordinary-route final-line cases.
 
 ## Trino Specialized Byte Scans
 

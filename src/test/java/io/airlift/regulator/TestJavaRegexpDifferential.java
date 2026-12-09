@@ -335,6 +335,31 @@ public class TestJavaRegexpDifferential
     }
 
     @Test
+    public void testUnixLinesFinalLineEndMatchesJdk()
+    {
+        // Under UNIX_LINES, `$` and `\Z` match only at the end or before a final line feed, so a
+        // find whose window ends its context runs, from there, the reverse DFA of the pattern with
+        // them lowered to an optional line feed and the end of text. A matcher region is its
+        // matcher's context, so its finds take that route; a ranged find, which sees the input past
+        // its range, runs as without it when the range ends before the input does. Group zero comes
+        // from the reverse DFA where the pattern cannot consume a line feed, and otherwise, as
+        // every other group does, from a capture search anchored at the start it finds.
+        List<String> inputs = List.of("", "a", "\n", "a\n", "ab\n", "a b", "a\n\n", "\n\n", "a\nb", "ab\nb\n");
+        for (String pattern : List.of(
+                "(?d)\\w$",
+                "(?d)(\\w)\\Z",
+                "(?d)([ab]+)(b)?$",
+                "(?d)x*$",
+                "(?d)\\B$",
+                "(?d)^.*$",
+                "(?d)(?s:.*)$",
+                "(?d)(?:a|\\n)+\\Z")) {
+            assertThat(JavaRegexp.compile(utf8Slice(pattern)).reverseProgramSize()).as(pattern).isPositive();
+            assertEveryRegionMatchesJdk(pattern, inputs, true);
+        }
+    }
+
+    @Test
     public void testDotStarLiteralLineTerminatorsMatchJdk()
     {
         // A `.*literal.*` pattern finds on the dot-star literal matcher, whose dots stop where the

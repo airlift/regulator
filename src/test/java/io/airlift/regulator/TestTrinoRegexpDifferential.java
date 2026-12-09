@@ -218,6 +218,47 @@ public class TestTrinoRegexpDifferential
     }
 
     @Test
+    public void testTerminalFinalLineEndMatchesJoni()
+    {
+        // The only assertion of these patterns that the DFA cannot run is a `$` that ends every
+        // match, so a find runs, from the input end, the reverse DFA of the pattern with that `$`
+        // lowered to an optional line feed and the end of text. Group zero comes from it where the
+        // pattern cannot consume a line feed, and otherwise, as every other group does, from a
+        // capture search anchored at the start it finds. Each pattern matches Joni on inputs that
+        // end in no line feed, one, or two, that are empty, or that run past BitState's unanchored
+        // limit, and on views of them followed by a line feed.
+        String filler = "filler text, ".repeat(2_600);
+        List<String> bodies = List.of("", "a", "ab1", "foo bar", "x", filler + "ab1", filler + "foobar");
+        List<String> ends = List.of("", "\n", "\n\n", "!", "!\n");
+        List<Slice> sources = new ArrayList<>();
+        for (String body : bodies) {
+            for (String end : ends) {
+                Slice source = utf8Slice(body + end);
+                sources.add(source);
+                sources.add(utf8Slice(body + end + "\n").slice(0, source.length()));
+            }
+        }
+        for (String pattern : List.of(
+                "\\w$",
+                "(\\w)$",
+                "([a-z]+)(\\d)?$",
+                "x*$",
+                "\\B$",
+                "\\b$",
+                "^.*$",
+                "(?i)^ab\\d*$",
+                "(?s:.*)$",
+                "(?:a|\\n)+$",
+                "(?:foo|bar)+$",
+                "(a)$|(b\\d)$")) {
+            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(pattern));
+            assertThat(regexp.re2().reverseProgramSize()).as(pattern).isPositive();
+            Regex oracle = joniPattern(pattern);
+            verifyOperations(pattern, regexp, source -> joniMatches(oracle, source), sources);
+        }
+    }
+
+    @Test
     public void testFoldedRunBehindVariableLeadMatchesJoni()
     {
         // Full case folding matches the long s, the Kelvin sign, and the characters that fold to

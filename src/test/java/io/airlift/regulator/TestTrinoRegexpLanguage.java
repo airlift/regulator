@@ -298,16 +298,66 @@ public class TestTrinoRegexpLanguage
     }
 
     @Test
-    public void testTerminalFinalLineDollarContains()
+    public void testTerminalFinalLineDollarRunsReverseDfa()
     {
-        // Trino's `$` matches before a final line feed: `[a-z]+$` finds no letters before the line
-        // feed that ends 32,767 digits, and finds those of the other row.
-        TrinoRegexp pattern = TrinoRegexp.compile(utf8Slice("[a-z]+$"));
-        byte[] absentBytes = new byte[32_768];
-        Arrays.fill(absentBytes, (byte) '1');
-        absentBytes[absentBytes.length - 1] = '\n';
-        assertThat(pattern.contains(wrappedBuffer(absentBytes))).isFalse();
-        assertThat(pattern.contains(utf8Slice("123abc\n"))).isTrue();
+        // Every match of these patterns ends at the input end or before a final line feed, so a
+        // find runs, from the input end, the reverse DFA of the pattern with its `$` lowered to an
+        // optional line feed and the end of text. Over 32 KiB of text it rejects an input that
+        // ends in no match and finds the match that ends one, before a line feed or not, and
+        // answers a boolean call or writes group zero alone: the NFA, BitState, and OnePass,
+        // which would read the whole input, never run. Only the class run of the last pattern
+        // reaches back past its literal, to the input start.
+        String filler = "the quick brown fox jumps over the lazy dog, ".repeat(745);
+        List<FinalLineMatch> rows = List.of(
+                new FinalLineMatch("\\w$", "x", filler.length()),
+                new FinalLineMatch("A[AB]B[BC]C[CD]D[DE]E[EF]F[FG]G[GH]H[HI]I[IJ]J$", "AABCCCDEEEFGGHHHIJJ", filler.length()),
+                new FinalLineMatch("[XYZ]ABCDEFGHIJKLMNOPQRSTUVWXYZ$", "XABCDEFGHIJKLMNOPQRSTUVWXYZ", filler.length()),
+                new FinalLineMatch("[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ$", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0));
+        for (FinalLineMatch row : rows) {
+            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(row.pattern()));
+            TrinoCompiledPattern pattern = regexp.re2();
+            MatchBoundary match = new MatchBoundary(row.start(), filler.length() + row.match().length());
+            Map<String, List<MatchBoundary>> expectedByText = Map.of(
+                    filler + "!", List.of(),
+                    filler + "!\n", List.of(),
+                    filler + row.match(), List.of(match),
+                    filler + row.match() + "\n", List.of(match));
+            for (Map.Entry<String, List<MatchBoundary>> expected : expectedByText.entrySet()) {
+                Slice input = utf8Slice(expected.getKey());
+                String description = "%s ending %s".formatted(row.pattern(), expected.getKey().substring(filler.length()).replace("\n", "\\n"));
+                long booleanMatches = CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics();
+                assertThat(regexp.contains(input)).as(description).isEqualTo(!expected.getValue().isEmpty());
+                assertThat(CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics() - booleanMatches).as(description).isEqualTo(expected.getValue().size());
+                RegexpMatcher matcher = pattern.matcher(input, 0);
+                long groupZeroMatches = CompiledPattern.finalLineReverseGroupZeroMatchCountForDiagnostics();
+                assertThat(matchBoundaries(matcher)).as(description).isEqualTo(expected.getValue());
+                assertThat(CompiledPattern.finalLineReverseGroupZeroMatchCountForDiagnostics() - groupZeroMatches).as(description).isEqualTo(expected.getValue().size());
+                assertThat(matcher.nfaWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+                assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+                assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+            }
+            assertThat(pattern.reverseProgramIfComputedForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH)).as(row.pattern()).isNotNull();
+        }
+    }
+
+    @Test
+    public void testTerminalFinalLineDollarContainsStopsAtFirstMatchStart()
+    {
+        // A boolean find needs no match start, so the reverse search stops at the first start it
+        // reaches, just before the literal. A search for the leftmost start reaches the matching
+        // state of the class run and scans it back to the input start.
+        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ$"));
+        Slice input = utf8Slice("the quick brown fox jumps over the lazy dog, ".repeat(745) + "ABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
+        long booleanMatches = CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics();
+        assertThat(regexp.contains(input)).isTrue();
+        assertThat(CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics() - booleanMatches).isEqualTo(1);
+        Dfa.DfaInstance reverse = regexp.re2().reverseProgramIfComputedForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        assertThat(reverse.matchingSelfLoopScanCount()).isZero();
+
+        RegexpMatcher matcher = regexp.re2().matcher(input, 0);
+        assertThat(matcher.find()).isTrue();
+        assertThat(matcher.start()).isZero();
+        assertThat(reverse.matchingSelfLoopScanCount()).isPositive();
     }
 
     @Test
@@ -1157,7 +1207,12 @@ public class TestTrinoRegexpLanguage
         TrinoCompiledPattern finalLine = TrinoRegexp.compile(utf8Slice("a$")).re2();
         assertThat(finalLine.forwardProgramForDiagnostics().hasTextDependentAssertions()).isTrue();
         assertThat(finalLine.forwardProgramForDiagnostics().isOnePass()).isTrue();
-        assertThat(finalLine.reverseProgramSize()).isEqualTo(-1);
+        // The reverse program of a terminal final-line end lowers it to an optional line feed and
+        // the end of text, which the DFA runs; one the lowering cannot remove leaves the pattern
+        // none.
+        assertThat(finalLine.reverseProgramSize()).isGreaterThan(0);
+        assertThat(finalLine.reverseProgramIfComputedForDiagnostics().hasTextDependentAssertions()).isFalse();
+        assertThat(TrinoRegexp.compile(utf8Slice("a$\\n")).re2().reverseProgramSize()).isEqualTo(-1);
 
         TrinoCompiledPattern fullFold = TrinoRegexp.compile(utf8Slice("(?i)ss")).re2();
         assertThat(fullFold.forwardProgramForDiagnostics().hasFullCaseFoldForDiagnostics()).isTrue();
@@ -1710,4 +1765,6 @@ public class TestTrinoRegexpLanguage
     private record MatchCase(String pattern, String input, boolean expected) {}
 
     private record MatchBoundary(int start, int end) {}
+
+    private record FinalLineMatch(String pattern, String match, int start) {}
 }

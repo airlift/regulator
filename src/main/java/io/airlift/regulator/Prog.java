@@ -63,6 +63,8 @@ final class Prog
     // The results of walkByteOffset other than an instruction count.
     private static final int BYTE_OFFSET_ASSERTION = -1;
     private static final int BYTE_OFFSET_MATCH = -2;
+    // The text-dependent assertions the DFA runs; see hasDfaUnsupportedAssertions.
+    private static final int DFA_SUPPORTED_ASSERTIONS = EmptyOp.EMPTY_TRINO_BEGIN_LINE | EmptyOp.EMPTY_TRINO_END_LINE | EmptyOp.RUST_ASSERTIONS | EmptyOp.JAVA_TRINO_WORD_BOUNDARIES;
     // Bounds the work of the start literal filter's path walk, before paths merge into groups.
     private static final int MAXIMUM_START_POSITION_PATHS = 128;
     // The literal search needs at least two bytes; a one-byte literal keeps ordinary matching.
@@ -778,8 +780,14 @@ final class Prog
 
     public boolean hasDfaUnsupportedAssertions()
     {
-        int dfaSupported = EmptyOp.EMPTY_TRINO_BEGIN_LINE | EmptyOp.EMPTY_TRINO_END_LINE | EmptyOp.RUST_ASSERTIONS | EmptyOp.JAVA_TRINO_WORD_BOUNDARIES;
-        return (textDependentAssertions & ~dfaSupported) != 0;
+        return (textDependentAssertions & ~DFA_SUPPORTED_ASSERTIONS) != 0;
+    }
+
+    /// Returns whether the only assertions of this program that the DFA cannot run are final-line
+    /// ends: Trino's `$`, or Java's `$` and `\Z` under UNIX_LINES.
+    public boolean hasOnlyFinalLineEndDfaUnsupportedAssertions()
+    {
+        return (textDependentAssertions & ~DFA_SUPPORTED_ASSERTIONS) == EmptyOp.EMPTY_END_TEXT_OR_FINAL_NEWLINE;
     }
 
     /// Returns whether this program has a word assertion that decodes the text, a Rust Unicode

@@ -321,6 +321,58 @@ public class TestJavaRegexp
         assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
     }
 
+    @Test
+    public void testUnixLinesFinalLineEndRunsReverseDfa()
+    {
+        // Under UNIX_LINES, `$` and `\Z` match only at the end or before a final line feed, so a
+        // find runs, from the input end, the reverse DFA of the pattern with them lowered to an
+        // optional line feed and the end of text. Over 32 KiB of text it rejects an input that
+        // ends in no match and finds the match that ends one, as the JDK does, and group zero
+        // comes from it alone: the NFA, BitState, and OnePass never run.
+        String filler = "the quick brown fox jumps over the lazy dog, ".repeat(745);
+        for (String pattern : List.of("(?d)\\w$", "(?d)\\w\\Z", "(?d)[XYZ]ABCDEFGHIJKLMNOPQRSTUVWXYZ$")) {
+            JavaRegexp regexp = JavaRegexp.compile(utf8Slice(pattern));
+            Pattern jdk = Pattern.compile(pattern);
+            for (String end : List.of("!", "!\n", "XABCDEFGHIJKLMNOPQRSTUVWXYZ", "XABCDEFGHIJKLMNOPQRSTUVWXYZ\n")) {
+                String description = "%s ending %s".formatted(pattern, end.replace("\n", "\\n"));
+                Slice input = utf8Slice(filler + end);
+                Matcher expected = jdk.matcher(filler + end);
+                boolean found = expected.find();
+                assertThat(regexp.find(input)).as(description).isEqualTo(found);
+                RegexpMatcher matcher = regexp.matcher(input, 0);
+                assertThat(matcher.find()).as(description).isEqualTo(found);
+                if (found) {
+                    assertThat(matcher.start()).as(description).isEqualTo(expected.start());
+                    assertThat(matcher.end()).as(description).isEqualTo(expected.end());
+                    assertThat(matcher.find()).as(description).isEqualTo(expected.find());
+                }
+                assertThat(matcher.nfaWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+                assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+                assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).as(description).isFalse();
+            }
+            assertThat(regexp.reverseProgramIfComputedForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH)).as(pattern).isNotNull();
+        }
+
+        // The whole-line pattern of a grep, whose lines have no line feed, is anchored at both
+        // ends, so the reverse DFA reads the line back to its start and finds it whole, which
+        // answers a boolean call and writes group zero alone.
+        JavaRegexp wholeLine = JavaRegexp.compile(utf8Slice("(?d)^.*$"));
+        for (String line : List.of("", "fn main() {", "    let answer = 42;", "}")) {
+            Slice input = utf8Slice(line);
+            long booleanMatches = CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics();
+            assertThat(wholeLine.find(input)).as(line).isTrue();
+            assertThat(CompiledPattern.finalLineReverseBooleanMatchCountForDiagnostics() - booleanMatches).as(line).isEqualTo(1);
+            RegexpMatcher matcher = wholeLine.matcher(input, 0);
+            long groupZeroMatches = CompiledPattern.finalLineReverseGroupZeroMatchCountForDiagnostics();
+            assertThat(matcher.find()).as(line).isTrue();
+            assertThat(CompiledPattern.finalLineReverseGroupZeroMatchCountForDiagnostics() - groupZeroMatches).as(line).isEqualTo(1);
+            assertThat(matcher.start()).as(line).isZero();
+            assertThat(matcher.end()).as(line).isEqualTo(input.length());
+            assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).as(line).isFalse();
+        }
+        assertThat(wholeLine.reverseProgramIfComputedForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH)).isNotNull();
+    }
+
     // Finds every match in `text`, with each # read as 0xD0, a Cyrillic lead with no character
     // after it, which Java reads as one character that is not a word character, as the JDK reads #.
     private static void assertQuitStreaks(JavaRegexp pattern, String text, List<Integer> expectedStreaks)
