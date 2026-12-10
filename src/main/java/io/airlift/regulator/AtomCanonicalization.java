@@ -38,11 +38,13 @@ import static java.util.Objects.requireNonNull;
 ///
 /// Every UTF-8 atom is valid UTF-8 ([#checkAtom(Slice)]), because [Prefilter] gives no atom to a
 /// rune that is no character of the text. A surrogate code point, which an RE2 pattern can name,
-/// is one: it is no Unicode scalar value.
+/// is one: it is no Unicode scalar value. A byte above 0x7F that a pattern matches as a raw byte,
+/// such as a Rust `(?-u:\xFF)`, is another.
 @SuppressWarnings("ImmutableEnumChecker")
 enum AtomCanonicalization
 {
-    /// RE2's simple case folding over UTF-8: each code point becomes its simple fold.
+    /// RE2's simple case folding over UTF-8: each code point becomes its simple fold. Rust patterns
+    /// fold with it too, in both the crate's string and byte modes.
     RE2_UTF8(CaseFolding.RE2),
     /// Java's case classes over UTF-8: each code point becomes
     /// `toLowerCase(toUpperCase(codePoint))`, the fold its whole case class shares. Java's
@@ -59,6 +61,12 @@ enum AtomCanonicalization
     AtomCanonicalization(CaseFolding caseFolding)
     {
         this.caseFolding = caseFolding;
+    }
+
+    /// Returns whether this rule reads atoms and text as UTF-8, rather than one byte per character.
+    boolean readsUtf8()
+    {
+        return caseFolding != null;
     }
 
     /// Throws [IllegalStateException] when `atom` is not valid UTF-8 under a UTF-8 rule. The atom

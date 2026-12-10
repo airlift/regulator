@@ -1537,4 +1537,4 @@ With `setGenerateBytecode(true)`:
 | [Literal search kernel](#literal-search-kernel) for a literal of 2 to 64 bytes | yields | yields | yields | fits | always |
 | Matcher rules | longest match turns off the cursors; opt-in empty-match filters (`EmptyMatchFilterRe2`) | a region starting on the LF of a CR LF may run the Pike NFA ([Matcher iteration](#matcher-iteration)) | outside bytes mode, empty matches that split a character are skipped and ranged calls check character boundaries ([Decision flow](#decision-flow-per-operation)) | span classes and a deferred capture matcher | — |
 | Operations | `find`, `matches`, `lookingAt`, captures, `count`, `forEachMatch`, matcher, `replaceFirst`, `replaceAll`, `extract` | RE2's without `replaceFirst`, `replaceAll`, and `extract` | RE2's without `replaceFirst`, `replaceAll`, and `extract` | `contains`, `count`, `forEachMatch`, `position`, `extract`, `extractAll`, `split`, `replace`, matcher | `matches` |
-| Multi-pattern | `Re2Set`, `FilteredRe2` | `FilteredJavaRegexp` | — | — | — |
+| Multi-pattern | `Re2Set`, `FilteredRe2` | `FilteredJavaRegexp` | `FilteredRustRegexp` | — | — |

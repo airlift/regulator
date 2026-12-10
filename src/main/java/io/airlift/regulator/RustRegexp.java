@@ -359,14 +359,28 @@ public sealed class RustRegexp
         requireNonNull(pattern, "pattern is null");
         requireNonNull(options, "options is null");
         Slice patternCopy = pattern.copy();
-        CompileInputs inputs = new CompileInputs(patternCopy, options.syntaxFlags(), options.nestLimit(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        ParseResult parsed = RustRegexpParser.parse(patternCopy, inputs.syntaxFlags(), inputs.nestLimit());
+        int syntaxFlags = options.syntaxFlags();
+        return compileParsed(patternCopy, RustRegexpParser.parse(patternCopy, syntaxFlags, options.nestLimit()), syntaxFlags, options, scanPlanMode);
+    }
+
+    /// Compiles `parsed`, the parse of `pattern` under `syntaxFlags` and the nest limit of
+    /// `options`, as [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not keep
+    /// its parse tree, so FilteredRustRegexp parses the pattern itself and builds its prefilter
+    /// from the tree. The caller passes a private snapshot that it never mutates.
+    static RustRegexp compileParsed(Slice pattern, ParseResult parsed, int syntaxFlags, Options options)
+    {
+        return compileParsed(pattern, parsed, syntaxFlags, options, ScanPlanMode.DEFAULT);
+    }
+
+    private static RustRegexp compileParsed(Slice pattern, ParseResult parsed, int syntaxFlags, Options options, ScanPlanMode scanPlanMode)
+    {
+        CompileInputs inputs = new CompileInputs(pattern, syntaxFlags, options.nestLimit(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         int compileFlags = options.compileFlags();
         // Byte mode keeps its scan plan. A plan never matches empty, so byte mode's one-byte advance
         // past an empty match never applies, and the analysis declines every byte construct that
         // can match a byte above 0x7F: byte classes and literals by their Latin-1 node flag, and
         // the any-byte dot, which has no such flag, by its kind.
-        RustRegexp compiled = create(analyzeParsed(patternCopy, parsed, compileFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.RUST, scanPlanMode), inputs);
+        RustRegexp compiled = create(analyzeParsed(pattern, parsed, compileFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.RUST, scanPlanMode), inputs);
         if (inputs.generateBytecode()) {
             RustRegexp generated = CompiledScanRustRegexp.create(compiled);
             if (generated != null) {
@@ -404,6 +418,12 @@ public sealed class RustRegexp
     public final int hashCode()
     {
         return hash;
+    }
+
+    /// The byte distribution this pattern was compiled with, which other patterns may share.
+    ByteFrequencies byteFrequencies()
+    {
+        return compileInputs.byteFrequencies();
     }
 
     @Override

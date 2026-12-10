@@ -213,7 +213,8 @@ RE2 patterns and UTF-8 `FilteredRe2` canonicalization fold with Unicode 18.0
 simple case folding (`CaseFolding.txt` statuses C and S). This is the rule of
 upstream RE2's generated tables, so upstream tests that expect it, such as
 `(?i)i` not matching dotted capital `İ` or dotless small `ı`, apply unchanged.
-Rust patterns fold with the same rule, which is the regex crate's.
+Rust patterns and `FilteredRustRegexp` canonicalization fold with the same
+rule, which is the regex crate's.
 
 Pinned upstream's tables are Unicode 15.1 data. From 15.1 to 18.0, simple case
 folding only gained folds for characters added after 15.1. Most form new
@@ -5090,12 +5091,20 @@ matches. The difference also reaches the atoms: on the uap-core rules, Java's
 `\s` gives four rules one more atom each, 947 browser atoms and 373 OS atoms
 against RE2's 945 and 371.
 
+Rust's Unicode `\d` and `\s` hold more than ten code points, so they place no
+constraint on the prefilter, where RE2's ASCII classes give one atom for each
+member: the rule `(Python/3\.\d{1,3} aiohttp)/…` requires ` aiohttp` with, from
+RE2, one of `python/3.0` through `python/3.9`, and from Rust, `python/3.`. The
+Rust collection has 898 browser atoms and 305 OS atoms.
+
 Each collection canonicalizes atoms and text with its language's case folding:
 
 - A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
   `FilteredRe2` lowercases ASCII letters only.
 - `FilteredJavaRegexp` uses Java's case classes,
   `toLowerCase(toUpperCase(codePoint))`.
+- `FilteredRustRegexp` uses RE2's simple case folding, which Rust patterns fold
+  with in both the string and byte modes.
 
 Any rule that maps atoms and text one code point at a time and folds ASCII
 letters keeps every matching pattern a candidate. A parse spells out a
@@ -5106,6 +5115,28 @@ folding maps each case class to one code point, so a case-insensitive character
 gives one atom. Java's case class of i holds dotted capital I and dotless small
 i, which RE2's folding keeps apart, so Java's `(?iu)fix` has the single atom
 `fix`, where RE2's folding would give `fix`, `fİx`, and `fıx`.
+
+A Rust byte-mode pattern can match raw bytes: without Unicode mode, a `\xNN`
+escape above `\x7F` and a class holding such a byte match single bytes, which
+need not be UTF-8. The collection still canonicalizes text as UTF-8, where such
+a byte is not a character of its own: `(?-u:\xC3\x89)` matches the two bytes of
+`É`, which canonicalize to `é`, and a lone `\x89` stays as it is. So under a
+UTF-8 rule, each byte above 0x7F of such a literal gives no atom and places no
+constraint on the prefilter, as a surrogate does
+([Prefilter Atoms](#prefilter-atoms)), and the literal requires the ASCII runs
+between them, as the AND of their atoms; a byte class holding a byte above 0x7F
+places no constraint either. `(?-u:\xC3\x89)xyz` has the single atom `xyz`.
+This never drops a matching pattern, because an ASCII byte in text is always
+that character, which canonicalizes as the atom's byte does. Building the raw
+bytes' atom from the Latin-1 characters they name, as a Latin-1 rule does, would
+give an atom that matching UTF-8 text need not contain. A Unicode-mode character
+in a byte-mode pattern matches its UTF-8 bytes, and the canonicalization decodes
+them as that character, since it starts a new character at every byte that is
+not a continuation byte, so the character gives its canonical atom, as in string
+mode. Inside a literal string with a raw byte, the parser keeps a character as
+its bytes, so it gives no atom there. The two modes fold alike, so one
+collection holds patterns of both. Every atom of a UTF-8 rule is valid UTF-8,
+which the build checks.
 
 ## Match-Every-Byte Shortcut
 
