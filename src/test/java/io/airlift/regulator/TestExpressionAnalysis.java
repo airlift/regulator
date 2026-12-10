@@ -406,7 +406,7 @@ public class TestExpressionAnalysis
         assertThat(sequence.literalCount()).isEqualTo(3);
 
         List<Slice> atoms = new ArrayList<>();
-        collectAtoms(Prefilter.fromRegexp(RegexpParser.parse(pattern, Regexp.LIKE_PERL).regexp()), atoms);
+        collectAtoms(Prefilter.fromParsed(RegexpParser.parse(pattern, Regexp.LIKE_PERL), Compiler.Dialect.RE2, AtomCanonicalization.RE2_UTF8, Re2.Options.DEFAULT_MAX_MEMORY), atoms);
         assertThat(atoms).containsExactlyInAnyOrder(utf8Slice("foo"), utf8Slice("bar"), utf8Slice("baz"));
         for (int literalIndex = 0; literalIndex < sequence.literalCount(); literalIndex++) {
             assertThat(atoms).contains(sequence.literal(literalIndex));

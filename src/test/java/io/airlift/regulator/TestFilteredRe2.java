@@ -1104,7 +1104,7 @@ public class TestFilteredRe2
                     Slice slice = utf8(randomPrefilterPattern(random, words, atomOnly));
                     builder.add(slice, Re2.Options.defaults());
                     ParseResult parsed = RegexpParser.parse(slice, Re2.Options.defaults().parseFlags());
-                    prefilters.add(Prefilter.fromRegexp(parsed.regexp()));
+                    prefilters.add(Prefilter.fromParsed(parsed, Compiler.Dialect.RE2, AtomCanonicalization.RE2_UTF8, Re2.Options.DEFAULT_MAX_MEMORY));
                 }
                 FilteredRe2 filtered = builder.build();
                 List<Slice> atoms = filtered.atoms();

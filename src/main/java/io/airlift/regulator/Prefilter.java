@@ -96,16 +96,26 @@ final class Prefilter
         return !children.isEmpty();
     }
 
-    /// Returns the prefilter of an RE2 pattern from `parsed`, the tree it was compiled from.
-    /// Upstream's FromRE2 reads that tree from the compiled pattern, which here does not keep it.
-    /// A surrogate code point, which an RE2 pattern can name, is no Unicode scalar value, so it
-    /// gives no atom.
-    static Prefilter fromRegexp(Regexp parsed)
+    /// Returns the prefilter of a pattern from `parsed`, the parse it was compiled from, or null
+    /// when the pattern is too large to filter. Upstream's FromRE2 reads the parse tree from the
+    /// compiled pattern, which here does not keep it. The tree is simplified with the parse's case
+    /// folding in `dialect`, as the compiler simplifies it, and each literal rune becomes atom
+    /// bytes under `canonicalization`, the rule the collection applies to the searched text. A
+    /// rune that is no character of the text gives no atom ([#givesNoAtom]). Simplification
+    /// expands counted repetition into copies, so it is bounded by `maxMemory`, the pattern's
+    /// compile budget: the compiler can hold a huge count of a class compactly, but its expansion
+    /// need not fit, and such a pattern stays unfiltered, as does one whose walk takes too many
+    /// visits.
+    static Prefilter fromParsed(ParseResult parsed, Compiler.Dialect dialect, AtomCanonicalization canonicalization, long maxMemory)
     {
-        // Only RE2 patterns build prefilters, so atoms fold with RE2's rule, the rule
-        // FilteredRe2.canonicalizeText applies to the searched text.
-        Regexp regexp = Simplifier.simplify(parsed, CaseFolding.RE2);
-        Info info = buildInfo(regexp);
+        Regexp regexp;
+        try {
+            regexp = Simplifier.simplify(parsed.regexp(), parsed.caseFolding(), dialect, maxMemory);
+        }
+        catch (RegexpCompileMemoryLimitException _) {
+            return null;
+        }
+        Info info = buildInfo(regexp, canonicalization);
         if (info == null) {
             return null;
         }
@@ -221,9 +231,9 @@ final class Prefilter
     /// node counts once per reference to it. The walk keeps its nesting on the heap, because
     /// deep group nesting and expanded repetition chains leave simplified regexps thousands of
     /// levels deep.
-    private static Info buildInfo(Regexp regexp)
+    private static Info buildInfo(Regexp regexp, AtomCanonicalization canonicalization)
     {
-        InfoWalker walker = new InfoWalker((regexp.parseFlags() & Regexp.LATIN1) != 0);
+        InfoWalker walker = new InfoWalker(canonicalization);
         Info info = walker.walkExponential(regexp, null, MAX_VISITS);
         if (walker.stoppedEarly) {
             return null;
@@ -236,12 +246,12 @@ final class Prefilter
     {
         private static final PreVisitResult<Info> CONTINUE = new PreVisitResult<>(null, false);
 
-        private final boolean latin1;
+        private final AtomCanonicalization canonicalization;
         private boolean stoppedEarly;
 
-        private InfoWalker(boolean latin1)
+        private InfoWalker(AtomCanonicalization canonicalization)
         {
-            this.latin1 = latin1;
+            this.canonicalization = canonicalization;
         }
 
         @Override
@@ -256,15 +266,15 @@ final class Prefilter
             return switch (regexp.op()) {
                 case NO_MATCH -> Info.noMatch();
                 case EMPTY_MATCH, BEGIN_LINE, END_LINE, BEGIN_TEXT, END_TEXT, WORD_BOUNDARY, NO_WORD_BOUNDARY -> Info.emptyString();
-                case LITERAL -> literalRuns(new int[] {regexp.rune()}, latin1);
-                case LITERAL_STRING -> literalRuns(regexp.runes(), latin1);
+                case LITERAL -> literalRuns(new int[] {regexp.rune()}, canonicalization);
+                case LITERAL_STRING -> literalRuns(regexp.runes(), canonicalization);
                 case CONCAT -> concat(childInfos);
                 case ALTERNATE -> alternate(childInfos);
                 case STAR -> Info.star(childInfos.getFirst());
                 case QUEST -> Info.quest(childInfos.getFirst());
                 case PLUS -> Info.plus(childInfos.getFirst());
                 case ANY_CHAR, ANY_BYTE -> Info.anyMatch();
-                case CHAR_CLASS -> Info.characterClass(regexp.charClass(), latin1);
+                case CHAR_CLASS -> Info.characterClass(regexp.charClass(), canonicalization);
                 case CAPTURE -> childInfos.getFirst();
                 case REPEAT, HAVE_MATCH -> Info.anyMatch();
             };
@@ -281,24 +291,24 @@ final class Prefilter
     /// Returns the guard information of a literal string. A rune that gives no atom
     /// ([#givesNoAtom(int)]) places no constraint on the prefilter, and the string requires each
     /// run of the other runes, as the AND of their atoms.
-    private static Info literalRuns(int[] runes, boolean latin1)
+    private static Info literalRuns(int[] runes, AtomCanonicalization canonicalization)
     {
         List<Info> pieces = new ArrayList<>();
         int runStart = 0;
         for (int index = 0; index < runes.length; index++) {
             if (givesNoAtom(runes[index])) {
                 if (index > runStart) {
-                    pieces.add(literalString(Arrays.copyOfRange(runes, runStart, index), latin1));
+                    pieces.add(literalString(Arrays.copyOfRange(runes, runStart, index), canonicalization));
                 }
                 pieces.add(Info.anyMatch());
                 runStart = index + 1;
             }
         }
         if (pieces.isEmpty()) {
-            return literalString(runes, latin1);
+            return literalString(runes, canonicalization);
         }
         if (runStart < runes.length) {
-            pieces.add(literalString(Arrays.copyOfRange(runes, runStart, runes.length), latin1));
+            pieces.add(literalString(Arrays.copyOfRange(runes, runStart, runes.length), canonicalization));
         }
         return concat(pieces);
     }
@@ -310,7 +320,7 @@ final class Prefilter
         return rune >= Character.MIN_SURROGATE && rune <= Character.MAX_SURROGATE;
     }
 
-    private static Info literalString(int[] runes, boolean latin1)
+    private static Info literalString(int[] runes, AtomCanonicalization canonicalization)
     {
         if (runes.length == 0) {
             return Info.noMatch();
@@ -319,7 +329,7 @@ final class Prefilter
         // Each rune yields one canonical string, so upstream's rune-by-rune concatenation yields
         // one string. It is built at once rather than by repeated concatenation, which copies the
         // whole string at each rune.
-        return Info.exactString(runesToSlice(runes, latin1));
+        return Info.exactString(canonicalization.atom(runes));
     }
 
     private static Info concat(List<Info> childInfos)
@@ -367,33 +377,6 @@ final class Prefilter
         result.setBytes(0, left);
         result.setBytes(left.length(), right);
         return result;
-    }
-
-    private static Slice runeToSlice(int rune, boolean latin1)
-    {
-        return runesToSlice(new int[] {rune}, latin1);
-    }
-
-    private static Slice runesToSlice(int[] runes, boolean latin1)
-    {
-        if (latin1) {
-            byte[] bytes = new byte[runes.length];
-            for (int runeIndex = 0; runeIndex < runes.length; runeIndex++) {
-                bytes[runeIndex] = (byte) FilteredRe2.canonicalizeLatin1Byte(runes[runeIndex]);
-            }
-            return Slices.wrappedBuffer(bytes);
-        }
-        // Atoms apply only the simple fold; multi-character folds are not canonicalized.
-        int length = 0;
-        for (int rune : runes) {
-            length += Utf8.encodedLength(FilteredRe2.canonicalizeUnicodeCodePoint(rune));
-        }
-        byte[] bytes = new byte[length];
-        int offset = 0;
-        for (int rune : runes) {
-            offset = Utf8.encode(bytes, offset, FilteredRe2.canonicalizeUnicodeCodePoint(rune));
-        }
-        return Slices.wrappedBuffer(bytes);
     }
 
     private static NavigableSet<Slice> newStringSet()
@@ -517,7 +500,7 @@ final class Prefilter
 
         // A class of more than 10 runes, or one holding a rune that gives no atom, places no
         // constraint on the prefilter.
-        private static Info characterClass(CharClass characterClass, boolean latin1)
+        private static Info characterClass(CharClass characterClass, AtomCanonicalization canonicalization)
         {
             if (characterClass.runeCount() > 10) {
                 return anyMatch();
@@ -529,7 +512,7 @@ final class Prefilter
                     if (givesNoAtom(rune)) {
                         return anyMatch();
                     }
-                    result.exact.add(runeToSlice(rune, latin1));
+                    result.exact.add(canonicalization.atom(new int[] {rune}));
                 }
             }
             result.isExact = true;

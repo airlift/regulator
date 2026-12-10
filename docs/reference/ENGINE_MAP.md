@@ -315,12 +315,16 @@ many-match DFA gets what the program leaves and must initialize with room for
 what a cache reset restores (`Prog.markManyMatchResetReserveRequired`), or the
 build throws. An empty set builds no program.
 
-`FilteredRe2.Builder.add` compiles each pattern as its own `Re2` with its own
-budget and builds its prefilter (`Prefilter.fromRegexp`). `build` compiles the
+A filtered collection's builder parses each pattern it adds with its language's
+parser, compiles the pattern from that parse with its own budget, and builds the
+pattern's prefilter from the same parse (`Prefilter.fromParsed`). Each
+pattern's compile budget also bounds its prefilter's expansion; a pattern past
+it is left unfiltered and considered for every text. `build`, through the
+collection's core (`FilteredPatterns.Builder.build`), compiles the
 `PrefilterTree`, which keeps atoms of at least the minimum atom length (3 by
 default), and builds the atom search: an `Re2Set` in `FIND` mode over the quoted
-atoms, with its own budget (`FilteredRe2.Builder.setAtomSearchMaxMemory`, 24 MiB
-by default), built by `Re2Set.Builder.buildFallingBackToNfa`. That compiles the
+atoms, with its own budget (the builder's `setAtomSearchMaxMemory`, 24 MiB by
+default), built by `Re2Set.Builder.buildFallingBackToNfa`. That compiles the
 set program once, as `build` does, and if the program fits the budget but its
 many-match DFA does not, keeps the program alone, with no many-match DFA, within
 the same budget, as an NFA-only atom search. The program charge covers the NFA
@@ -328,8 +332,8 @@ tables, which it builds during compilation rather than at the first search, and
 the set records the budget its DFA needs. If the program does not fit the
 budget, or exceeds the compiler's instruction limit, the collection builds
 without an atom search. Either way, the collection keeps the required budget the
-set build reported, for `FilteredRe2.atomSearchRequiredMaxMemoryBytes` and,
-without an atom search, for its exception.
+set build reported, for `atomSearchRequiredMaxMemoryBytes` and, without an atom
+search, for its exception.
 
 ## Decision flow per operation
 

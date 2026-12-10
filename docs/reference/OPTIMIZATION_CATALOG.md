@@ -2610,7 +2610,7 @@ change is described.
 | NFA thread arena, sparse queues, and shortcuts | [O-NFA-001] through [O-NFA-011] | `Nfa.NfaImpl`, `SparseSet.clear`, `SparseIntArray.clear` |
 | Next set bit in a 256-bit set | [O-PROG-010] | `Bitmap256.findNextSetBit` |
 | Pattern sets as one many-match program | [O-RE2-017] | `Re2Set.Builder`, `Re2Set.matchingPatternIds`, `Re2Set.matchesAny` |
-| Prefilter atoms, prefilter tree, and filtered matching; the tree is walked as [Prefilter tree walked from the matched atoms](#prefilter-tree-walked-from-the-matched-atoms) describes | [O-RE2-018] | `Prefilter.fromRegexp`, `FilteredRe2` |
+| Prefilter atoms, prefilter tree, and filtered matching; the tree is walked as [Prefilter tree walked from the matched atoms](#prefilter-tree-walked-from-the-matched-atoms) describes | [O-RE2-018] | `Prefilter.fromParsed`, `FilteredPatterns`, `FilteredRe2` |
 
 [#1]: https://github.com/airlift/regulator/pull/1
 [#6]: https://github.com/airlift/regulator/pull/6
