@@ -393,6 +393,30 @@ public class TestFilteredRe2
         assertOneCallMatches(filtered, Slices.wrappedBuffer(new byte[] {(byte) 0xDE, (byte) 0xAD, 'q', (byte) 0xBE, (byte) 0xEF}));
     }
 
+    // RE2 can name a surrogate in a literal or a class, which has no canonical fold, so it gives no
+    // atom and places no constraint on the prefilter; the runs beside it still give atoms.
+    @Test
+    public void testSurrogatesGiveNoAtoms()
+    {
+        FilteredRe2 filtered = buildFiltered(
+                3,
+                Re2.Options.defaults(),
+                "\\x{D800}abc",
+                "abc\\x{D800}|xyz",
+                "[\\x{D7FF}-\\x{D801}]abc",
+                "[^\\x00-\\x{D7FF}\\x{D80A}-\\x{10FFFF}]abc");
+        assertThat(filtered.atoms()).extracting(Slice::toStringUtf8).containsExactlyInAnyOrder("abc", "xyz");
+
+        List<Slice> texts = List.of(
+                utf8("\uD7FFabc"),
+                utf8("xyz"),
+                Slices.wrappedBuffer(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80, 'a', 'b', 'c'}),
+                utf8("abc"));
+        for (Slice text : texts) {
+            assertOneCallMatches(filtered, text, searchEveryPattern(filtered, text));
+        }
+    }
+
     // Random small collections whose one-call results equal searching every pattern.
     @Test
     public void testOneCallMatchingEqualsSearchingEveryPattern()
@@ -415,10 +439,7 @@ public class TestFilteredRe2
                     text.append(alphabet.charAt(random.nextInt(alphabet.length())));
                 }
                 Slice input = encode(text.toString(), latin1);
-                int[] expected = IntStream.range(0, filtered.patternCount())
-                        .filter(patternId -> filtered.pattern(patternId).find(input))
-                        .toArray();
-                assertOneCallMatches(filtered, input, expected);
+                assertOneCallMatches(filtered, input, searchEveryPattern(filtered, input));
             }
         }
     }
@@ -1199,6 +1220,13 @@ public class TestFilteredRe2
                 yield false;
             }
         };
+    }
+
+    private static int[] searchEveryPattern(FilteredRe2 filtered, Slice text)
+    {
+        return IntStream.range(0, filtered.patternCount())
+                .filter(patternId -> filtered.pattern(patternId).find(text))
+                .toArray();
     }
 
     // One-call results name the expected patterns, and the first carries the match its pattern

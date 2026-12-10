@@ -18,6 +18,7 @@ import io.airlift.slice.Slices;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
@@ -97,6 +98,8 @@ final class Prefilter
 
     /// Returns the prefilter of an RE2 pattern from `parsed`, the tree it was compiled from.
     /// Upstream's FromRE2 reads that tree from the compiled pattern, which here does not keep it.
+    /// A surrogate code point, which an RE2 pattern can name, is no Unicode scalar value, so it
+    /// gives no atom.
     static Prefilter fromRegexp(Regexp parsed)
     {
         // Only RE2 patterns build prefilters, so atoms fold with RE2's rule, the rule
@@ -253,8 +256,8 @@ final class Prefilter
             return switch (regexp.op()) {
                 case NO_MATCH -> Info.noMatch();
                 case EMPTY_MATCH, BEGIN_LINE, END_LINE, BEGIN_TEXT, END_TEXT, WORD_BOUNDARY, NO_WORD_BOUNDARY -> Info.emptyString();
-                case LITERAL -> Info.literal(regexp.rune(), latin1);
-                case LITERAL_STRING -> literalString(regexp.runes(), latin1);
+                case LITERAL -> literalRuns(new int[] {regexp.rune()}, latin1);
+                case LITERAL_STRING -> literalRuns(regexp.runes(), latin1);
                 case CONCAT -> concat(childInfos);
                 case ALTERNATE -> alternate(childInfos);
                 case STAR -> Info.star(childInfos.getFirst());
@@ -273,6 +276,38 @@ final class Prefilter
             stoppedEarly = true;
             return Info.anyMatch();
         }
+    }
+
+    /// Returns the guard information of a literal string. A rune that gives no atom
+    /// ([#givesNoAtom(int)]) places no constraint on the prefilter, and the string requires each
+    /// run of the other runes, as the AND of their atoms.
+    private static Info literalRuns(int[] runes, boolean latin1)
+    {
+        List<Info> pieces = new ArrayList<>();
+        int runStart = 0;
+        for (int index = 0; index < runes.length; index++) {
+            if (givesNoAtom(runes[index])) {
+                if (index > runStart) {
+                    pieces.add(literalString(Arrays.copyOfRange(runes, runStart, index), latin1));
+                }
+                pieces.add(Info.anyMatch());
+                runStart = index + 1;
+            }
+        }
+        if (pieces.isEmpty()) {
+            return literalString(runes, latin1);
+        }
+        if (runStart < runes.length) {
+            pieces.add(literalString(Arrays.copyOfRange(runes, runStart, runes.length), latin1));
+        }
+        return concat(pieces);
+    }
+
+    // Whether a rune of a literal or class gives no atom. A surrogate code point, which an RE2
+    // pattern can name, is no Unicode scalar value, so it has no canonical fold.
+    private static boolean givesNoAtom(int rune)
+    {
+        return rune >= Character.MIN_SURROGATE && rune <= Character.MAX_SURROGATE;
     }
 
     private static Info literalString(int[] runes, boolean latin1)
@@ -472,11 +507,6 @@ final class Prefilter
             return result;
         }
 
-        private static Info literal(int rune, boolean latin1)
-        {
-            return exactString(runeToSlice(rune, latin1));
-        }
-
         private static Info exactString(Slice string)
         {
             Info result = new Info();
@@ -485,6 +515,8 @@ final class Prefilter
             return result;
         }
 
+        // A class of more than 10 runes, or one holding a rune that gives no atom, places no
+        // constraint on the prefilter.
         private static Info characterClass(CharClass characterClass, boolean latin1)
         {
             if (characterClass.runeCount() > 10) {
@@ -494,6 +526,9 @@ final class Prefilter
             Info result = new Info();
             for (RuneRange range : characterClass.ranges()) {
                 for (int rune = range.low(); rune <= range.high(); rune++) {
+                    if (givesNoAtom(rune)) {
+                        return anyMatch();
+                    }
                     result.exact.add(runeToSlice(rune, latin1));
                 }
             }

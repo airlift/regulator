@@ -5019,6 +5019,12 @@ the same way. On the uap-core rules, two user-agent rules have different atoms
 (945 in all against upstream's 926), no OS rule does, and every test user agent
 gets the same candidates.
 
+An RE2 pattern can name a surrogate code point in a literal or a class, such as
+`\x{D800}abc`. A surrogate is no Unicode scalar value and has no case fold, so
+it gives no atom and places no constraint on the prefilter: a literal holding
+one requires the runs beside it, as the AND of their atoms, and a class holding
+one places no constraint. Each candidate is still verified by its pattern.
+
 `atoms()` lists the atoms in the order the patterns first reach them, each
 pattern's depth first. Upstream's `AssignUniqueIds` (`prefilter_tree.cc` lines
 117-165) numbers them by walking a breadth-first list of every pattern's
