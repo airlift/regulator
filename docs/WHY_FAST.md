@@ -268,67 +268,50 @@ comparator on Graviton with native access and reused patterns. Those are
 geometric means, and the
 [benchmark report](https://airlift.github.io/regulator/benchmarks/) shows the
 rows where a comparator is faster. Ratios below are how many times as long
-Regulator takes. In the Regulator 2.1 preliminary results:
+Regulator takes. In the Regulator 2.2 preliminary results:
 
 - **A single `find` on a short row.** The README summary covers `contains` and
-  `count`. A single `find` on a short everyday row is the clearest everyday
-  loss. On Graviton the crate is clearly faster on 6 of the 14 everyday
-  patterns, where Regulator takes 1.3 to 4.1× as long, the most on
-  `trinoLiteral`, `logLevel`, and `delimiter`. Such a `find` runs the general
-  engine (a forward DFA pass, and for some patterns a reverse one), while
-  `contains`, `count`, and a matcher's iteration take the pattern's
-  specialized routes. Regulator now finds an exact literal such as
-  `trinoLiteral`'s without the DFA, which these results predate. Part of each
-  short-row gap is likely the benchmark harness's own cost per call, which
-  differs between the JVM and native harnesses.
+  `count`, and on both platforms every reused everyday `contains` and `count`
+  row against the crate is a Regulator win or a tie. A single `find` on a short
+  everyday row is the clearest everyday loss. On Graviton the crate is clearly
+  faster on 4 of the 14 everyday patterns, where Regulator takes 1.4 to 3.6× as
+  long, the most on `logLevel` and `delimiter`. On Intel it is clearly faster
+  on the same four and on `trinoLiteral` (1.5×). For those four a `find`
+  runs the general engine (a forward DFA pass, and for some patterns a reverse
+  one), while `contains`, `count`, and a matcher's iteration take the
+  pattern's specialized routes. An exact literal such as `trinoLiteral`'s
+  finds its spans without the general engine, so the engine does not explain
+  the `trinoLiteral` gap (clear on Intel, modest on Graviton), which is not yet
+  diagnosed. The JVM and native harnesses' own costs per call differ by under
+  1 ns, as the report's harness overhead table shows, so they explain little
+  of these gaps.
 - **A few text-processing workloads.** Of 104 text-processing rows on
-  Graviton, the crate is clearly faster on 5 and Regulator on 31; most of the
-  rest are ties.
-  - `curated/03-date/ascii` (1.26×): both engines run a forward and a reverse
-    lazy DFA pass for each of its 42,916 matches, and Regulator's fixed cost of
-    entering the DFA is higher.
-  - `curated/12-dictionary/single` (1.40×): the count stepped through the DFA
-    byte by byte rather than on the dictionary's own skipping automaton;
-    Regulator now counts such dictionaries on the automaton.
-  - `imported/sherlock/holmes-coword-watson` (1.55×): on Graviton the JIT
-    often compiles the search loop with the DFA state kept on the stack rather
-    than in a register, and even with it in a register the crate's loop is
-    about 1.2× as fast.
-  - `wild/bibleref/short` (1.51×) and `curated/11-unstructured-to-json/extract`
-    (1.37×): their captures run on the bounded backtracker (BitState), which
-    steps through character-class runs one byte at a time.
-
-  On Intel, `wild/bibleref/line` (1.40×) and `imported/sherlock/the-lower`
-  (1.78×) are also clear crate wins. The first runs a capture search on each
-  line, where each search's setup dominates. The second found its match spans
-  with the DFA rather than the literal's own scan, which Regulator now uses.
-- **Pure Java.** Without native access, each DFA step on the Java-array
-  pointer table adds an address computation to the loop's chain of dependent
-  instructions. A few more rows become clear crate wins, such as
-  `wild/ruff/space-around-operator` (1.26× on Graviton, 1.30× on Intel).
-- **Intel.** The README summary is measured on Graviton. On Intel, `logLevel`
-  `contains` is a clear crate win (1.50×), and `trinoLiteral` and
-  `quotedField` `contains` are modest ones; on Graviton only `logLevel` is a
-  modest crate win.
+  Graviton, the crate is clearly faster on 3 and Regulator on 30; most of the
+  rest are ties. On Intel the crate's clear wins are the same rows.
+  - `wild/bibleref/short` (1.51× on Graviton, 1.82× on Intel) and
+    `curated/11-unstructured-to-json/extract` (1.37×, 1.35×): their captures
+    run on the bounded backtracker (BitState), which steps through
+    character-class runs one byte at a time.
+  - `wild/bibleref/line` (1.25×, 1.40×): it runs a capture search on each
+    line, where each search's setup dominates.
 - **Other comparators.** With reused patterns, native RE2 is clearly faster
   only on `curated/11-unstructured-to-json/extract` and the adversarial
   `imported/rsc/no-exponential`. The JDK is clearly faster on a few
-  capture-heavy text workloads, such as the Veryl lexer
-  (`curated/05-lexer-veryl/single`, about 3.1×),
-  `curated/11-unstructured-to-json/extract` (2.7 to 3.4×), and
+  capture-heavy text workloads, such as
+  `curated/11-unstructured-to-json/extract` (2.7 to 3.4×) and
   `wild/bibleref/short` (1.6 to 2.3×). It is also faster on a greedy `.*` over
-  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.7×) and on a
-  single `find` of two everyday patterns, one of them `trinoLiteral`. Joni is
-  clearly faster on the Veryl lexer (2.4 to 2.5×),
-  `imported/rsc/no-exponential`, a single `find` of `trinoLiteral`, and on
-  Intel `wild/bibleref/short`.
+  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.8×) and on a
+  single `find` with `delimiter` or with `whitespace`. Joni is clearly faster
+  on `imported/rsc/no-exponential` and, on Intel, `wild/bibleref/short`.
 - **Adversarial patterns.** Rows built to stress backtracking engines are
   mostly large Regulator wins, but `imported/rsc/no-exponential` runs faster
-  on the crate (1.7× on Graviton, 2.0× on Intel), native RE2 (1.5×, 1.6×), and
-  Joni (3.7×, 3.0×): Regulator's candidate search verifies, falls back, and
-  reads the input forward again. The report groups such rows as adversarial
-  and stress workloads, which it notes are not representative of typical
-  application performance.
+  on the crate (2.1× on Graviton, 2.4× on Intel), native RE2 (1.8×, 1.9×), and
+  Joni (3.6×, 2.9×): Regulator's candidate search verifies, falls back, and
+  reads the input forward again. Summing the spans in its 25-byte input also
+  builds a Regulator matcher for each call, which accounts for part of the gap
+  to the crate and RE2; the Joni harness builds its own matcher for each call
+  too. The report groups such rows as adversarial and stress workloads, which
+  it notes are not representative of typical application performance.
 - **Compilation.** Regulator spends compile time on analysis and plans,
   building the bounded-repeat position automaton and the fixed-width
   rare-class scan up front. On the 14 everyday patterns it compiles more
