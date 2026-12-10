@@ -578,26 +578,29 @@ as constants.
 `Re2Set.matchesAny` and `Re2Set.matchingPatternIds` on a set
 `Re2Set.Builder.build` built run only the [many-match DFA](#many-match-dfa);
 there is no scan or prefix route, and no NFA fallback during a search.
-`matchesAny` runs the generic DFA search loop (`Dfa.searchMany` with no match
-set, which calls `Dfa.search` in `MANY_MATCH` mode), and `matchingPatternIds`
-runs its own loop (`Dfa.searchMany` with a match set). As in upstream RE2, both
-keep going through repeated cache resets, with no bail on frequent resets. A set
-that built never fails a search for memory: beside the start-up gate of twenty
-states (`MINIMUM_INITIAL_STATES`), a floor for speed, the many-match DFA of a
-set's program initializes only when its state budget, after its initial tables,
-holds three of the largest states it can reach, counting every match ID, plus
-the state hash table a reset keeps (`resetReserve`). That is everything a reset
-restores. A search that still finds a reset unable to restore its states or
-compute the next transition, or the start state unallocatable, has hit a failed
-internal invariant and throws `RegexpMatchMemoryLimitException` with no partial
-result.
+`matchesAny` runs the generic DFA search loop (`Dfa.searchMany`, which calls
+`Dfa.search` in `MANY_MATCH` mode), and `matchingPatternIds` runs its own loop,
+`Dfa.searchManyIds`, which allocates its working array only at a text's first
+match
+([Set matches collected without a per-call set](OPTIMIZATION_CATALOG.md#set-matches-collected-without-a-per-call-set)).
+As in upstream RE2, both keep going through repeated cache resets, with no bail
+on frequent resets. A set that built never fails a search for memory: beside the
+start-up gate of twenty states (`MINIMUM_INITIAL_STATES`), a floor for speed,
+the many-match DFA of a set's program initializes only when its state budget,
+after its initial tables, holds three of the largest states it can reach,
+counting every match ID, plus the state hash table a reset keeps
+(`resetReserve`). That is everything a reset restores. A search that still finds
+a reset unable to restore its states or compute the next transition, or the
+start state unallocatable, has hit a failed internal invariant and throws
+`RegexpMatchMemoryLimitException` with no partial result.
 
 An NFA-only set, which `Re2Set.Builder.buildFallingBackToNfa` builds for a
-`FilteredRe2` atom search whose many-match DFA does not fit its budget, runs
-`Nfa.searchMany` instead: a Pike simulation of the set program that records
-every match instruction it reaches and reports the IDs the many-match DFA would.
-It goes on until the text ends or no thread is left, with no bail, except that
-`matchesAny` returns at the first match. The program's start holds every member,
+`FilteredRe2` atom search whose many-match DFA does not fit its budget, runs a
+Pike simulation of the set program instead. `matchesAny` calls `Nfa.searchMany`,
+which stops at the first match. `matchingPatternIds` calls `Nfa.searchManyIds`,
+which records every match instruction it reaches and reports the IDs the
+many-match DFA would, in the same layout as the DFA; it goes on until the text
+ends or no thread is left, with no bail. The program's start holds every member,
 which the search re-enters at each text byte, so its work per byte grows with
 the member count. Its thread queues, sized to the program, which the budget
 bounds, are allocated for each search, as an ordinary NFA search without a
@@ -950,9 +953,9 @@ A `MANY_MATCH` DFA reports every pattern ID whose match marker it reaches.
 When its program has no empty-width assertions, each state holds its own
 matches (`statesHoldOwnMatches`) and the search needs no end-of-text step;
 otherwise states keep RE2's one-byte-late matches, which a state reports
-only on the byte after the match ends. `Dfa.searchMany` serves `Re2Set`;
-`Dfa.searchManyFull` serves the tagged alternation program through
-`Dfa.searchManyFullJudgingSlowResets`, which adds its
+only on the byte after the match ends. `Dfa.searchMany` and `Dfa.searchManyIds`
+serve `Re2Set`; `Dfa.searchManyFull` serves the tagged alternation program
+through `Dfa.searchManyFullJudgingSlowResets`, which adds its
 [slow-reset skip](#when-the-dfa-fails); the reverse program's start-set DFA
 serves the match start set. No pointer table or paired rows.
 [Many-match states that hold their own matches](OPTIMIZATION_CATALOG.md#many-match-states-that-hold-their-own-matches),
@@ -1077,7 +1080,7 @@ the program and text position.
 RE2's NFA simulation (`Nfa`), the last resort, which can always answer.
 `Nfa.searchGroupZero` serves group-zero searches; `Nfa.search` serves capture
 and boolean searches; `Nfa.searchTagged` serves the tagged alternation
-program; and `Nfa.searchMany` serves an NFA-only set
+program; and `Nfa.searchMany` and `Nfa.searchManyIds` serve an NFA-only set
 ([Re2Set and FilteredRe2 matching](#re2set-and-filteredre2-matching)). Its
 capture passes are planned at compile time within the forward
 share (`Nfa.planCaptureSearches`): one pass when its slots fit, otherwise

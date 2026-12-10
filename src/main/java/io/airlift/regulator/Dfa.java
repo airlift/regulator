@@ -75,6 +75,12 @@ final class Dfa
     private static final int SHORT_ABSOLUTE_POINTER_SEARCH_LIMIT = 16;
     // The matching states one many-match byte scan holds for its caller to record.
     static final int MANY_MATCH_SCAN_STATES = 64;
+    // A set search's matches hold the byte scan's count and states in their first slots, and a
+    // bitset of the matched IDs from this slot on.
+    static final int MANY_MATCH_IDS_OFFSET = MANY_MATCH_SCAN_STATES + 1;
+    // Returned by searchManyIds, compared by identity, when the search ran out of its memory
+    // budget; the caller throws RegexpMatchMemoryLimitException.
+    static final int[] MANY_MATCH_RESOURCE_EXHAUSTED = new int[0];
     // Sidecar rows and entries are eight-byte aligned, so their low bits encode computed terminals.
     private static final long ABSOLUTE_POINTER_TAG_MASK = Long.BYTES - 1;
     private static final long ABSOLUTE_POINTER_MATCH_TAG = 1;
@@ -2726,32 +2732,40 @@ final class Dfa
         return search(prog, text, 0, text.length(), anchored, matchKind, wantMatchBoundary);
     }
 
-    @SuppressWarnings("UnusedException")
-    public static ManyMatchResult searchMany(Prog prog, Slice text, SparseSet matches)
+    public static ManyMatchResult searchMany(Prog prog, Slice text)
     {
         requireNonNull(prog, "prog is null");
         requireNonNull(text, "text is null");
-        if (matches == null) {
-            long result = search(prog, text, 0, text.length(), true, Prog.MatchKind.MANY_MATCH, false);
-            if (result >= 0) {
-                return ManyMatchResult.MATCH;
-            }
-            return result == SEARCH_FAILED ? ManyMatchResult.RESOURCE_EXHAUSTED : ManyMatchResult.NO_MATCH;
+        long result = search(prog, text, 0, text.length(), true, Prog.MatchKind.MANY_MATCH, false);
+        if (result >= 0) {
+            return ManyMatchResult.MATCH;
         }
+        return result == SEARCH_FAILED ? ManyMatchResult.RESOURCE_EXHAUSTED : ManyMatchResult.NO_MATCH;
+    }
+
+    /// Returns the IDs of the members of `prog`, a set program whose match IDs are below
+    /// `matchIdCount`, that match `text`, as the bitset from [#MANY_MATCH_IDS_OFFSET] of a
+    /// working array that [#newManyMatches] allocated; null when no member matched; or
+    /// [#MANY_MATCH_RESOURCE_EXHAUSTED].
+    @SuppressWarnings("UnusedException")
+    static int[] searchManyIds(Prog prog, Slice text, int matchIdCount)
+    {
+        requireNonNull(prog, "prog is null");
+        requireNonNull(text, "text is null");
         if (prog.start() == 0) {
-            return ManyMatchResult.NO_MATCH;
+            return null;
         }
 
         DfaInstance dfa = prog.getCachedDfa(DfaInstance.Kind.MANY_MATCH);
         if (dfa == null || !dfa.ok()) {
-            return ManyMatchResult.RESOURCE_EXHAUSTED;
+            return MANY_MATCH_RESOURCE_EXHAUSTED;
         }
 
-        // The byte scan's matched states: slot 0 holds the count, and the following slots the
-        // matched state offsets. Until the search's own step enters a matching state, there is no
-        // buffer, and the scan stops before a matching transition, so a text that never matches
-        // allocates none.
-        int[] matchedStates = null;
+        // The search's matches: slot 0 holds the byte scan's count, the following slots its
+        // matched state offsets, and the slots after them the bitset of matched IDs. Until the
+        // search records its first match, there is no array, and the scan stops before a matching
+        // transition, so a text that never matches allocates none.
+        int[] matches = null;
         boolean requiresExclusiveSearch = false;
         long observedCacheVersion = 0;
         while (true) {
@@ -2769,17 +2783,21 @@ final class Dfa
                 int textBegin = text.byteArrayOffset();
                 int textEnd = textBegin + text.length();
                 // Clear what an earlier attempt recorded before it retried.
-                matches.clear();
+                if (matches != null) {
+                    Arrays.fill(matches, MANY_MATCH_IDS_OFFSET, matches.length, 0);
+                }
                 StateData start = dfa.analyzeStart(tables, text, textBegin, textEnd, true, true);
                 tables = dfa.tablesAfterWrite(tables);
                 if (start.offset() == T_DEAD) {
-                    return ManyMatchResult.NO_MATCH;
+                    return null;
                 }
 
                 int startOffset = start.offset();
                 int stateOffset = startOffset;
-                boolean matched = (start.flag() & FLAG_MATCH) != 0;
-                if (matched) {
+                if ((start.flag() & FLAG_MATCH) != 0) {
+                    if (matches == null) {
+                        matches = newManyMatches(matchIdCount);
+                    }
                     recordMatches(start, matches);
                 }
 
@@ -2787,19 +2805,16 @@ final class Dfa
                 int position = textBegin;
                 int[] transitions = tables.transitions;
                 while (position < textEnd) {
-                    long scanned = scanManyBytes(transitions, dfa.bytemap, bytes, position, textEnd, stateOffset, matchedStates);
+                    long scanned = scanManyBytes(transitions, dfa.bytemap, bytes, position, textEnd, stateOffset, matches);
                     position = (int) (scanned >>> 32);
                     stateOffset = (int) scanned;
                     // Record the states the scan matched in the tables it read them from, before
                     // the step that handles the byte the scan stopped at can compute a transition,
                     // reset, or retry.
-                    if (matchedStates != null) {
-                        int matchedCount = matchedStates[0];
-                        if (matchedCount != 0) {
-                            matched = true;
-                            for (int index = 1; index <= matchedCount; index++) {
-                                recordMatches(dfa.stateData(tables, matchedStates[index]), matches);
-                            }
+                    if (matches != null) {
+                        int matchedCount = matches[0];
+                        for (int index = 1; index <= matchedCount; index++) {
+                            recordMatches(dfa.stateData(tables, matches[index]), matches);
                         }
                     }
                     if (position == textEnd) {
@@ -2821,38 +2836,32 @@ final class Dfa
                         startOffset = restoredStates.startOffset();
                         stateOffset = restoredStates.stateOffset();
                         if (startOffset < 0 || stateOffset < 0) {
-                            matches.clear();
-                            return ManyMatchResult.RESOURCE_EXHAUSTED;
+                            return MANY_MATCH_RESOURCE_EXHAUSTED;
                         }
                         transition = dfa.computeTransition(tables, stateOffset, inputByte, bytes, textBegin, textEnd, position - 1);
                         tables = dfa.tablesAfterWrite(tables);
                         transitions = tables.transitions;
                         if (transition == Integer.MIN_VALUE) {
-                            matches.clear();
-                            return ManyMatchResult.RESOURCE_EXHAUSTED;
+                            return MANY_MATCH_RESOURCE_EXHAUSTED;
                         }
                     }
-                    if (transition == T_DEAD) {
-                        return matched ? ManyMatchResult.MATCH : ManyMatchResult.NO_MATCH;
-                    }
-                    if (transition == T_FULL_MATCH) {
-                        return ManyMatchResult.MATCH;
+                    if (transition == T_DEAD || transition == T_FULL_MATCH) {
+                        return matches;
                     }
 
                     boolean stateMatched = (transition & T_MATCH_BIT) != 0;
                     stateOffset = transition & ~T_MATCH_BIT;
                     if (stateMatched) {
-                        matched = true;
-                        recordMatches(dfa.stateData(tables, stateOffset), matches);
-                        if (matchedStates == null) {
-                            matchedStates = new int[MANY_MATCH_SCAN_STATES + 1];
+                        if (matches == null) {
+                            matches = newManyMatches(matchIdCount);
                         }
+                        recordMatches(dfa.stateData(tables, stateOffset), matches);
                     }
                 }
 
                 if (dfa.statesHoldOwnMatches()) {
                     // The state at the end of the text reported its matches when the search entered it.
-                    return matched ? ManyMatchResult.MATCH : ManyMatchResult.NO_MATCH;
+                    return matches;
                 }
                 int transition = getTransition(transitions, stateOffset + dfa.bytemapRange);
                 if (transition == T_UNCOMPUTED) {
@@ -2865,26 +2874,25 @@ final class Dfa
                     tables = dfa.tablesAfterWrite(tables);
                     stateOffset = restoredStates.stateOffset();
                     if (stateOffset < 0) {
-                        matches.clear();
-                        return ManyMatchResult.RESOURCE_EXHAUSTED;
+                        return MANY_MATCH_RESOURCE_EXHAUSTED;
                     }
                     transition = dfa.computeTransition(tables, stateOffset, BYTE_END_TEXT, bytes, textBegin, textEnd, textEnd);
                     tables = dfa.tablesAfterWrite(tables);
                     if (transition == Integer.MIN_VALUE) {
-                        matches.clear();
-                        return ManyMatchResult.RESOURCE_EXHAUSTED;
+                        return MANY_MATCH_RESOURCE_EXHAUSTED;
                     }
                 }
                 if (transition > 0 && (transition & T_MATCH_BIT) != 0) {
-                    matched = true;
                     stateOffset = transition & ~T_MATCH_BIT;
+                    if (matches == null) {
+                        matches = newManyMatches(matchIdCount);
+                    }
                     recordMatches(dfa.stateData(tables, stateOffset), matches);
                 }
-                return matched ? ManyMatchResult.MATCH : ManyMatchResult.NO_MATCH;
+                return matches;
             }
             catch (StartStateAllocationException | QuitSearchException ignored) {
-                matches.clear();
-                return ManyMatchResult.RESOURCE_EXHAUSTED;
+                return MANY_MATCH_RESOURCE_EXHAUSTED;
             }
             catch (RetrySearchException ignored) {
                 if (exclusiveSearch) {
@@ -2899,17 +2907,18 @@ final class Dfa
     }
 
     // Steps from position toward end through the many-match transition table, from stateOffset,
-    // stopping before a transition that is uncomputed, dead, or full-match, which searchMany's own
-    // step handles. matchedStates holds the count in slot 0 and the matched state offsets in the
-    // following slots, or is null, which holds no states. The scan steps through a matching
-    // transition, appending the state it enters unless that state is the one it appended last, and
-    // stops before a matching transition when matchedStates is full or null. Four bytes a step
-    // keep it larger than FreqInlineSize, so C2 compiles it on its own and allocates its registers
-    // from its own few live values rather than from searchMany's whole graph. Returns the position
-    // and state reached as position << 32 | state.
+    // stopping before a transition that is uncomputed, dead, or full-match, which searchManyIds's
+    // own step handles. matchedStates holds the count in slot 0 and the matched state offsets in
+    // the following MANY_MATCH_SCAN_STATES slots, or is null, which holds no states. The scan
+    // steps through a matching transition, appending the state it enters unless that state is the
+    // one it appended last, and stops before a matching transition when those state slots are full
+    // or matchedStates is null. Four bytes a step keep it larger than FreqInlineSize, so C2
+    // compiles it on its own and allocates its registers from its own few live values rather than
+    // from searchManyIds's whole graph. Returns the position and state reached as
+    // position << 32 | state.
     private static long scanManyBytes(int[] transitions, byte[] byteMap, byte[] bytes, int position, int end, int stateOffset, int[] matchedStates)
     {
-        int capacity = matchedStates == null ? 0 : matchedStates.length - 1;
+        int capacity = matchedStates == null ? 0 : MANY_MATCH_SCAN_STATES;
         int count = 0;
         int lastMatchedState = -1;
         int unrolledEnd = end - 3;
@@ -3123,7 +3132,7 @@ final class Dfa
         return minimumMatchId == Integer.MAX_VALUE ? -1 : minimumMatchId;
     }
 
-    private static void recordMatches(StateData state, SparseSet matches)
+    private static void recordMatches(StateData state, int[] matches)
     {
         int[] instructions = state.inst();
         int separator = instructions.length - 1;
@@ -3134,8 +3143,21 @@ final class Dfa
             return;
         }
         for (int index = instructions.length - 1; index > separator; index--) {
-            matches.insert(instructions[index]);
+            recordMatchId(matches, instructions[index]);
         }
+    }
+
+    /// Returns the empty matches of a set search over match IDs below `matchIdCount`: the byte
+    /// scan's slots, then a bitset of the IDs from [#MANY_MATCH_IDS_OFFSET].
+    static int[] newManyMatches(int matchIdCount)
+    {
+        return new int[MANY_MATCH_IDS_OFFSET + Math.ceilDiv(matchIdCount, Integer.SIZE)];
+    }
+
+    /// Adds `matchId` to the bitset of `matches`, which [#newManyMatches] allocated.
+    static void recordMatchId(int[] matches, int matchId)
+    {
+        matches[MANY_MATCH_IDS_OFFSET + (matchId >>> 5)] |= 1 << matchId;
     }
 
     private static int getTransition(int[] transitions, int index)

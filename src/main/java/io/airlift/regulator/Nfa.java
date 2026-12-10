@@ -489,22 +489,38 @@ final class Nfa
         }
     }
 
-    /// Adds to `matches` the ID of every member of `prog`, a program [Compiler#compileSet]
-    /// compiled, that matches `text`, and returns whether any matched: the IDs the many-match DFA's
-    /// [Dfa#searchMany] reports for the same program and text. With `matches` null, it returns at
-    /// the first match, as that search does without a match set. Like that search, it never gives
-    /// up early: it goes on until the text ends or no thread is left. It ignores the program's
-    /// anchor flags, which describe DFA set execution: it starts only at the beginning of `text`,
-    /// and an unanchored set's program begins with its own loop. Its working memory is allocated
-    /// for each search, as an ordinary search without a [Workspace] allocates it.
-    static boolean searchMany(Prog prog, Slice text, SparseSet matches)
+    /// Returns whether any member of `prog`, a program [Compiler#compileSet] compiled, matches
+    /// `text`, stopping at the first match, as the many-match DFA's [Dfa#searchMany] does. Like
+    /// [#searchManyIds], it ignores the program's anchor flags and allocates its working memory
+    /// for each search.
+    static boolean searchMany(Prog prog, Slice text)
     {
         requireNonNull(prog, "prog is null");
         requireNonNull(text, "text is null");
         if (prog.start() == 0) {
             return false;
         }
-        return new ManyMatchNfaImpl(prog, text, matches).search();
+        return new ManyMatchNfaImpl(prog, text, -1).search();
+    }
+
+    /// Returns the matches of every member of `prog`, a program [Compiler#compileSet] compiled
+    /// with match IDs below `matchIdCount`, that matches `text`, in an array laid out as
+    /// [Dfa#searchManyIds] returns them for the same program and text, or null when none matched.
+    /// Like that search, it never gives up early: it goes on until the text ends or no thread is
+    /// left. It ignores the program's anchor flags, which describe DFA set execution: it starts
+    /// only at the beginning of `text`, and an unanchored set's program begins with its own loop.
+    /// Its working memory is allocated for each search, as an ordinary search without a
+    /// [Workspace] allocates it.
+    static int[] searchManyIds(Prog prog, Slice text, int matchIdCount)
+    {
+        requireNonNull(prog, "prog is null");
+        requireNonNull(text, "text is null");
+        if (prog.start() == 0) {
+            return null;
+        }
+        ManyMatchNfaImpl nfa = new ManyMatchNfaImpl(prog, text, matchIdCount);
+        nfa.search();
+        return nfa.matches;
     }
 
     /// Anchored full match (equivalent to RE2 `ANCHOR_BOTH`): the regexp must match
@@ -1275,8 +1291,8 @@ final class Nfa
         private final byte[] bytes;
         private final int textBegin;
         private final int textEnd;
-        // Null when the search stops at the first match.
-        private final SparseSet matches;
+        // Negative when the search stops at the first match.
+        private final int matchIdCount;
 
         private final byte[] op;
         private final int[] out;
@@ -1289,15 +1305,16 @@ final class Nfa
         private final boolean[] foldCase;
         private final int[] addIdStack;
 
-        private boolean matched;
+        // The matches Dfa.newManyMatches allocates at the first match the search records.
+        private int[] matches;
 
-        private ManyMatchNfaImpl(Prog prog, Slice text, SparseSet matches)
+        private ManyMatchNfaImpl(Prog prog, Slice text, int matchIdCount)
         {
             this.prog = prog;
             this.bytes = text.byteArray();
             this.textBegin = text.byteArrayOffset();
             this.textEnd = textBegin + text.length();
-            this.matches = matches;
+            this.matchIdCount = matchIdCount;
 
             Prog.NoSubmatchTables tables = prog.getOrCreateNoSubmatchTables();
             this.op = tables.op();
@@ -1312,6 +1329,8 @@ final class Nfa
             this.addIdStack = new int[tables.addStackSize()];
         }
 
+        // Returns whether the search stopped at a match, which it does at the first one when
+        // matchIdCount is negative; otherwise it records every match in matches and returns false.
         private boolean search()
         {
             int programSize = op.length;
@@ -1332,11 +1351,11 @@ final class Nfa
                 nextQueue = temporary;
                 nextQueue.clear();
             }
-            return matched;
+            return false;
         }
 
         // Adds the threads that id0 reaches at position and records the matches it reaches there.
-        // Returns whether the search stops, at its first match when it keeps no match set.
+        // Returns whether the search stops, at its first match when matchIdCount is negative.
         @SuppressFBWarnings(value = "SF_SWITCH_NO_DEFAULT", justification = "The switch exhaustively handles encoded instruction opcodes")
         private boolean addToThreadq(NfaThreadQueue queue, int id0, int position)
         {
@@ -1375,11 +1394,13 @@ final class Nfa
                             id = nextHint == 0 ? 0 : id + nextHint;
                         }
                         case OP_MATCH -> {
-                            matched = true;
-                            if (matches == null) {
+                            if (matchIdCount < 0) {
                                 return true;
                             }
-                            matches.insert(Prog.instMatchId(prog.word(id)));
+                            if (matches == null) {
+                                matches = Dfa.newManyMatches(matchIdCount);
+                            }
+                            Dfa.recordMatchId(matches, Prog.instMatchId(prog.word(id)));
                             id = last ? 0 : id + 1;
                         }
                         case OP_EMPTY_WIDTH -> {

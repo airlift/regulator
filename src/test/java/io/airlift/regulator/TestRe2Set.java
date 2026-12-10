@@ -13,21 +13,22 @@
  */
 package io.airlift.regulator;
 
-import com.sun.management.ThreadMXBean;
 import io.airlift.regulator.TestingUapCoreParser.Section;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
-import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
-import java.util.function.LongSupplier;
 import java.util.stream.IntStream;
 
+import static io.airlift.regulator.TestingAllocations.MAXIMUM_WINDOW_RUNS;
+import static io.airlift.regulator.TestingAllocations.assertAllocatesAtMostOnceCompiled;
+import static io.airlift.regulator.TestingAllocations.assertAllocatesNothingOnceCompiled;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,6 +36,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 // Ported from upstream RE2: re2/testing/set_test.cc.
 public class TestRe2Set
 {
+    // Calls in each run of an allocation check.
+    private static final int ALLOCATION_CALLS = 10_000;
+
     private static Slice toSlice(String value)
     {
         return Slices.utf8Slice(value);
@@ -473,8 +477,8 @@ public class TestRe2Set
     {
         for (int repeats : new int[] {Dfa.MANY_MATCH_SCAN_STATES / 2, Dfa.MANY_MATCH_SCAN_STATES}) {
             Re2Set set = buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FIND, "a", "b", "c", "d");
-            // The search records the leading 'a' in its own step, where it allocates the scan
-            // buffer, so the scans below start at the repetitions.
+            // The search records the leading 'a' in its own step, where it allocates its matches,
+            // so the scans below start at the repetitions.
             Slice text = toSlice("a" + "ab".repeat(repeats) + "dc");
             // This search caches every state but the one 'c' enters.
             assertThat(set.matchingPatternIds(text.slice(0, text.length() - 1))).containsExactlyInAnyOrder(0, 1, 3);
@@ -550,53 +554,55 @@ public class TestRe2Set
     }
 
     @Test
-    public void testMatchesAnyDoesNotAllocateAfterWarmup()
+    public void testSetSearchesAllocateOnlyForMatchingText()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-        builder.add(Slices.utf8Slice("foo"));
-        builder.add(Slices.utf8Slice("bar"));
-        Re2Set set = builder.build();
-        Slice input = Slices.utf8Slice("prefix foo suffix");
-
-        for (int iteration = 0; iteration < 20_000; iteration++) {
-            assertThat(set.matchesAny(input)).isTrue();
+        // Member 0 and 32 members that never occur in the texts, so the bitset of matched IDs
+        // takes two words.
+        List<String> patterns = new ArrayList<>();
+        patterns.add("foo");
+        for (int member = 1; member <= 32; member++) {
+            patterns.add("absent" + member);
         }
+        Re2Set set = buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FIND, patterns.toArray(String[]::new));
+        Re2Set emptySet = buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
+        // The second foo makes the scan record a state after the search records the first.
+        Slice matchingText = toSlice("prefix foo foo suffix");
+        Slice unmatchedText = toSlice("prefix baz suffix");
+        assertThat(set.matchingPatternIds(matchingText)).containsExactly(0);
+        assertThat(set.matchingPatternIds(unmatchedText)).isEmpty();
+        assertThat(emptySet.matchingPatternIds(unmatchedText)).isEmpty();
 
-        long allocatedBytes = minimumAllocatedBytes(10_000, () -> {
-            int matchCount = 0;
-            for (int iteration = 0; iteration < 10_000; iteration++) {
-                if (set.matchesAny(input)) {
+        assertAllocatesNothingOnceCompiled("matchesAny on a matching text", MAXIMUM_WINDOW_RUNS, ALLOCATION_CALLS, () -> {
+            long matchCount = 0;
+            for (int call = 0; call < ALLOCATION_CALLS; call++) {
+                if (set.matchesAny(matchingText)) {
                     matchCount++;
                 }
             }
             return matchCount;
         });
+        assertAllocatesNothingOnceCompiled("matchingPatternIds on a text no member matches", MAXIMUM_WINDOW_RUNS, 0, () -> countMatchingPatternIds(set, unmatchedText));
+        assertAllocatesNothingOnceCompiled("matchingPatternIds on an empty set", MAXIMUM_WINDOW_RUNS, 0, () -> countMatchingPatternIds(emptySet, unmatchedText));
 
-        assertThat(allocatedBytes / 10_000).isZero();
+        // A call allocates its working array, 65 ints plus one per 32 members, rounded up, and
+        // the one-element result.
+        long bytesPerCall = sizeOfIntArray(65 + Math.ceilDiv(33, Integer.SIZE)) + sizeOfIntArray(1);
+        assertAllocatesAtMostOnceCompiled(
+                "matchingPatternIds on a matching text",
+                MAXIMUM_WINDOW_RUNS,
+                ALLOCATION_CALLS,
+                bytesPerCall * ALLOCATION_CALLS,
+                () -> countMatchingPatternIds(set, matchingText));
     }
 
-    /// Runs `operations` three times, checks each result, and returns the fewest bytes the
-    /// current thread allocated in one run. An allocation per operation appears in every run. A
-    /// one-time allocation does not: when a counter overflow requests a C2 compile, the compile
-    /// broker loads the method's signature classes on the requesting thread, which can add tens of
-    /// kilobytes to one run.
-    private static long minimumAllocatedBytes(long expectedResult, LongSupplier operations)
+    // Returns the total IDs of ALLOCATION_CALLS calls, so the allocation check also checks results.
+    private static long countMatchingPatternIds(Re2Set set, Slice text)
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        long threadId = Thread.currentThread().threadId();
-        long minimumAllocatedBytes = Long.MAX_VALUE;
-        for (int run = 0; run < 3; run++) {
-            long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
-            long result = operations.getAsLong();
-            long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
-            assertThat(result).isEqualTo(expectedResult);
-            minimumAllocatedBytes = Math.min(minimumAllocatedBytes, allocatedBytes);
+        long patternIds = 0;
+        for (int call = 0; call < ALLOCATION_CALLS; call++) {
+            patternIds += set.matchingPatternIds(text).length;
         }
-        return minimumAllocatedBytes;
+        return patternIds;
     }
 
     @Test
