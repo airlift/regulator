@@ -47,6 +47,7 @@ public final class Re2Set
 
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(Re2Set.class);
     private static final int COMPILE_INPUTS_INSTANCE_SIZE = SizeOf.instanceSize(CompileInputs.class);
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
 
     private final int size;
     private final Prog program;
@@ -113,10 +114,10 @@ public final class Re2Set
             return false;
         }
         if (nfaOnly) {
-            return Nfa.searchMany(program, text, null);
+            return Nfa.searchMany(program, text);
         }
 
-        Dfa.ManyMatchResult result = Dfa.searchMany(program, text, null);
+        Dfa.ManyMatchResult result = Dfa.searchMany(program, text);
         // The many-match DFA initializes only with room for what a reset restores (resetReserve in
         // its initialization), so a set that built never exhausts it; reaching this means an
         // internal invariant failed.
@@ -131,29 +132,39 @@ public final class Re2Set
     {
         requireNonNull(text, "text is null");
         if (program == null) {
-            return new int[0];
+            return EMPTY_INT_ARRAY;
         }
 
-        SparseSet matches = new SparseSet(size);
-        boolean matched;
+        int[] matches;
         if (nfaOnly) {
-            matched = Nfa.searchMany(program, text, matches);
+            matches = Nfa.searchManyIds(program, text, size);
         }
         else {
-            Dfa.ManyMatchResult result = Dfa.searchMany(program, text, matches);
+            matches = Dfa.searchManyIds(program, text, size);
             // Unreachable in a set that built, as in matchesAny; no partial result is returned.
-            if (result == Dfa.ManyMatchResult.RESOURCE_EXHAUSTED) {
+            if (matches == Dfa.MANY_MATCH_RESOURCE_EXHAUSTED) {
                 throw new RegexpMatchMemoryLimitException(compileInputs.maxMemory());
             }
-            matched = result == Dfa.ManyMatchResult.MATCH;
         }
-        if (!matched || matches.isEmpty()) {
-            return new int[0];
+        if (matches == null) {
+            return EMPTY_INT_ARRAY;
         }
 
-        int[] patternIds = new int[matches.size()];
-        for (int index = 0; index < matches.size(); index++) {
-            patternIds[index] = matches.denseAt(index);
+        // The bitset of matched IDs, read in ascending order.
+        int idCount = 0;
+        for (int wordIndex = Dfa.MANY_MATCH_IDS_OFFSET; wordIndex < matches.length; wordIndex++) {
+            idCount += Integer.bitCount(matches[wordIndex]);
+        }
+        if (idCount == 0) {
+            return EMPTY_INT_ARRAY;
+        }
+        int[] patternIds = new int[idCount];
+        int resultIndex = 0;
+        for (int wordIndex = Dfa.MANY_MATCH_IDS_OFFSET; wordIndex < matches.length; wordIndex++) {
+            int base = (wordIndex - Dfa.MANY_MATCH_IDS_OFFSET) * Integer.SIZE;
+            for (int word = matches[wordIndex]; word != 0; word &= word - 1) {
+                patternIds[resultIndex++] = base + Integer.numberOfTrailingZeros(word);
+            }
         }
         return patternIds;
     }

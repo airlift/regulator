@@ -1450,7 +1450,7 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   `RunStateOnByte`). Regulator: states that hold their own frontier's matches
   in RE2's lazy many-match DFA, for programs without empty-width assertions
   ([design][d-own-matches]).
-- **Where:** `Dfa.DfaInstance.workQueueToCachedState`, `Dfa.searchMany`,
+- **Where:** `Dfa.DfaInstance.workQueueToCachedState`, `Dfa.searchManyIds`,
   `Dfa.searchManyFull`
 - **Applies when:** An `Re2Set` whose compiled program keeps no empty-width
   assertion, or such a tagged alternation program; never a `FULL` set (its
@@ -1465,6 +1465,28 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   With states holding their own matches, they reach 6,259 states and 5.2 MB
   with no reset under the default, and the 371 OS atoms go from 13,662 states
   (1 GiB) to 1,421 (24 MiB), reporting the same IDs.
+
+### Set matches collected without a per-call set
+
+- **Origin:** Base RE2 [O-RE2-017], whose `RE2::Set::Match` builds a sparse
+  set of the set's size on every call that asks for the matching IDs
+  ([set.cc][re2-set]), its C++ arrays left uninitialized. Regulator: one array
+  per matching text, since a Java array is zeroed when allocated
+  ([design][d-set-matches]).
+- **Where:** `Dfa.searchManyIds`, `Dfa.newManyMatches`, `Nfa.searchManyIds`,
+  `Re2Set.matchingPatternIds`
+- **Applies when:** Every `Re2Set.matchingPatternIds` search, and so every
+  `FilteredRe2` atom search
+- **What it does:** A search allocates no working array for its matches until
+  the text's first match, then one array that holds the byte scan's buffered
+  matching states followed by a bitset of the matched IDs, 65 ints plus one
+  per 32 members, rounded up (an NFA-only set uses the same layout and leaves
+  the scan's slots unused), rather than a sparse set of two arrays the size
+  of the set zeroed on every call. On the uap-core `OS_TESTS` corpus,
+  `BenchmarkUapCore`'s OS atom set row (371 members) allocated 3,067 bytes per
+  text in 2.1 and 349 with one array, results included. On Graviton the OS
+  atom set rows, which 2.2 had slowed, take 0.51 to 0.64 of 2.1's cycles per
+  text, and the 945 browser atoms 0.52 to 0.87 of 2.2's.
 
 ## DFA pointer table
 
@@ -2572,7 +2594,7 @@ change is described.
 | Engine fallback when the cache thrashes; the pointer-table give-back is in [Absolute-pointer table](#absolute-pointer-table), and a group-zero or boolean search of a pattern the [bit-parallel position automaton](#bit-parallel-position-automaton-for-bounded-repeats) admits runs it instead | [O-DFA-013], [O-RE2-011] | `Dfa.searchForwardContinuation`, `Dfa.countMatches` |
 | Per-kind DFA budgets and a minimum state count; Regulator counts a longest-match state's marks and a reversed program's stack by the program's lists and instruction kinds, as [Memory Budgets And DFA Caching](../../REGULATOR_DECISIONS.md#memory-budgets-and-dfa-caching) describes | [O-DFA-017] | `Dfa.DfaInstance.minimumMemory`, `Dfa.DfaInstance.markSlots`, `Dfa.DfaInstance.stackLength` |
 | State kept across a cache reset | [O-DFA-018] | `Dfa.DfaInstance.resetAndRestore` |
-| Many-match DFA; a state of a program without empty-width assertions holds its own matches, as [Many-match states that hold their own matches](#many-match-states-that-hold-their-own-matches) describes | [O-DFA-019] | `Dfa.searchMany` |
+| Many-match DFA; a state of a program without empty-width assertions holds its own matches, as [Many-match states that hold their own matches](#many-match-states-that-hold-their-own-matches) describes | [O-DFA-019] | `Dfa.searchManyIds` |
 | Reverse program compiled lazily with swapped assertions | [O-COMP-017] | `CompiledPattern.reverseProg` |
 | Options defaults: UTF-8 and leftmost-first; the default budget is 24 MiB, where RE2's is 8 MiB, as [Compiled patterns](REGULATOR_API.md#compiled-patterns) describes | [O-RE2-001] | `Re2.Options` |
 | Forward and reverse memory split | [O-RE2-002] | `CompiledPattern.build`, `CompiledPattern.reverseProgramMemory` |
@@ -2719,6 +2741,7 @@ change is described.
 [d-required-bytes]: ../../REGULATOR_DECISIONS.md#short-window-required-bytes-reject
 [d-row-index]: ../../REGULATOR_DECISIONS.md#dfa-row-index-without-a-divide
 [d-self-loop-skips]: ../../REGULATOR_DECISIONS.md#self-loop-exit-byte-skips-outside-counting
+[d-set-matches]: ../../REGULATOR_DECISIONS.md#set-matches-in-one-array
 [d-short-like]: ../../REGULATOR_DECISIONS.md#short-like-literal-comparisons
 [d-small-byte-set]: ../../REGULATOR_DECISIONS.md#small-candidate-byte-vector-scan
 [d-start-class-filter]: ../../REGULATOR_DECISIONS.md#start-class-filter

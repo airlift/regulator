@@ -725,15 +725,17 @@ Re2Set patterns = builder.build();
 int[] matches = patterns.matchingPatternIds(input);
 ```
 
-`matchesAny` is allocation-free after the DFA is warm. `matchingPatternIds`
-allocates a primitive result array whose ordering is unspecified. A set that
-built never fails a search for memory: `build()` refuses a set whose many-match
-DFA, after its initial tables, has no room for three of the largest states it
-can reach, counting every match ID, plus the state hash table a reset keeps.
-That is everything a full cache's reset must restore, so both operations go on
-through resets. They keep `RegexpMatchMemoryLimitException` as a defensive
-check; it reports an internal invariant failure, not a budget outcome to plan
-for.
+`matchesAny` is allocation-free after the DFA is warm, and so is
+`matchingPatternIds` for an input no pattern matches. For a matching input,
+`matchingPatternIds` allocates one working array of 65 ints plus one per 32
+patterns, rounded up, and its primitive result array, whose ordering is
+unspecified. A set that built never fails a search for memory: `build()` refuses
+a set whose many-match DFA, after its initial tables, has no room for three of
+the largest states it can reach, counting every match ID, plus the state hash
+table a reset keeps. That is everything a full cache's reset must restore, so
+both operations go on through resets. They keep
+`RegexpMatchMemoryLimitException` as a defensive check; it reports an internal
+invariant failure, not a budget outcome to plan for.
 
 A set reports which patterns match, not where, so it cannot skip an empty match
 the way `setUtf8EmptyMatchBoundaries(true)` asks. A UTF-8 `FIND` set built with

@@ -5239,7 +5239,7 @@ when a full cache resets differ.
 
 On x86 the many-match search's byte loop ran at the register limit, with about
 12 values live and calls in the loop nest. Small graph differences elsewhere in
-`Dfa.searchMany` (profile pruning of once-per-search branches, whether
+`Dfa.searchManyIds` (profile pruning of once-per-search branches, whether
 `endSearch` inlined, a call on match-dense text) decided whether C2 kept the
 loop-carried state in a register or stored and reloaded it every byte, at about
 1.6 times the cost. The inline loop did so on match-dense text even before
@@ -5247,23 +5247,47 @@ many-match states held their own matches.
 
 The scan therefore runs in `scanManyBytes`, unrolled four bytes a step, so it is
 larger than `FreqInlineSize` and C2 compiles it alone. It steps through matching
-states into a 64-state buffer, and `searchMany` records them from the same
+states into a 64-state buffer, and `searchManyIds` records them from the same
 tables before handling the byte the scan stopped at. Measured with perf counters
 on Xeon 6975P-C (r8i) and Graviton (r9g), every fork kept the state in a
 register. Cycles per byte were 0.85 (r8i) and 0.91 (r9g) of the inline loop's on
 rare-match text, and 0.67 and 0.78 on match-dense text.
 
-The cost is at most one 280-byte buffer per search. A search starts without one,
-the scan treats a missing buffer as full and stops before the first byte that
-enters a matching state, and the search's own step allocates the buffer there,
-so a search that matches nothing allocates none. On Graviton each allocation costs about 230 cycles whatever its
-size, so a smaller first buffer saved nothing, while the 64-state batch keeps
-drains few on match-dense text. That allocation leaves user-agent rule sets
-whose strings match about half the time at about 1.03 times the inline loop's
-time on Graviton. Keeping the buffer in the tail of the match set's own array
-avoided the allocation but spilled the scan's state on x86, and no per-thread
-scratch fits, because the DFA instance is shared across threads.
-`TestHotMethodSize` keeps the scan above the inline limit and caps its size.
+The buffer is the head of the one array a set search allocates (see [Set Matches
+In One Array](#set-matches-in-one-array)). `TestHotMethodSize` keeps the scan
+above the inline limit and caps its size.
+
+## Set Matches In One Array
+
+A set search that asks for the matching IDs collects them in one array. The
+[many-match byte scan](#many-match-byte-scan-runs-out-of-line) steps through
+matching states into a 64-state buffer, which `Dfa.searchManyIds` records before
+handling the byte the scan stopped at. That buffer is the head of the one array
+a set search allocates: the count and 64 state slots, followed by a bitset of
+the set's member IDs, so the array holds 65 ints plus one per 32 members,
+rounded up, 328 bytes for the 371 uap-core OS atoms. A search starts without it,
+the scan treats a missing array as full and stops before the first byte that
+enters a matching state, and the search's own step allocates the array there, so
+a search that matches nothing allocates no array for its matches. On Graviton
+each allocation costs about 230 cycles whatever its size, so a smaller first
+buffer saved nothing, while the 64-state batch keeps drains few on match-dense
+text. No per-thread scratch fits, because the DFA instance is shared across
+threads.
+
+Through 2.2, each call also built a sparse set, an object and two arrays of one
+int per member zeroed on every call (3,032 bytes for the OS atoms, 7,624 for the
+945 browser atoms), and 2.2 allocated the scan's buffer separately at a text's
+first match. On Graviton the OS atom set ran 4 to 10 percent slower in 2.2 than
+in 2.1 on the user-agent corpora, where half or more of the texts match, and 4
+percent faster on crawler text, where few do. About half of the loss came from
+the separate buffer, and stalls on memory were about half the set search's
+cycles. With one array, the OS atom set takes 0.51 to 0.64 times 2.1's cycles
+per text on Graviton and the browser atom set 0.52 to 0.87 times 2.2's. On Xeon
+the OS atom set takes 0.50 times 2.2's cycles per user-agent text, the smaller
+sets' benchmark rows change by -4.9 to +0.5 percent, and the scan's four-byte
+main loop keeps its state and position in registers. An earlier layout that kept
+the buffer in the tail of the sparse set's dense array spilled the scan's state
+on x86.
 
 ## Bounded Candidate-Start Cursor
 
