@@ -22,9 +22,9 @@ documents the format. The database holds:
 - the multi-character full case folding of `CaseFolding.txt`, status F, which
   gives Trino patterns their multi-code-point folds
 - the simple uppercase and lowercase mappings of `UnicodeData.txt`, from which
-  Java patterns fold, and the unconditional multi-character mappings of
-  `SpecialCasing.txt`, which with them normalize Java property and character
-  names
+  Java patterns and `FilteredJavaRegexp` fold, and the unconditional
+  multi-character mappings of `SpecialCasing.txt`, which with them normalize
+  Java property and character names
 - the General_Category of every assigned code point, from `UnicodeData.txt`,
   and the Script of every code point `Scripts.txt` lists, which give RE2
   patterns their Unicode property groups
@@ -123,8 +123,8 @@ Moving to a new version changes every result that depends on the database.
    `unicode-names-<version>.bin`, and set `UnicodeDatabase.UNICODE_VERSION` to
    the new version.
 5. Set the version stated in both copies of `LICENSE-unicode.txt`.
-6. Update the version named in the docs, the `FilteredRe2` Javadoc, and this
-   README; `git grep -n '18\.0'` lists them.
+6. Update the version named in the docs, the filtered collections' Javadoc,
+   and this README; `git grep -n '18\.0'` lists them.
 7. Run the complete test suite. Explain every changed result, and record the
    accepted differences in `REGULATOR_DECISIONS.md` and the language
    references. A change the new version makes to an older character, which

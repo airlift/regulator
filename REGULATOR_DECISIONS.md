@@ -104,15 +104,15 @@ semantics.
   default and 64 KiB budgets, the uap-core browser atom set and a set of 2,000
   match IDs at their least budgets, repeated reset/restore, end-text
   transitions, and a 512-ID match payload.
-- A `FilteredRe2` whose atom search with its many-match DFA exceeds its budget
-  drops the DFA and searches its atoms with the NFA alone, over the same set
-  program, compiled once within the same budget. An atom search whose program
-  alone exceeds the budget or the compiler's instruction limit is left out. Such
-  a collection's `matchingPatternIds(input)` and `firstMatchResult(input)` throw
-  `IllegalStateException` rather than report no match, naming the budget needed,
-  when one is known, and its methods taking found atom IDs still work. Every
-  atom search that built, with its DFA or without, never fails a search for
-  memory.
+- A filtered collection whose atom search with its many-match DFA exceeds its
+  budget drops the DFA and searches its atoms with the NFA alone, over the same
+  set program, compiled once within the same budget. An atom search whose
+  program alone exceeds the budget or the compiler's instruction limit is left
+  out. Such a collection's `matchingPatternIds(input)` and
+  `firstMatchResult(input)` throw `IllegalStateException` rather than report no
+  match, naming the budget needed, when one is known, and its methods taking
+  found atom IDs still work. Every atom search that built, with its DFA or
+  without, never fails a search for memory.
 - Lazy reverse-program compilation still treats an insufficient reverse budget as
   an execution fallback and runs the submatch engines without a reverse DFA,
   matching upstream behavior.
@@ -209,8 +209,8 @@ Every language folds case with data from the database that
 folding does not change with the JDK. Each language keeps the rule of its
 reference engine.
 
-RE2 patterns and `FilteredRe2` canonicalization fold with Unicode 18.0 simple
-case folding (`CaseFolding.txt` statuses C and S). This is the rule of
+RE2 patterns and UTF-8 `FilteredRe2` canonicalization fold with Unicode 18.0
+simple case folding (`CaseFolding.txt` statuses C and S). This is the rule of
 upstream RE2's generated tables, so upstream tests that expect it, such as
 `(?i)i` not matching dotted capital `İ` or dotless small `ı`, apply unchanged.
 Rust patterns fold with the same rule, which is the regex crate's.
@@ -221,12 +221,13 @@ orbits; nine join the orbit of an existing letter, such as U+A7CB, which folds
 to U+0264, and U+1DF95, which folds to `ß`. One upstream expectation changes
 for this reason: `(?i)[\x00-\x{FFFD}]` also matches U+1DF95.
 
-Java patterns fold with the rule of `java.util.regex` `UNICODE_CASE`: code
-points with the same simple lower-case mapping of their simple upper-case
-mapping share a class, computed from the database's `UnicodeData.txt`
-mappings. Trino patterns fold with Unicode 18.0 full case folding
-(`CaseFolding.txt` statuses C and F), Joni's rule; its single-code-point
-classes are the RE2 orbits, and status F supplies its multi-code-point folds.
+Java patterns and `FilteredJavaRegexp` canonicalization fold with the rule of
+`java.util.regex` `UNICODE_CASE`: code points with the same simple lower-case
+mapping of their simple upper-case mapping share a class, computed from the
+database's `UnicodeData.txt` mappings. Trino patterns fold with Unicode 18.0
+full case folding (`CaseFolding.txt` statuses C and F), Joni's rule; its
+single-code-point classes are the RE2 orbits, and status F supplies its
+multi-code-point folds.
 
 Both rules previously read the running JVM's case mappings. On the JVM's own
 Unicode version they agree with the database: on JDK 26, whose data is Unicode
@@ -5032,9 +5033,9 @@ prefilter from its end, so the same atom can have a different ID in each.
 
 ## Prefilter Source Tree
 
-`FilteredRe2` builds each pattern's prefilter from the parse tree it compiles
-that pattern from, so the prefilter and the program see the same tree. A
-compiled `Re2` does not keep its tree; see
+Each filtered collection builds each pattern's prefilter from the parse tree it
+compiles that pattern from, so the prefilter and the program see the same tree.
+A compiled pattern does not keep its tree; see
 [Memory Budgets And DFA Caching](#memory-budgets-and-dfa-caching) for what
 it keeps for its reverse program.
 
@@ -5065,6 +5066,46 @@ upstream's heuristic would remove 6 of 197 AND edges in the browser section and
 8 of 227 in the OS section and report the same candidates as Regulator for
 every test user agent; keeping those edges costs about 12% and 16% more edge
 visits when walking up from matched atoms.
+
+## Language-Specific Filtered Collections
+
+Each filtered collection holds the patterns of one language, and the
+collections share the same matching operations; only `FilteredRe2` has an
+encoding and static canonicalization helpers. Each is a thin class over one
+package-private core, `FilteredPatterns`, which holds the prefilter tree, the
+atoms, the atom search, and the candidate loops, and verifies candidates through
+the language's compiled patterns. A collection parses each pattern with its
+language's parser, compiles the pattern from that parse, and builds the
+pattern's prefilter from the same parse (`Prefilter.fromParsed`), simplified
+with the language's dialect and case folding as the compiler simplifies it.
+
+Each collection parses its own patterns because the languages differ in what a
+pattern matches. Choosing candidates for one language's patterns with another
+language's collection, such as taking `FilteredRe2`'s matches as the candidates
+for Java patterns, is unsound: that collection verifies with its own engine,
+which rejects text the other language matches. Java's `\s` matches the line
+tabulation (U+000B) and RE2's does not, so for the uap-core rule
+`^(go-cli)\s(\d+)\.(\d+).(\S+)`, RE2 rejects `go-cli\u000B1.2.3`, which Java
+matches. The difference also reaches the atoms: on the uap-core rules, Java's
+`\s` gives four rules one more atom each, 947 browser atoms and 373 OS atoms
+against RE2's 945 and 371.
+
+Each collection canonicalizes atoms and text with its language's case folding:
+
+- A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
+  `FilteredRe2` lowercases ASCII letters only.
+- `FilteredJavaRegexp` uses Java's case classes,
+  `toLowerCase(toUpperCase(codePoint))`.
+
+Any rule that maps atoms and text one code point at a time and folds ASCII
+letters keeps every matching pattern a candidate. A parse spells out a
+case-insensitive character as a class of its case class's members, each of
+which gives its own atom, except an ASCII letter, whose case-folded literal
+matches the letter in either case and no other code point. The language's own
+folding maps each case class to one code point, so a case-insensitive character
+gives one atom. Java's case class of i holds dotted capital I and dotless small
+i, which RE2's folding keeps apart, so Java's `(?iu)fix` has the single atom
+`fix`, where RE2's folding would give `fix`, `fİx`, and `fıx`.
 
 ## Match-Every-Byte Shortcut
 
@@ -5184,19 +5225,19 @@ original Slice and stores absolute logical offsets.
 
 ## Immutable Multi-Pattern APIs
 
-`Re2Set` and `FilteredRe2` use builders for pattern collection and return
-immutable compiled objects. This removes public add/compile/match state machines
-and makes empty collections fully usable. High-level match results use primitive
-pattern-ID arrays instead of caller-mutated boxed lists. A `FilteredRe2`
-collection uses one encoding and exposes its immutable canonical atom list.
-Callers scan `canonicalizeText(input)` and pass primitive atom IDs from the
-external scanner; mixed UTF-8 and Latin-1 patterns are rejected by the builder.
-Upstream's `FilteredRE2` leaves the atom search to its caller by design. A
-`FilteredRe2` also builds one, an `Re2Set` of the quoted atoms, so
-`matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call and
-the first match is found once. An atom search whose many-match DFA exceeds its
-budget keeps its program alone, within the same budget, searched with the NFA,
-which finds the same atoms. Its work at each text byte grows with the atom
+`Re2Set` and the filtered collections use builders for pattern collection and
+return immutable compiled objects. This removes public add/compile/match state
+machines and makes empty collections fully usable. High-level match results use
+primitive pattern-ID arrays instead of caller-mutated boxed lists. A
+`FilteredRe2` collection uses one encoding and exposes its immutable canonical
+atom list. Callers scan `canonicalizeText(input)` and pass primitive atom IDs
+from the external scanner; mixed UTF-8 and Latin-1 patterns are rejected by the
+builder. Upstream's `FilteredRE2` leaves the atom search to its caller by
+design. A filtered collection also builds one, an `Re2Set` of the quoted atoms,
+so `matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call
+and the first match is found once. An atom search whose many-match DFA exceeds
+its budget keeps its program alone, within the same budget, searched with the
+NFA, which finds the same atoms. Its work at each text byte grows with the atom
 count, and each search allocates working memory sized to the atom program, where
 the DFA takes one cached step per byte. An atom search whose program alone
 exceeds the budget is left out, so the collection still builds as it did before

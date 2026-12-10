@@ -44,6 +44,11 @@ enum AtomCanonicalization
 {
     /// RE2's simple case folding over UTF-8: each code point becomes its simple fold.
     RE2_UTF8(CaseFolding.RE2),
+    /// Java's case classes over UTF-8: each code point becomes
+    /// `toLowerCase(toUpperCase(codePoint))`, the fold its whole case class shares. Java's
+    /// `(?iu)fix` has the one atom `fix`, where [#RE2_UTF8], which keeps dotted capital I and
+    /// dotless small i apart from i, would give three.
+    JAVA_UTF8(CaseFolding.JAVA),
     /// RE2's Latin-1 rule: each byte is one character, and ASCII letters become lowercase.
     RE2_LATIN1(null);
 

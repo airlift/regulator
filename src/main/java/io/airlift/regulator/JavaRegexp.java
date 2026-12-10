@@ -278,9 +278,23 @@ public sealed class JavaRegexp
         requireNonNull(pattern, "pattern is null");
         requireNonNull(options, "options is null");
         Slice patternCopy = pattern.copy();
-        CompileInputs inputs = new CompileInputs(patternCopy, options.parseFlags(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        ParseResult parsed = JavaRegexpParser.parse(patternCopy, inputs.parseFlags());
-        JavaRegexp compiled = create(analyzeParsed(patternCopy, parsed, inputs.parseFlags(), inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.JAVA, scanPlanMode), inputs);
+        int parseFlags = options.parseFlags();
+        return compileParsed(patternCopy, JavaRegexpParser.parse(patternCopy, parseFlags), parseFlags, options, scanPlanMode);
+    }
+
+    /// Compiles `parsed`, the parse of `pattern` under `parseFlags`, as [#compile(Slice,Options)]
+    /// compiles `pattern`. A compiled pattern does not keep its parse tree, so FilteredJavaRegexp
+    /// parses the pattern itself and builds its prefilter from the tree. The caller passes a private
+    /// snapshot that it never mutates.
+    static JavaRegexp compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options)
+    {
+        return compileParsed(pattern, parsed, parseFlags, options, ScanPlanMode.DEFAULT);
+    }
+
+    private static JavaRegexp compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
+    {
+        CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
+        JavaRegexp compiled = create(analyzeParsed(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.JAVA, scanPlanMode), inputs);
         if (inputs.generateBytecode()) {
             JavaRegexp generated = CompiledScanJavaRegexp.create(compiled);
             if (generated != null) {
@@ -318,6 +332,12 @@ public sealed class JavaRegexp
     public final int hashCode()
     {
         return hash;
+    }
+
+    /// The byte distribution this pattern was compiled with, which other patterns may share.
+    ByteFrequencies byteFrequencies()
+    {
+        return compileInputs.byteFrequencies();
     }
 
     @Override

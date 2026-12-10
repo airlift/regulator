@@ -37,6 +37,15 @@ workspace on each call. Iterating with a matcher can cost less for short inputs
 or one-off counts; reusing that matcher can also avoid workspace allocations.
 Compare the complete operation on your workload.
 
+`FilteredJavaRegexp` prefilters a large collection of Java patterns by the
+literal atoms each one requires; see
+[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). Its atoms
+for a pattern can differ from those `FilteredRe2` gives the same pattern: it
+canonicalizes atoms and text with Java's case classes, and Java's `\s` also
+matches the line tabulation, as
+[Language-Specific Filtered Collections](../../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
+records.
+
 ## Matching
 
 A matcher region set with `matcher.reset(input, start, end)` behaves like a JDK

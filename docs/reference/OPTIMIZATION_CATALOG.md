@@ -314,9 +314,9 @@ answer, or reject the input before any engine runs.
   RE2 [O-RE2-018].
 - **Where:** `PrefilterTree.regexpMatches`, `PrefilterTree.Builder.build`,
   `PrefilterTree.EntrySet`, `PrefilterTree.AndCounts`
-- **Applies when:** Every `FilteredRe2` candidate selection with at least one
-  matched atom; a collection whose prefilters are all single atoms skips the
-  AND and OR walk and collects the matched atoms' patterns directly
+- **Applies when:** Every filtered collection's candidate selection with at
+  least one matched atom; a collection whose prefilters are all single atoms
+  skips the AND and OR walk and collects the matched atoms' patterns directly
 - **What it does:** The build numbers atoms, ORs, and ANDs in three ranges and
   packs each entry's parents and patterns into flat arrays, merging repeated
   children and replacing an operator with one distinct child by that child. A
@@ -1476,7 +1476,7 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
 - **Where:** `Dfa.searchManyIds`, `Dfa.newManyMatches`, `Nfa.searchManyIds`,
   `Re2Set.matchingPatternIds`
 - **Applies when:** Every `Re2Set.matchingPatternIds` search, and so every
-  `FilteredRe2` atom search
+  filtered collection's atom search
 - **What it does:** A search allocates no working array for its matches until
   the text's first match, then one array that holds the byte scan's buffered
   matching states followed by a bitset of the matched IDs, 65 ints plus one

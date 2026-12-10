@@ -230,8 +230,8 @@ that rule. The rules are:
 
 - RE2: Unicode 18.0 simple case folding, `CaseFolding.txt` statuses C and S,
   from the pinned database. Upstream RE2's generated tables use the same rule
-  with Unicode 15.1 data. `FilteredRe2` canonicalizes atoms and text to the
-  code point each class folds to, as upstream's prefilter does.
+  with Unicode 15.1 data. A UTF-8 `FilteredRe2` canonicalizes atoms and text
+  to the code point each class folds to, as upstream's prefilter does.
 - Rust: the RE2 rule, which is the regex crate's. The crate's tables are
   Unicode 16.0 data, and every simple fold Unicode added since involves a
   character added since.
@@ -243,7 +243,8 @@ that rule. The rules are:
   validate the resulting equivalence classes. The closing characters of
   case-insensitive ranges come from the database's simple case folding; the
   [Java reference](../reference/languages/JAVA_REGEXP.md) states how ranges
-  match.
+  match. `FilteredJavaRegexp` canonicalizes atoms and text to the code point
+  each case class folds to.
 - Trino: Unicode 18.0 full case folding, `CaseFolding.txt` statuses C and F,
   the rule Joni folds with. Its simple classes are the RE2 rule's, whose tables
   it shares, so dotted capital I and dotless small i stay out of the class of
@@ -272,7 +273,9 @@ Unicode data is read on first use, not on every compilation:
   a case-folded literal. The RE2 rule is also initialized by the first
   `FilteredRe2.Builder.add` of a UTF-8 pattern whose prefilter builds a
   canonical atom, and by the first `FilteredRe2` canonicalization of UTF-8
-  text or of a code point. Each rule derives its tables from the database's
+  text or of a code point. The Java rule is also initialized by the first such
+  `FilteredJavaRegexp.Builder.add` and the first `FilteredJavaRegexp`
+  canonicalization of text. Each rule derives its tables from the database's
   sparse lists of mappings: RE2 and Trino share the tables of its simple case
   folding, and Java derives its own from its case mappings. A rule's simple
   folds and orbit successors are two-stage tables that hold only the blocks of

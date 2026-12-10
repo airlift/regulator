@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
@@ -183,6 +184,7 @@ public class TestRetainedSize
         assertThat(overBudget.atomSearchForDiagnostics()).as("an atom search over a 1-byte budget is left out").isNull();
         assertThatThrownBy(() -> overBudget.matchingPatternIds(TEXT)).isInstanceOf(IllegalStateException.class);
         assertMatchesHeapGraph("FilteredRe2 whose atom search exceeds its budget (keeps no atom search)", TestRetainedSize::atomSearchOverBudget, (_, _) -> {}, FilteredRe2::retainedSizeInBytes);
+        assertMatchesHeapGraph("FilteredJavaRegexp after one-call matching (atom search DFA)", TestRetainedSize::javaPrefilterDag, FilteredJavaRegexp::matchingPatternIds, FilteredJavaRegexp::retainedSizeInBytes);
 
         Re2 pattern = Re2.compile(Slices.utf8Slice("(\\w*)(\\w)"));
         RegexpMatcher matcher = pattern.matcher(TEXT);
@@ -269,17 +271,13 @@ public class TestRetainedSize
     // The DFAs of a compiled pattern, or of a collection's patterns and its atom search.
     private static List<Dfa.DfaInstance> dfas(Object object)
     {
-        List<Dfa.DfaInstance> dfas = new ArrayList<>();
         if (object instanceof FilteredRe2 filtered) {
-            for (int patternId = 0; patternId < filtered.patternCount(); patternId++) {
-                dfas.addAll(dfas(filtered.pattern(patternId)));
-            }
-            Re2Set atomSearch = filtered.atomSearchForDiagnostics();
-            if (atomSearch != null && atomSearch.dfaForDiagnostics() != null) {
-                dfas.add(atomSearch.dfaForDiagnostics());
-            }
-            return dfas;
+            return collectionDfas(filtered.patternCount(), filtered::pattern, filtered.atomSearchForDiagnostics());
         }
+        if (object instanceof FilteredJavaRegexp filtered) {
+            return collectionDfas(filtered.patternCount(), filtered::pattern, filtered.atomSearchForDiagnostics());
+        }
+        List<Dfa.DfaInstance> dfas = new ArrayList<>();
         if (!(object instanceof CompiledPattern pattern)) {
             return dfas;
         }
@@ -293,6 +291,18 @@ public class TestRetainedSize
                     dfas.add(dfa);
                 }
             }
+        }
+        return dfas;
+    }
+
+    private static List<Dfa.DfaInstance> collectionDfas(int patternCount, IntFunction<CompiledPattern> patterns, Re2Set atomSearch)
+    {
+        List<Dfa.DfaInstance> dfas = new ArrayList<>();
+        for (int patternId = 0; patternId < patternCount; patternId++) {
+            dfas.addAll(dfas(patterns.apply(patternId)));
+        }
+        if (atomSearch != null && atomSearch.dfaForDiagnostics() != null) {
+            dfas.add(atomSearch.dfaForDiagnostics());
         }
         return dfas;
     }
@@ -346,6 +356,19 @@ public class TestRetainedSize
         for (int i = 0; i < 10; i++) {
             builder.add(Slices.utf8Slice("(sherlock" + i + "|holmes" + i + ").*watson" + i), Re2.Options.defaults());
             builder.add(Slices.utf8Slice("keyword" + i), Re2.Options.defaults());
+        }
+        return builder.build();
+    }
+
+    // The Java patterns of prefilterDag, case-insensitive with Unicode case so its classes fold.
+    private static FilteredJavaRegexp javaPrefilterDag()
+    {
+        JavaRegexp.Options options = JavaRegexp.Options.defaults().setCaseInsensitive(true).setUnicodeCase(true);
+        FilteredJavaRegexp.Builder builder = FilteredJavaRegexp.builder();
+        builder.add(Slices.utf8Slice(".*"), options);
+        for (int i = 0; i < 10; i++) {
+            builder.add(Slices.utf8Slice("(sherlock" + i + "|holmes" + i + ").*watson" + i), options);
+            builder.add(Slices.utf8Slice("keyword" + i), options);
         }
         return builder.build();
     }
