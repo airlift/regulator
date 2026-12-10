@@ -84,7 +84,7 @@ another and with its oracle, and shrinks each disagreement to a replay line.
 | `BitState.java` | `re2/bitstate.cc` |
 | `Re2.java`, `CompiledPattern.java` | `re2/re2.cc`, `re2/re2.h` |
 | `Re2Set.java` | `re2/set.cc`, `re2/set.h` |
-| `FilteredRe2.java`, `Prefilter.java` | `re2/filtered_re2.cc`, `re2/prefilter.cc` |
+| `FilteredRe2.java`, `FilteredPatterns.java`, `Prefilter.java` | `re2/filtered_re2.cc`, `re2/prefilter.cc` |
 | test-scope `Backtrack.java` | `re2/testing/backtrack.cc` |
 
 ## Scope and review

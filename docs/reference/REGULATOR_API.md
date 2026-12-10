@@ -760,6 +760,10 @@ int[] matches = rules.matchingPatternIds(input);
 FilteredRe2.PatternMatch first = rules.firstMatchResult(input);
 ```
 
+Each pattern keeps the compile budget of its options, which also bounds its
+prefilter's expansion: a pattern whose expansion exceeds it is left unfiltered
+and considered for every text.
+
 `build()` compiles an atom search beside the patterns: an `Re2Set` in `FIND`
 mode with one quoted member for each atom, in the collection's encoding, whose
 member ID is the atom's index in `atoms()`. A collection without atoms has no

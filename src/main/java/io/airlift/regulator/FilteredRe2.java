@@ -13,17 +13,11 @@
  */
 package io.airlift.regulator;
 
-import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.OptionalLong;
-import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
 
@@ -51,54 +45,16 @@ public final class FilteredRe2
     }
 
     private static final int DEFAULT_MINIMUM_ATOM_LENGTH = 3;
-    // No atom search budget compiles the atoms.
-    private static final long ATOM_SEARCH_FITS_NO_BUDGET = -1;
-    private static final int[] EMPTY_INT_ARRAY = new int[0];
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(FilteredRe2.class);
+    private static final FilteredPatterns.Verifier<Re2> VERIFIER = FilteredPatterns.compiledPatternVerifier(Re2::byteFrequencies);
 
-    private final int minimumAtomLength;
-    private final List<Re2> patterns;
-    private final PrefilterTree prefilterTree;
-    private final List<Slice> atoms;
+    private final FilteredPatterns<Re2> core;
     private final Re2.Options.Encoding encoding;
-    private final long atomSearchMaxMemory;
-    // A FIND set whose member ID is each atom's index in atoms, searched with the NFA alone when
-    // the set with its many-match DFA exceeds atomSearchMaxMemory but its program does not, or null
-    // when there are no atoms or the program exceeds atomSearchMaxMemory or the compiler's
-    // instruction limit. Null with atoms means the methods that search the atoms themselves cannot
-    // run.
-    private final Re2Set atomSearch;
-    // The lower bound on the budget the atom search with its many-match DFA needs, as the set
-    // reported it for its missing DFA or the failed set build proved it for a rejected program;
-    // ATOM_SEARCH_FITS_NO_BUDGET when its program exceeds the compiler's instruction limit, which
-    // no budget lifts; or 0 when no bound is known or the DFA was built. Only the number is kept:
-    // the failed build's exception can hold compiler state.
-    private final long atomSearchRequiredMaxMemory;
-    // The hash of the minimum atom length, the atom search budget, and the patterns, which decide
-    // equality, computed when the collection compiles.
-    private final int hash;
 
-    private FilteredRe2(
-            int minimumAtomLength,
-            List<Re2> patterns,
-            PrefilterTree prefilterTree,
-            List<Slice> atoms,
-            Re2.Options.Encoding encoding,
-            long atomSearchMaxMemory,
-            Re2Set atomSearch,
-            long atomSearchRequiredMaxMemory)
+    private FilteredRe2(FilteredPatterns<Re2> core, Re2.Options.Encoding encoding)
     {
-        this.minimumAtomLength = minimumAtomLength;
-        this.patterns = List.copyOf(patterns);
-        this.prefilterTree = requireNonNull(prefilterTree, "prefilterTree is null");
-        this.atoms = atoms.stream()
-                .map(Slice::copy)
-                .toList();
+        this.core = requireNonNull(core, "core is null");
         this.encoding = requireNonNull(encoding, "encoding is null");
-        this.atomSearchMaxMemory = atomSearchMaxMemory;
-        this.atomSearch = atomSearch;
-        this.atomSearchRequiredMaxMemory = atomSearchRequiredMaxMemory;
-        this.hash = 31 * (31 * minimumAtomLength + Long.hashCode(atomSearchMaxMemory)) + this.patterns.hashCode();
     }
 
     /// Creates a single-use builder with the default three-byte minimum atom length.
@@ -116,22 +72,20 @@ public final class FilteredRe2
     /// Returns the number of compiled patterns.
     public int patternCount()
     {
-        return patterns.size();
+        return core.patternCount();
     }
 
     /// Returns the compiled pattern with the supplied pattern ID.
     public Re2 pattern(int patternId)
     {
-        return patterns.get(patternId);
+        return core.pattern(patternId);
     }
 
     /// Returns copies of the distinct canonical atoms that a caller supplying found atom IDs must
     /// search for. The atoms are matched literally against [#canonicalizeText(Slice)].
     public List<Slice> atoms()
     {
-        return atoms.stream()
-                .map(Slice::copy)
-                .toList();
+        return core.atoms();
     }
 
     /// Returns an estimate of the heap bytes this collection retains now, plus the native memory of
@@ -145,32 +99,7 @@ public final class FilteredRe2
     /// leak.
     public long retainedSizeInBytes()
     {
-        long size = INSTANCE_SIZE + RetainedSizeSupport.unmodifiableListSize(patterns) + prefilterTree.estimatedRetainedSize() +
-                (atomSearch == null ? 0 : atomSearch.retainedSizeInBytes());
-        // Each pattern counts its custom byte distribution, which patterns added with the same
-        // one share, so a shared distribution is counted once.
-        Set<ByteFrequencies> countedFrequencies = null;
-        for (Re2 pattern : patterns) {
-            size += pattern.retainedSizeInBytes();
-            ByteFrequencies frequencies = pattern.byteFrequencies();
-            long frequenciesSize = frequencies.estimatedRetainedSize();
-            if (frequenciesSize != 0) {
-                if (countedFrequencies == null) {
-                    countedFrequencies = Collections.newSetFromMap(new IdentityHashMap<>());
-                }
-                if (!countedFrequencies.add(frequencies)) {
-                    size -= frequenciesSize;
-                }
-            }
-        }
-        // The atoms are a list from Stream.toList, which holds an array of exactly their count.
-        if (!atoms.isEmpty()) {
-            size += RetainedSizeSupport.instanceSize(atoms.getClass()) + SizeOf.sizeOfObjectArray(atoms.size());
-        }
-        for (Slice atom : atoms) {
-            size += atom.getRetainedSize();
-        }
-        return size;
+        return INSTANCE_SIZE + core.retainedSizeInBytes();
     }
 
     /// Returns a lower bound on the budget a rebuilt collection needs for its atom search's
@@ -183,7 +112,7 @@ public final class FilteredRe2
     /// for an atom search past the compiler's instruction limit, which no budget lifts.
     public OptionalLong atomSearchRequiredMaxMemoryBytes()
     {
-        return atomSearchRequiredMaxMemory > 0 ? OptionalLong.of(atomSearchRequiredMaxMemory) : OptionalLong.empty();
+        return core.atomSearchRequiredMaxMemoryBytes();
     }
 
     /// Returns the encoding shared by every pattern in this collection.
@@ -199,42 +128,7 @@ public final class FilteredRe2
     /// text lowercases ASCII letters and preserves every other byte.
     public Slice canonicalizeText(Slice text)
     {
-        requireNonNull(text, "text is null");
-        DynamicSliceOutput output = new DynamicSliceOutput(text.length());
-        byte[] bytes = text.byteArray();
-        int index = text.byteArrayOffset();
-        int end = index + text.length();
-
-        if (encoding == Re2.Options.Encoding.LATIN1) {
-            for (; index < end; index++) {
-                output.writeByte(canonicalizeLatin1Byte(bytes[index] & 0xFF));
-            }
-            return output.slice();
-        }
-
-        // ASCII folds to ASCII, so an ASCII byte is replaced without decoding. Any other byte that
-        // decodes alone is invalid and preserved; every longer decode is a valid scalar value, which
-        // indexes the table directly.
-        byte[] asciiSimpleFolds = CaseFolding.RE2.asciiSimpleFolds();
-        CodePointTable simpleFolds = CaseFolding.RE2.simpleFoldTable();
-        while (index < end) {
-            byte value = bytes[index];
-            if (value >= 0) {
-                output.writeByte(asciiSimpleFolds[value]);
-                index++;
-                continue;
-            }
-            long decoded = Utf8.decode(bytes, index, end);
-            int width = Utf8.decodedWidth(decoded);
-            if (width == 1) {
-                output.writeByte(value);
-            }
-            else {
-                Utf8.encode(output, simpleFolds.get(Utf8.decodedCodePoint(decoded)));
-            }
-            index += width;
-        }
-        return output.slice();
+        return core.canonicalizeText(text);
     }
 
     /// Canonicalizes one Unicode code point using the rule used to construct UTF-8 atoms.
@@ -243,57 +137,32 @@ public final class FilteredRe2
     ///         neither of which has a fold; a surrogate in a pattern gives no atom
     public static int canonicalizeUnicodeCodePoint(int codePoint)
     {
-        if (!Character.isValidCodePoint(codePoint) ||
-                (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE)) {
-            throw new IllegalArgumentException("invalid Unicode code point: " + codePoint);
-        }
-        return CaseFolding.RE2.simpleFold(codePoint);
+        return AtomCanonicalization.RE2_UTF8.canonicalizeCodePoint(codePoint);
     }
 
     /// Canonicalizes one unsigned Latin-1 byte using the rule used to construct Latin-1 atoms.
     public static int canonicalizeLatin1Byte(int value)
     {
-        if (value < 0 || value > 0xFF) {
-            throw new IllegalArgumentException("not an unsigned byte: " + value);
-        }
-        if (value >= 'A' && value <= 'Z') {
-            return value + ('a' - 'A');
-        }
-        return value;
+        return AtomCanonicalization.canonicalizeLatin1Byte(value);
     }
 
     /// Returns ascending pattern IDs that may match based only on the supplied atom IDs. IDs that
     /// name no atom in [#atoms()] are ignored, and a repeated ID counts once.
     public int[] potentialPatternIds(int[] matchedAtomIds)
     {
-        requireNonNull(matchedAtomIds, "matchedAtomIds is null");
-        return prefilterTree.regexpMatches(matchedAtomIds);
+        return core.potentialPatternIds(matchedAtomIds);
     }
 
     /// Returns ascending IDs of every pattern that matches after atom prefiltering.
     public int[] matchingPatternIds(Slice text, int[] matchedAtomIds)
     {
-        requireNonNull(text, "text is null");
-        int[] potentialPatternIds = potentialPatternIds(matchedAtomIds);
-        int matchingPatternCount = 0;
-        for (int patternId : potentialPatternIds) {
-            if (patterns.get(patternId).find(text)) {
-                potentialPatternIds[matchingPatternCount] = patternId;
-                matchingPatternCount++;
-            }
-        }
-        return matchingPatternCount == potentialPatternIds.length ? potentialPatternIds : Arrays.copyOf(potentialPatternIds, matchingPatternCount);
+        return core.matchingPatternIds(text, matchedAtomIds);
     }
 
+    /// Returns the first pattern in ID order that matches after atom prefiltering, or -1.
     public int firstMatchingPatternId(Slice text, int[] matchedAtomIds)
     {
-        requireNonNull(text, "text is null");
-        for (int patternId : potentialPatternIds(matchedAtomIds)) {
-            if (patterns.get(patternId).find(text)) {
-                return patternId;
-            }
-        }
-        return -1;
+        return core.firstMatchingPatternId(text, matchedAtomIds);
     }
 
     /// Returns ascending IDs of every pattern that matches `text`, searching the atoms itself.
@@ -306,7 +175,7 @@ public final class FilteredRe2
     ///         compiler's instruction limit, so the collection has none
     public int[] matchingPatternIds(Slice text)
     {
-        return matchingPatternIds(text, matchedAtomIds(text));
+        return core.matchingPatternIds(text);
     }
 
     /// Returns the first pattern in ID order that matches `text`, with its match, or `null` when no
@@ -320,39 +189,14 @@ public final class FilteredRe2
     ///         compiler's instruction limit, so the collection has none
     public PatternMatch firstMatchResult(Slice text)
     {
-        for (int patternId : potentialPatternIds(matchedAtomIds(text))) {
-            MatchResult result = patterns.get(patternId).findResult(text);
-            if (result != null) {
-                return new PatternMatch(patternId, result);
-            }
-        }
-        return null;
-    }
-
-    // The IDs of the atoms found in the canonical copy of text, in no particular order; the
-    // prefilter tree marks each atom's entries and needs no order.
-    private int[] matchedAtomIds(Slice text)
-    {
-        requireNonNull(text, "text is null");
-        // Checked first: a collection without its atom search must not report that no atom matched.
-        if (atomSearch == null && !atoms.isEmpty()) {
-            if (atomSearchRequiredMaxMemory == ATOM_SEARCH_FITS_NO_BUDGET) {
-                throw new IllegalStateException("FilteredRe2 atom search over the collection's %s atoms exceeds the compiler's instruction limit, so no atomSearchMaxMemory compiles it; only the methods taking found atom IDs work".formatted(atoms.size()));
-            }
-            String required = atomSearchRequiredMaxMemory > 0 ? " and needs at least %s bytes".formatted(atomSearchRequiredMaxMemory) : "";
-            throw new IllegalStateException("FilteredRe2 atom search over the collection's %s atoms exceeds atomSearchMaxMemory (%s bytes)%s; rebuild the collection with a larger FilteredRe2.Builder.setAtomSearchMaxMemory".formatted(atoms.size(), atomSearchMaxMemory, required));
-        }
-        if (atomSearch == null) {
-            return EMPTY_INT_ARRAY;
-        }
-        return atomSearch.matchingPatternIds(canonicalizeText(text));
+        return core.firstMatchResult(text, PatternMatch::new);
     }
 
     // The atom search, or null when there are no atoms or its program exceeds its budget or the
     // compiler's instruction limit.
     Re2Set atomSearchForDiagnostics()
     {
-        return atomSearch;
+        return core.atomSearchForDiagnostics();
     }
 
     /// Returns whether `other` is a collection built with the same minimum atom length and atom
@@ -365,44 +209,30 @@ public final class FilteredRe2
         if (this == other) {
             return true;
         }
-        if (!(other instanceof FilteredRe2 that)) {
-            return false;
-        }
-        return hash == that.hash &&
-                minimumAtomLength == that.minimumAtomLength &&
-                atomSearchMaxMemory == that.atomSearchMaxMemory &&
-                patterns.equals(that.patterns);
+        return other instanceof FilteredRe2 that && core.equals(that.core);
     }
 
     @Override
     public int hashCode()
     {
-        return hash;
+        return core.hashCode();
     }
 
     public static final class Builder
     {
-        private final int minimumAtomLength;
-        private final List<Re2> patterns = new ArrayList<>();
-        private final PrefilterTree.Builder prefilterTreeBuilder;
+        private final FilteredPatterns.Builder<Re2> core;
         private Re2.Options.Encoding encoding;
-        private long atomSearchMaxMemory = Re2.Options.DEFAULT_MAX_MEMORY;
-        private boolean built;
 
         private Builder(int minimumAtomLength)
         {
-            if (minimumAtomLength < 0) {
-                throw new IllegalArgumentException("minimumAtomLength is negative: " + minimumAtomLength);
-            }
-            this.minimumAtomLength = minimumAtomLength;
-            prefilterTreeBuilder = new PrefilterTree.Builder(minimumAtomLength);
+            core = new FilteredPatterns.Builder<>("FilteredRe2", VERIFIER, minimumAtomLength);
         }
 
         /// Compiles and adds a copied pattern, returning its stable pattern ID. If validation or
         /// compilation fails, the builder remains unchanged.
         public int add(Slice pattern, Re2.Options options)
         {
-            requireNotBuilt();
+            core.requireNotBuilt();
             requireNonNull(pattern, "pattern is null");
             requireNonNull(options, "options is null");
             Re2.Options.Encoding patternEncoding = options.encoding();
@@ -414,11 +244,9 @@ public final class FilteredRe2
             int parseFlags = options.parseFlags();
             ParseResult parsed = RegexpParser.parse(patternCopy, parseFlags, options.syntaxOptions());
             Re2 compiledPattern = Re2.compileParsed(patternCopy, parsed, parseFlags, options);
-            Prefilter prefilter = Prefilter.fromRegexp(parsed.regexp());
+            Prefilter prefilter = Prefilter.fromParsed(parsed, Compiler.Dialect.RE2, atomCanonicalization(patternEncoding), options.maxMemory());
 
-            int patternId = patterns.size();
-            patterns.add(compiledPattern);
-            prefilterTreeBuilder.add(prefilter);
+            int patternId = core.add(compiledPattern, prefilter);
             if (encoding == null) {
                 encoding = patternEncoding;
             }
@@ -428,8 +256,7 @@ public final class FilteredRe2
         /// Returns the number of patterns added so far.
         public int size()
         {
-            requireNotBuilt();
-            return patterns.size();
+            return core.size();
         }
 
         /// Sets the positive compilation and DFA-cache memory budget, in bytes, of the atom search
@@ -447,11 +274,7 @@ public final class FilteredRe2
         /// rebuild needs for the atom search's DFA, when one is known.
         public Builder setAtomSearchMaxMemory(long bytes)
         {
-            requireNotBuilt();
-            if (bytes <= 0) {
-                throw new IllegalArgumentException("atomSearchMaxMemory must be greater than zero: " + bytes);
-            }
-            atomSearchMaxMemory = bytes;
+            core.setAtomSearchMaxMemory(bytes);
             return this;
         }
 
@@ -464,54 +287,16 @@ public final class FilteredRe2
         /// [#setAtomSearchMaxMemory(long)] describes both outcomes.
         public FilteredRe2 build()
         {
-            requireNotBuilt();
-            built = true;
-            PrefilterTree prefilterTree = prefilterTreeBuilder.build();
-            List<Slice> atoms = prefilterTreeBuilder.atoms();
             Re2.Options.Encoding collectionEncoding =
                     encoding == null ? Re2.Options.Encoding.UTF8 : encoding;
-            // A set whose program fits its budget and whose DFA does not is searched with the NFA,
-            // which needs no DFA beside the program, and reports the budget its DFA needs.
-            Re2Set atomSearch = null;
-            long atomSearchRequiredMaxMemory = 0;
-            try {
-                atomSearch = buildAtomSearch(atoms, collectionEncoding);
-                if (atomSearch != null) {
-                    atomSearchRequiredMaxMemory = atomSearch.dfaRequiredMaxMemory();
-                }
-            }
-            catch (RegexpCompileMemoryLimitException e) {
-                // The program does not fit the budget or the compiler's instruction limit. The
-                // methods taking found atom IDs need no atom search, so the collection builds
-                // without it. Any other compile failure of quoted atoms is a bug, and propagates.
-                atomSearchRequiredMaxMemory = e.fitsNoBudget() ? ATOM_SEARCH_FITS_NO_BUDGET : e.requiredMaxMemoryBytes().orElse(0);
-            }
-            return new FilteredRe2(minimumAtomLength, patterns, prefilterTree, atoms, collectionEncoding, atomSearchMaxMemory, atomSearch, atomSearchRequiredMaxMemory);
+            return new FilteredRe2(core.build(atomCanonicalization(collectionEncoding)), collectionEncoding);
         }
 
-        // A FIND set with each atom, quoted, as the member whose ID is the atom's index, searched
-        // with the NFA alone when its many-match DFA does not fit, or null when there are no
-        // atoms. The atoms are canonical bytes matched literally: a Latin-1 set reads each byte as
-        // one character, and a UTF-8 atom holds only whole code points, which a UTF-8 set reads as
-        // their bytes.
-        private Re2Set buildAtomSearch(List<Slice> atoms, Re2.Options.Encoding collectionEncoding)
+        // A Latin-1 collection reads atoms and text as bytes and lowercases ASCII letters; a UTF-8
+        // collection folds them with RE2's simple case folding.
+        private static AtomCanonicalization atomCanonicalization(Re2.Options.Encoding encoding)
         {
-            if (atoms.isEmpty()) {
-                return null;
-            }
-            Re2.Options options = collectionEncoding == Re2.Options.Encoding.LATIN1 ? Re2.Options.latin1() : Re2.Options.defaults();
-            Re2Set.Builder builder = Re2Set.builder(options.setMaxMemory(atomSearchMaxMemory), Re2Set.MatchMode.FIND);
-            for (Slice atom : atoms) {
-                builder.add(Re2.quote(atom));
-            }
-            return builder.buildFallingBackToNfa();
-        }
-
-        private void requireNotBuilt()
-        {
-            if (built) {
-                throw new IllegalStateException("FilteredRe2 builder has already built a collection");
-            }
+            return encoding == Re2.Options.Encoding.LATIN1 ? AtomCanonicalization.RE2_LATIN1 : AtomCanonicalization.RE2_UTF8;
         }
     }
 }

@@ -310,7 +310,8 @@ folding from the pinned database:
 - the Java, Trino, and Rust word boundaries of `EmptyOp`
 - Java's property-name normalization and `\N{name}`, and Trino's capture
   names
-- the canonicalization of `FilteredRe2` and `Prefilter`
+- the atom and text canonicalization of the filtered collections
+  (`AtomCanonicalization`) and `Prefilter`
 
 ## Correctness contract
 

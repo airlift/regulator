@@ -5204,7 +5204,8 @@ it had one: the methods taking found atom IDs keep working, and the input-only
 methods throw. A budget of one byte opts out of the atom search. Building a
 pattern's prefilter stops after upstream's 100,000 visits of the simplified
 regexp, and such a pattern is left unfiltered, always a candidate, as upstream
-does.
+does. Each pattern's compile budget also bounds its prefilter's expansion; a
+pattern past it is left unfiltered and considered for every text.
 
 ## Many-Match States Hold Their Own Matches
 

@@ -651,11 +651,11 @@ public class TestCompilerAllocations
     private static Prefilter prefilterWithinAllocation(String pattern, long maxAllocatedBytes)
     {
         ThreadMXBean threadBean = allocatedMemoryBean();
-        Regexp parsed = RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp();
+        ParseResult parsed = RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL);
 
         long threadId = Thread.currentThread().threadId();
         long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
-        Prefilter prefilter = Prefilter.fromRegexp(parsed);
+        Prefilter prefilter = Prefilter.fromParsed(parsed, Compiler.Dialect.RE2, AtomCanonicalization.RE2_UTF8, Re2.Options.DEFAULT_MAX_MEMORY);
         long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
 
         assertThat(allocatedBytes).as(pattern.substring(0, 8)).isLessThan(maxAllocatedBytes);
