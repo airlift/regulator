@@ -70,16 +70,17 @@ many-match DFA has room for everything a cache reset restores, as [Multi-pattern
 matching](REGULATOR_API.md#multi-pattern-matching) describes. The search keeps a
 `RegexpMatchMemoryLimitException` as a defensive check, so the exception reports
 an internal invariant failure, not a budget outcome to plan for. The same holds
-for the `FilteredRe2` methods that run its atom search, an `Re2Set`, for every
-atom search that built. A `FilteredRe2` whose atom search with its many-match
-DFA exceeds its budget at build time drops the DFA and keeps the atom search's
-program alone, within the same budget, searched with the NFA, which needs no DFA
-cache. The program's charge covers the NFA's tables, built with it, so the
-program and tables stay within the budget. Its work at each text byte grows with
-the atom count, and each search allocates working memory sized to the atom
-program. When even the program exceeds the budget or the compiler's instruction
-limit, the collection builds without an atom search, and those methods throw
-`IllegalStateException` instead, naming the budget needed, when one is known.
+for the methods of a filtered collection, such as `FilteredRe2`, that run its
+atom search, an `Re2Set`, for every atom search that built. A filtered
+collection whose atom search with its many-match DFA exceeds its budget at build
+time drops the DFA and keeps the atom search's program alone, within the same
+budget, searched with the NFA, which needs no DFA cache. The program's charge
+covers the NFA's tables, built with it, so the program and tables stay within
+the budget. Its work at each text byte grows with the atom count, and each
+search allocates working memory sized to the atom program. When even the program
+exceeds the budget or the compiler's instruction limit, the collection builds
+without an atom search, and those methods throw `IllegalStateException` instead,
+naming the budget needed, when one is known.
 See [Compiled patterns](REGULATOR_API.md#compiled-patterns) and
 [Memory Budgets And DFA Caching](../../REGULATOR_DECISIONS.md#memory-budgets-and-dfa-caching).
 

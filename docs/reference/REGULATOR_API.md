@@ -10,7 +10,8 @@ Regulator has a separate compiler for each pattern language:
 - `RustRegexp` compiles the Rust `regex` crate's pattern language.
 - `TrinoLikePattern` compiles SQL LIKE patterns.
 
-For multi-pattern matching, use `Re2Set` or `FilteredRe2`.
+For multi-pattern matching, use `Re2Set` or a filtered collection, such as
+`FilteredRe2`.
 
 Choose the compiler for your pattern's language. Compiling successfully in two
 languages does not mean a pattern behaves the same way in both. The
@@ -156,25 +157,26 @@ about 2.8 MB. RE2's longest-match mode and most case-insensitive literals
 always need the program.
 
 Compiled patterns are immutable and safe to share across threads. They do not
-need to be closed. A compiled pattern of any language, `Re2Set`, or
-`FilteredRe2` equals another of the same public type compiled from equal pattern
+need to be closed. A compiled pattern of any language, `Re2Set`, or filtered
+collection equals another of the same public type compiled from equal pattern
 bytes and equal option values, counting options that change only performance,
 such as the memory budget, so compiled patterns can serve as cache keys. An
-`Re2Set` or `FilteredRe2` compares its patterns in pattern ID order. Lazily
-built DFA caches belong to the compiled pattern and are reclaimed when it is no
-longer reachable. Their integer and object
-transition tables stay on the Java heap; only an eligible DFA's optional pointer
-table moves to native memory when native access is enabled. Native access is
-optional; when it is unavailable, the DFA keeps the same pointer table on the
-Java heap without a warning or initialization failure.
+`Re2Set` or filtered collection compares its patterns in pattern ID order, and a
+filtered collection also compares its builder's minimum atom length and
+atom-search memory budget. Lazily built DFA caches belong to the compiled
+pattern and are reclaimed when it is no longer reachable. Their integer and
+object transition tables stay on the Java heap; only an eligible DFA's optional
+pointer table moves to native memory when native access is enabled. Native
+access is optional; when it is unavailable, the DFA keeps the same pointer table
+on the Java heap without a warning or initialization failure.
 
 ### Retained memory
 
 `retainedSizeInBytes()` estimates the heap bytes an object retains now, plus the
 native memory of its live DFA pointer tables, as Trino's and Airlift's
 `getRetainedSizeInBytes` do; a DFA's pointer table is native only when native
-access is enabled. Every compiled pattern, `TrinoRegexp`, `Re2Set`,
-`FilteredRe2`, and `TrinoLikePattern` provides it. It counts the pattern bytes,
+access is enabled. Every compiled pattern, `TrinoRegexp`, `Re2Set`, filtered
+collection, and `TrinoLikePattern` provides it. It counts the pattern bytes,
 the inputs of the compile, the programs and planned matchers, and the DFA caches
 searches have built so far, each counted once however many routes share it. It
 reads the caches without a lock while other threads search, and the caches grow
@@ -185,10 +187,10 @@ of what its cache holds: a conservative over-report, not a leak.
 `maxMemoryBytes()` returns that budget: the value passed to `setMaxMemory`, or
 the default, and the `maxMemoryBytes()` a `RegexpCompileMemoryLimitException` or
 `RegexpMatchMemoryLimitException` for the same compile reports. Every compiled
-pattern, `TrinoRegexp`, and `Re2Set` provides it. Each pattern of a
-`FilteredRe2` keeps the budget of its options, and its atom search keeps the one
-`FilteredRe2.Builder.setAtomSearchMaxMemory` sets, 24 MiB by default. A
-`FilteredRe2` whose atom search did not fit that budget with its many-match DFA
+pattern, `TrinoRegexp`, and `Re2Set` provides it. Each pattern of a filtered
+collection keeps the budget of its options, and its atom search keeps the one
+its builder's `setAtomSearchMaxMemory` sets, 24 MiB by default. A filtered
+collection whose atom search did not fit that budget with its many-match DFA
 reports, from `atomSearchRequiredMaxMemoryBytes()`, a lower bound on the budget
 a rebuild needs for its atom search's DFA, exact when the atom search's program
 fit and only the DFA did not (see [Multi-pattern
@@ -745,10 +747,22 @@ such as `\B` or `a*`, with `IllegalArgumentException`, even one such as
 matches only at the input start, a character boundary, so it accepts every
 pattern. A set ignores `setEmptyMatchAfterMatch`.
 
-`FilteredRe2` is for much larger pattern collections, filtered by the literal
-atoms each pattern requires. A collection has one encoding; its builder rejects
-patterns with mixed UTF-8 and Latin-1 options. RE2 verifies every candidate
-accepted by the prefilter, against the original input.
+A filtered collection is for much larger pattern collections, filtered by the
+literal atoms each pattern requires. Each language below has its own, which
+parses and compiles its patterns as that language's compiler does, and
+`pattern(id)` returns them as that compiler's pattern type:
+
+| Language | Collection | Options | Pattern type |
+|---|---|---|---|
+| RE2 | `FilteredRe2` | `Re2.Options` | `Re2` |
+| Java | `FilteredJavaRegexp` | `JavaRegexp.Options` | `JavaRegexp` |
+
+The collections share the matching operations described here, and each
+verifies every candidate the prefilter accepts with the candidate's own pattern,
+against the original input. Only `FilteredRe2` has an encoding and static
+canonicalization helpers: its builder rejects patterns with mixed UTF-8 and
+Latin-1 options, and `encoding()` reports the one its patterns use. The other
+collections canonicalize text as UTF-8.
 
 ```java
 FilteredRe2.Builder builder = FilteredRe2.builder();
@@ -803,6 +817,14 @@ found atom IDs to `potentialPatternIds`, `matchingPatternIds`, or
 `firstMatchingPatternId`, which ignore IDs that name no atom and count a
 repeated ID once. A surrogate code point, which an RE2 pattern can name, such as
 `\x{D800}`, gives no atom; a literal holding one requires the runs beside it.
+
+Each collection canonicalizes atoms and text with its language's case folding,
+as [Language-Specific Filtered
+Collections](../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
+describes. A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
+`FilteredRe2` lowercases ASCII letters only. `FilteredJavaRegexp` uses Java's
+case classes, so the dotted capital I and dotless small i of Java's case class
+of i canonicalize to i.
 
 ## Trino SQL LIKE
 
