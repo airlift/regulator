@@ -209,17 +209,24 @@ final class Prefilter
         return result;
     }
 
+    // Removes every string that contains a shorter one. The set orders strings by length, so only
+    // the strings past the current one's length can contain it, and a set of many strings of one
+    // length, such as a large alternation of short literals, needs no pairwise checks.
     private static void simplifyStringSet(NavigableSet<Slice> strings)
     {
         List<Slice> ordered = new ArrayList<>(strings);
+        int longerIndex = 0;
         for (int currentIndex = 0; currentIndex < ordered.size(); currentIndex++) {
             Slice current = ordered.get(currentIndex);
             if (current.length() == 0) {
                 continue;
             }
-            for (int candidateIndex = currentIndex + 1; candidateIndex < ordered.size(); candidateIndex++) {
+            while (longerIndex < ordered.size() && ordered.get(longerIndex).length() <= current.length()) {
+                longerIndex++;
+            }
+            for (int candidateIndex = longerIndex; candidateIndex < ordered.size(); candidateIndex++) {
                 Slice candidate = ordered.get(candidateIndex);
-                if (candidate.length() > current.length() && candidate.indexOf(current) >= 0) {
+                if (candidate.indexOf(current) >= 0) {
                     strings.remove(candidate);
                 }
             }
