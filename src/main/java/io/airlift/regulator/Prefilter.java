@@ -266,15 +266,15 @@ final class Prefilter
             return switch (regexp.op()) {
                 case NO_MATCH -> Info.noMatch();
                 case EMPTY_MATCH, BEGIN_LINE, END_LINE, BEGIN_TEXT, END_TEXT, WORD_BOUNDARY, NO_WORD_BOUNDARY -> Info.emptyString();
-                case LITERAL -> literalRuns(new int[] {regexp.rune()}, canonicalization);
-                case LITERAL_STRING -> literalRuns(regexp.runes(), canonicalization);
+                case LITERAL -> literalRuns(new int[] {regexp.rune()}, runesAreRawBytes(regexp), canonicalization);
+                case LITERAL_STRING -> literalRuns(regexp.runes(), runesAreRawBytes(regexp), canonicalization);
                 case CONCAT -> concat(childInfos);
                 case ALTERNATE -> alternate(childInfos);
                 case STAR -> Info.star(childInfos.getFirst());
                 case QUEST -> Info.quest(childInfos.getFirst());
                 case PLUS -> Info.plus(childInfos.getFirst());
                 case ANY_CHAR, ANY_BYTE -> Info.anyMatch();
-                case CHAR_CLASS -> Info.characterClass(regexp.charClass(), canonicalization);
+                case CHAR_CLASS -> Info.characterClass(regexp.charClass(), runesAreRawBytes(regexp), canonicalization);
                 case CAPTURE -> childInfos.getFirst();
                 case REPEAT, HAVE_MATCH -> Info.anyMatch();
             };
@@ -286,17 +286,25 @@ final class Prefilter
             stoppedEarly = true;
             return Info.anyMatch();
         }
+
+        // Whether `regexp` is a node whose runes are raw bytes, such as a Rust byte-mode byte
+        // literal, read by a UTF-8 rule. Under a Latin-1 rule every rune is a byte already.
+        private boolean runesAreRawBytes(Regexp regexp)
+        {
+            return canonicalization.readsUtf8() && (regexp.parseFlags() & Regexp.LATIN1) != 0;
+        }
     }
 
-    /// Returns the guard information of a literal string. A rune that gives no atom
-    /// ([#givesNoAtom(int)]) places no constraint on the prefilter, and the string requires each
-    /// run of the other runes, as the AND of their atoms.
-    private static Info literalRuns(int[] runes, AtomCanonicalization canonicalization)
+    /// Returns the guard information of a literal string, whose runes are raw bytes when
+    /// `rawBytes` is set. A rune that gives no atom ([#givesNoAtom(int,boolean)]) places no
+    /// constraint on the prefilter, and the string requires each run of the other runes, as the
+    /// AND of their atoms.
+    private static Info literalRuns(int[] runes, boolean rawBytes, AtomCanonicalization canonicalization)
     {
         List<Info> pieces = new ArrayList<>();
         int runStart = 0;
         for (int index = 0; index < runes.length; index++) {
-            if (givesNoAtom(runes[index])) {
+            if (givesNoAtom(runes[index], rawBytes)) {
                 if (index > runStart) {
                     pieces.add(literalString(Arrays.copyOfRange(runes, runStart, index), canonicalization));
                 }
@@ -314,9 +322,14 @@ final class Prefilter
     }
 
     // Whether a rune of a literal or class gives no atom. A surrogate code point, which an RE2
-    // pattern can name, is no Unicode scalar value, so it has no canonical fold.
-    private static boolean givesNoAtom(int rune)
+    // pattern can name, is no Unicode scalar value, so it has no canonical fold. A raw byte above
+    // 0x7F, read by a UTF-8 rule, is no character of its own: `\xC3\x89` is the bytes of `É`,
+    // which the rule canonicalizes to `é`, and it preserves a lone `\x89`.
+    private static boolean givesNoAtom(int rune, boolean rawBytes)
     {
+        if (rawBytes) {
+            return rune > 0x7F;
+        }
         return rune >= Character.MIN_SURROGATE && rune <= Character.MAX_SURROGATE;
     }
 
@@ -500,7 +513,7 @@ final class Prefilter
 
         // A class of more than 10 runes, or one holding a rune that gives no atom, places no
         // constraint on the prefilter.
-        private static Info characterClass(CharClass characterClass, AtomCanonicalization canonicalization)
+        private static Info characterClass(CharClass characterClass, boolean rawBytes, AtomCanonicalization canonicalization)
         {
             if (characterClass.runeCount() > 10) {
                 return anyMatch();
@@ -509,7 +522,7 @@ final class Prefilter
             Info result = new Info();
             for (RuneRange range : characterClass.ranges()) {
                 for (int rune = range.low(); rune <= range.high(); rune++) {
-                    if (givesNoAtom(rune)) {
+                    if (givesNoAtom(rune, rawBytes)) {
                         return anyMatch();
                     }
                     result.exact.add(canonicalization.atom(new int[] {rune}));

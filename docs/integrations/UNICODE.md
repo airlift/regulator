@@ -234,7 +234,8 @@ that rule. The rules are:
   to the code point each class folds to, as upstream's prefilter does.
 - Rust: the RE2 rule, which is the regex crate's. The crate's tables are
   Unicode 16.0 data, and every simple fold Unicode added since involves a
-  character added since.
+  character added since. `FilteredRustRegexp` canonicalizes atoms and text as a
+  UTF-8 `FilteredRe2` does.
 - Java: the case classes of `java.util.regex.Pattern`. The canonical relation
   is the simple upper-case mapping followed by the simple lower-case mapping,
   read from the database's `UnicodeData.txt` mappings, rather than assuming
@@ -275,12 +276,14 @@ Unicode data is read on first use, not on every compilation:
   canonical atom, and by the first `FilteredRe2` canonicalization of UTF-8
   text or of a code point. The Java rule is also initialized by the first such
   `FilteredJavaRegexp.Builder.add` and the first `FilteredJavaRegexp`
-  canonicalization of text. Each rule derives its tables from the database's
-  sparse lists of mappings: RE2 and Trino share the tables of its simple case
-  folding, and Java derives its own from its case mappings. A rule's simple
-  folds and orbit successors are two-stage tables that hold only the blocks of
-  256 code points with a case partner, about 100 KB in all, so a process that
-  folds case in Java and in RE2 or Trino holds two sets of tables.
+  canonicalization of text. `FilteredRustRegexp` initializes the RE2 rule in the
+  same way, by its first such add and its first canonicalization of text. Each
+  rule derives its tables from the database's sparse lists of mappings: RE2 and
+  Trino share the tables of its simple case folding, and Java derives its own
+  from its case mappings. A rule's simple folds and orbit successors are
+  two-stage tables that hold only the blocks of 256 code points with a case
+  partner, about 100 KB in all, so a process that folds case in Java and in RE2
+  or Trino holds two sets of tables.
 - Trino's multi-code-point folds are initialized once on first use by a
   frontend that enables full folding.
 - Java's range closing folds are initialized once, on the first Java range

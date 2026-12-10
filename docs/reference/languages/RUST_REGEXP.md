@@ -73,6 +73,16 @@ results; use byte mode, or validate the input first, if it can contain
 malformed bytes. Patterns must be valid UTF-8 in both modes, because the crate
 parses Rust strings; an invalid pattern fails with `BAD_UTF8`.
 
+`FilteredRustRegexp` prefilters a large collection of Rust patterns by the
+literal atoms each one requires; see
+[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). It
+canonicalizes atoms and text with simple case folding, as the crate and a UTF-8
+`FilteredRe2` fold, and one collection can hold patterns of both modes. A byte
+above 0x7F that a [byte-mode](#byte-mode) pattern matches as a raw byte, such as
+`(?-u:\xFF)`, gives no atom, so `(?-u:\xC3\x89)xyz` requires only `xyz`, as
+[Language-Specific Filtered Collections](../../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
+records.
+
 ## Byte mode
 
 `RustRegexp.Options.bytes()`, or `setBytes(true)`, compiles the pattern as the

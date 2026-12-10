@@ -756,13 +756,15 @@ parses and compiles its patterns as that language's compiler does, and
 |---|---|---|---|
 | RE2 | `FilteredRe2` | `Re2.Options` | `Re2` |
 | Java | `FilteredJavaRegexp` | `JavaRegexp.Options` | `JavaRegexp` |
+| Rust | `FilteredRustRegexp` | `RustRegexp.Options` | `RustRegexp` |
 
 The collections share the matching operations described here, and each
 verifies every candidate the prefilter accepts with the candidate's own pattern,
 against the original input. Only `FilteredRe2` has an encoding and static
 canonicalization helpers: its builder rejects patterns with mixed UTF-8 and
 Latin-1 options, and `encoding()` reports the one its patterns use. The other
-collections canonicalize text as UTF-8.
+collections canonicalize text as UTF-8. A `FilteredRustRegexp` can hold patterns
+of both the string and byte modes, and verifies each candidate in its own mode.
 
 ```java
 FilteredRe2.Builder builder = FilteredRe2.builder();
@@ -824,7 +826,10 @@ Collections](../../REGULATOR_DECISIONS.md#language-specific-filtered-collections
 describes. A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
 `FilteredRe2` lowercases ASCII letters only. `FilteredJavaRegexp` uses Java's
 case classes, so the dotted capital I and dotless small i of Java's case class
-of i canonicalize to i.
+of i canonicalize to i. `FilteredRustRegexp` uses the simple case folding of a
+UTF-8 `FilteredRe2`, which the Rust crate shares. A byte above 0x7F that a Rust
+byte-mode pattern matches as a raw byte, such as `(?-u:\xFF)`, gives no atom, so
+`(?-u:\xC3\x89)xyz` has the single atom `xyz`.
 
 ## Trino SQL LIKE
 
