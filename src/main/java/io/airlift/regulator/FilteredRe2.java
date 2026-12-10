@@ -238,6 +238,9 @@ public final class FilteredRe2
     }
 
     /// Canonicalizes one Unicode code point using the rule used to construct UTF-8 atoms.
+    ///
+    /// @throws IllegalArgumentException if `codePoint` is a surrogate or outside the Unicode range,
+    ///         neither of which has a fold; a surrogate in a pattern gives no atom
     public static int canonicalizeUnicodeCodePoint(int codePoint)
     {
         if (!Character.isValidCodePoint(codePoint) ||

@@ -797,7 +797,8 @@ they and their IDs can differ from upstream `FilteredRE2`'s, as
 caller scans `filtered.canonicalizeText(input)` for those atoms, then passes the
 found atom IDs to `potentialPatternIds`, `matchingPatternIds`, or
 `firstMatchingPatternId`, which ignore IDs that name no atom and count a
-repeated ID once.
+repeated ID once. A surrogate code point, which an RE2 pattern can name, such as
+`\x{D800}`, gives no atom; a literal holding one requires the runs beside it.
 
 ## Trino SQL LIKE
 
