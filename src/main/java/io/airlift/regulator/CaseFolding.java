@@ -171,6 +171,14 @@ final class CaseFolding
         return fullCaseFold().fold(runes);
     }
 
+    /// Returns the multi-character fold of `codePoint`, or null when it has none and folds to its
+    /// simple fold. A folding without multi-character folds always returns null. Callers must not
+    /// modify the returned array.
+    int[] multiCharacterFold(int codePoint)
+    {
+        return multiCharacterFolds ? fullCaseFold().multiCharacterFold(codePoint) : null;
+    }
+
     CharClass simpleFoldClass(int rune)
     {
         return fullCaseFold().simpleFoldClass(rune);

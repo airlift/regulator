@@ -17,10 +17,11 @@ documents the format. The database holds:
 
 - the simple case folding of `CaseFolding.txt`, statuses C and S, as orbits,
   which RE2 and Rust patterns and their UTF-8 filtered collections fold with,
-  which give Trino patterns their single-code-point folds, and from which Java
-  case-insensitive ranges take their closing characters
+  which give Trino patterns and `FilteredTrinoRegexp` their single-code-point
+  folds, and from which Java case-insensitive ranges take their closing
+  characters
 - the multi-character full case folding of `CaseFolding.txt`, status F, which
-  gives Trino patterns their multi-code-point folds
+  gives Trino patterns and `FilteredTrinoRegexp` their multi-code-point folds
 - the simple uppercase and lowercase mappings of `UnicodeData.txt`, from which
   Java patterns and `FilteredJavaRegexp` fold, and the unconditional
   multi-character mappings of `SpecialCasing.txt`, which with them normalize

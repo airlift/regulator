@@ -121,8 +121,10 @@ public final class FilteredRustRegexp
     /// Returns a canonical copy of `text` suitable for literal searches using [#atoms()].
     ///
     /// Each valid UTF-8 code point is replaced with its simple case fold under Unicode 18.0.0
-    /// CaseFolding.txt statuses C and S, the folding of Rust patterns and of RE2. Invalid UTF-8
-    /// bytes, which byte-mode text can hold, are preserved.
+    /// CaseFolding.txt statuses C and S, the folding of Rust patterns and of RE2. A fold can take
+    /// more bytes than the code point, so the copy can be longer than `text`. Invalid UTF-8 bytes,
+    /// which byte-mode text can hold, are preserved. Every operation that searches the atoms makes
+    /// this copy, so its length must fit in one Java array.
     public Slice canonicalizeText(Slice text)
     {
         return core.canonicalizeText(text);

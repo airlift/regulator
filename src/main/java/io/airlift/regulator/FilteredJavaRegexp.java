@@ -119,7 +119,9 @@ public final class FilteredJavaRegexp
     ///
     /// Each valid UTF-8 code point is replaced with `toLowerCase(toUpperCase(codePoint))`, computed
     /// from the simple case mappings of Unicode 18.0.0, the code point every member of its case
-    /// class under `java.util.regex` `UNICODE_CASE` folds to. Invalid UTF-8 bytes are preserved.
+    /// class under `java.util.regex` `UNICODE_CASE` folds to. A fold can take more bytes than the
+    /// code point, so the copy can be longer than `text`. Invalid UTF-8 bytes are preserved. Every
+    /// operation that searches the atoms makes this copy, so its length must fit in one Java array.
     public Slice canonicalizeText(Slice text)
     {
         return core.canonicalizeText(text);

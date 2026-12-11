@@ -225,10 +225,10 @@ for this reason: `(?i)[\x00-\x{FFFD}]` also matches U+1DF95.
 Java patterns and `FilteredJavaRegexp` canonicalization fold with the rule of
 `java.util.regex` `UNICODE_CASE`: code points with the same simple lower-case
 mapping of their simple upper-case mapping share a class, computed from the
-database's `UnicodeData.txt` mappings. Trino patterns fold with Unicode 18.0
-full case folding (`CaseFolding.txt` statuses C and F), Joni's rule; its
-single-code-point classes are the RE2 orbits, and status F supplies its
-multi-code-point folds.
+database's `UnicodeData.txt` mappings. Trino patterns and `FilteredTrinoRegexp`
+canonicalization fold with Unicode 18.0 full case folding (`CaseFolding.txt`
+statuses C and F), Joni's rule; its single-code-point classes are the RE2
+orbits, and status F supplies its multi-code-point folds.
 
 Both rules previously read the running JVM's case mappings. On the JVM's own
 Unicode version they agree with the database: on JDK 26, whose data is Unicode
@@ -5095,7 +5095,9 @@ Rust's Unicode `\d` and `\s` hold more than ten code points, so they place no
 constraint on the prefilter, where RE2's ASCII classes give one atom for each
 member: the rule `(Python/3\.\d{1,3} aiohttp)/…` requires ` aiohttp` with, from
 RE2, one of `python/3.0` through `python/3.9`, and from Rust, `python/3.`. The
-Rust collection has 898 browser atoms and 305 OS atoms.
+Rust collection has 898 browser atoms and 305 OS atoms. Trino's `\s` matches
+the line tabulation, as Java's does, and the Trino collection has 947 browser
+atoms and 373 OS atoms.
 
 Each collection canonicalizes atoms and text with its language's case folding:
 
@@ -5105,16 +5107,41 @@ Each collection canonicalizes atoms and text with its language's case folding:
   `toLowerCase(toUpperCase(codePoint))`.
 - `FilteredRustRegexp` uses RE2's simple case folding, which Rust patterns fold
   with in both the string and byte modes.
+- `FilteredTrinoRegexp` uses Trino's full case folding, which maps a code point
+  to its multi-code-point full fold when it has one, such as `ss` for `ß`, and
+  otherwise to its simple fold.
 
-Any rule that maps atoms and text one code point at a time and folds ASCII
-letters keeps every matching pattern a candidate. A parse spells out a
-case-insensitive character as a class of its case class's members, each of
-which gives its own atom, except an ASCII letter, whose case-folded literal
-matches the letter in either case and no other code point. The language's own
-folding maps each case class to one code point, so a case-insensitive character
-gives one atom. Java's case class of i holds dotted capital I and dotless small
-i, which RE2's folding keeps apart, so Java's `(?iu)fix` has the single atom
-`fix`, where RE2's folding would give `fix`, `fİx`, and `fıx`.
+For RE2, Java, and Rust patterns, any rule that maps atoms and text one code
+point at a time and folds ASCII letters keeps every matching pattern a
+candidate. Their parses spell out a case-insensitive character as a class of
+its case class's members, each of which gives its own atom, except an ASCII
+letter, whose case-folded literal matches the letter in either case and no
+other code point. The language's own folding maps each case class to one code
+point, so a case-insensitive character gives one atom. Java's case class of i
+holds dotted capital I and dotless small i, which RE2's folding keeps apart, so
+Java's `(?iu)fix` has the single atom `fix`, where RE2's folding would give
+`fix`, `fİx`, and `fıx`.
+
+A Trino case-insensitive literal also matches multi-character folds:
+`(?i)strasse` matches `straße`, `(?i)ß` matches `SS`, and `(?i)ﬁ` matches `FI`.
+The parser keeps such a literal whole, and the compiler matches every text
+whose full fold equals the literal's. Simple folding would give `(?i)strasse`
+the atom `strasse`, which `straße` does not contain, so `FilteredTrinoRegexp`
+folds atoms and text with full case folding, one code point at a time, and
+`straße` canonicalizes to `strasse`. This keeps every matching pattern a
+candidate. The full fold maps each code point on its own, so the fold of a
+concatenation is the concatenation of the folds. It is the same for every
+member of a simple case class and maps its own result to itself, so every text
+a case-insensitive literal matches folds to the literal's fold, which is its
+atom; every other piece of a pattern, a case-sensitive literal or a member of a
+class, matches only itself, which folds as its atom does. So the folded text of
+a match holds the atoms the matching branch requires. A case-sensitive literal
+also gives its full fold as its atom, as the text folds, so `straße` has the
+atom `strasse`. Folding can lengthen the text, and can change an atom's length
+in bytes. The minimum atom length applies after folding: `(?i)ﬁ` gives the
+two-byte atom `fi`, which the default three-byte minimum drops. Giving no atom
+to a literal that a multi-character fold could match would also be sound, but
+would discard useful atoms containing sequences such as `ss`, `fi`, and `st`.
 
 A Rust byte-mode pattern can match raw bytes: without Unicode mode, a `\xNN`
 escape above `\x7F` and a class holding such a byte match single bytes, which

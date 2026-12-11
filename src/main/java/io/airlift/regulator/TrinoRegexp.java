@@ -115,7 +115,7 @@ public sealed class TrinoRegexp
     }
 
     // TrinoRegexp.Options has no syntax settings, so parsing always starts from the same flags.
-    private static final int PARSE_FLAGS = Regexp.LIKE_PERL;
+    static final int PARSE_FLAGS = Regexp.LIKE_PERL;
     // The result of an extraction that finds no match without building a matcher: the list the
     // matcher loop returns then, which unlike List.of() answers contains(null), as a list with
     // unmatched groups does.
@@ -213,8 +213,21 @@ public sealed class TrinoRegexp
         requireNonNull(pattern, "pattern is null");
         requireNonNull(options, "options is null");
         Slice patternCopy = pattern.copy();
-        CompileInputs inputs = new CompileInputs(patternCopy, options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        ParseResult parsed = TrinoRegexpParser.parse(patternCopy, PARSE_FLAGS);
+        return compileParsed(patternCopy, TrinoRegexpParser.parse(patternCopy, PARSE_FLAGS), options, scanPlanMode);
+    }
+
+    /// Compiles `parsed`, the parse of `pattern` under [#PARSE_FLAGS], as
+    /// [#compile(Slice,Options)] compiles `pattern`. A compiled pattern does not keep its parse
+    /// tree, so FilteredTrinoRegexp parses the pattern itself and builds its prefilter from the
+    /// tree. The caller passes a private snapshot that it never mutates.
+    static TrinoRegexp compileParsed(Slice pattern, ParseResult parsed, Options options)
+    {
+        return compileParsed(pattern, parsed, options, ScanPlanMode.DEFAULT);
+    }
+
+    private static TrinoRegexp compileParsed(Slice pattern, ParseResult parsed, Options options, ScanPlanMode scanPlanMode)
+    {
+        CompileInputs inputs = new CompileInputs(pattern, options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
         LiteralAlternationSpanMatcher literalAlternationMatcher = LiteralAlternationSpanMatcher.analyze(
                 parsed.regexp(),
                 parsed.capturingGroupCount());
@@ -229,7 +242,7 @@ public sealed class TrinoRegexp
         }
         CompiledPattern.Analysis analysis;
         try {
-            analysis = CompiledPattern.analyzeParsedForTrino(patternCopy, parsed, PARSE_FLAGS, inputs.maxMemory(), inputs.byteFrequencies(), scanPlanMode);
+            analysis = CompiledPattern.analyzeParsedForTrino(pattern, parsed, PARSE_FLAGS, inputs.maxMemory(), inputs.byteFrequencies(), scanPlanMode);
         }
         catch (RegexpCompileMemoryLimitException e) {
             // What each route needs is computed only after every route failed.
@@ -342,6 +355,12 @@ public sealed class TrinoRegexp
     public final int hashCode()
     {
         return hash;
+    }
+
+    /// The byte distribution this pattern was compiled with, which other patterns may share.
+    ByteFrequencies byteFrequencies()
+    {
+        return compileInputs.byteFrequencies();
     }
 
     /// Returns the generated static method holding this pattern's scan attempt loop, with the

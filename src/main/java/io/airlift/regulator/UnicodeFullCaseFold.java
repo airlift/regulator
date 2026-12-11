@@ -87,6 +87,13 @@ final class UnicodeFullCaseFold
         return size == folded.length ? folded : Arrays.copyOf(folded, size);
     }
 
+    /// Returns the multi-character fold of `rune`, or null when it has none and folds to its simple
+    /// fold. Callers must not modify the returned array.
+    int[] multiCharacterFold(int rune)
+    {
+        return data.mapping(rune);
+    }
+
     CharClass simpleFoldClass(int rune)
     {
         if (rune >= 0 && rune < asciiSimpleFoldClasses.length) {
