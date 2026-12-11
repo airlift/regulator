@@ -32,7 +32,7 @@ TRINO_DIRECTORY = "pinned-trino"
 TRINO_METADATA = ("classpath.txt", "joni-jar.path", "provenance.properties")
 # The native comparison runners, native RE2 and the Rust regex crate, each beside its build receipt, as build.sh
 # writes them from the candidate's sources: the lifecycle runners, the bulk runners a language unit measures, and the
-# uap-core runners.
+# uap-core runners of the application shards.
 LANGUAGE_NATIVE_DIRECTORY = "language-native"
 LANGUAGE_NATIVE_TARGETS = ("language_benchmark", "language_bulk_benchmark", "language_rust_benchmark",
                            "language_rust_bulk_benchmark", "language_uap_benchmark", "language_rust_uap_benchmark")

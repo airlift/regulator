@@ -150,9 +150,12 @@ frozen_route_value()
 }
 
 # Specialized-pattern suites run each workload of each system in its own JMH invocation, so
-# each benchmark call site sees one pattern, as in a Trino query.
+# each benchmark call site sees one pattern, as in a Trino query. uap-core suites run each row in
+# its own invocation too: separate JVMs for Regulator and a JVM comparator, and separate runner
+# processes for a native comparator.
 jmh_invocation_per_workload=false
-if awk -F '\t' 'NR > 1 {n = split($3, part, "-"); for (i = 1; i <= n; i++) if (part[i] == "specialized") found = 1}
+if awk -F '\t' 'NR > 1 {n = split($3, part, "-"); for (i = 1; i <= n; i++) if (part[i] == "specialized") found = 1
+            if ($3 ~ /-uap-core$/) found = 1}
         END {exit !found}' "${RESULT_DIR}/expected-rows.tsv"; then
     jmh_invocation_per_workload=true
 fi
@@ -678,6 +681,85 @@ prepare_specialized_comparator()
     esac
 }
 
+# Checks the shard's uap-core comparator against Regulator's parses. A native runner reads the
+# inputs UapCoreNativeInputs writes, after checking that every Regulator and JDK system parses every
+# text alike, and must print the export's expected lines for every rule set and parse operation and
+# build every section; the pinned Trino verifier checks Joni's parses against Regulator's in
+# process; the semantic tests check the JDK's.
+uap_core_comparator_command=()
+prepare_uap_core_comparator()
+{
+    uap_core_comparator=$(awk -F '\t' 'NR == 2 {print $7}' "${RESULT_DIR}/expected-rows.tsv")
+    case "${uap_core_comparator}" in
+        native-re2 | rust-regex)
+            UAP_CORE_INPUT_DIR="${RESULT_DIR}/generated/uap-core"
+            run_semantic_verifier "uap-core inputs" \
+                java "${route_jvm_arguments[@]}" -cp "${CLASSPATH}" \
+                io.airlift.regulator.UapCoreNativeInputs "${UAP_CORE_INPUT_DIR}"
+            prepare_uap_core_native
+            uap_core_comparator_command=(run_uap_core_native)
+            ;;
+        jdk) uap_core_comparator_command=(run_forked_comparator "${CLASSPATH}" jdk) ;;
+        joni)
+            prepare_pinned_trino
+            grep -Fx 'Verified 7370 uap-core Joni parses over 2 rule sets against Regulator' \
+                "${semantic_log}" >/dev/null ||
+                semantic_failure "The Joni uap-core verifier did not verify every parse"
+            uap_core_comparator_command=(run_forked_comparator "${PINNED_TRINO_CLASSPATH}" joni)
+            ;;
+        *)
+            echo "No uap-core comparator ${uap_core_comparator}" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Prepares the native comparator's uap-core runner, then checks that it parses every text of every
+# rule set and parse operation as Regulator does and builds every section.
+prepare_uap_core_native()
+{
+    local runner_name
+    case "${uap_core_comparator}" in
+        native-re2) runner_name=language_uap_benchmark ;;
+        rust-regex) runner_name=language_rust_uap_benchmark ;;
+        *) echo "No native uap-core runner for comparator ${uap_core_comparator}" >&2; exit 1 ;;
+    esac
+    # Unit hosts install no Rust or C++ toolchain; the engine build's runner serves them.
+    native_runner_build=$(prebuilt_engine native) || {
+        echo "The host has no prebuilt native comparator runners from its engine build" >&2
+        exit 1
+    }
+    NATIVE_RUNNER="${SHARED_WORK_DIR}/language-native/${runner_name}"
+    # The inputs must list each rule set and operation of the shard's comparator rows exactly once.
+    local expected_workloads actual_workloads
+    expected_workloads=$(awk -F '\t' -v shard="${SHARD_ID}" -v comparator="${uap_core_comparator}" \
+        'NR > 1 && $2 == shard && $4 == comparator {split($1, id, "/"); print id[2] "\t" id[3]}' "${MANIFEST}" | sort)
+    actual_workloads=$(cut -f 1,2 "${UAP_CORE_INPUT_DIR}/workloads.tsv" | sort)
+    [[ -n "${expected_workloads}" && "${actual_workloads}" == "${expected_workloads}" ]] ||
+        semantic_failure "${uap_core_comparator} uap-core inputs list $(tr '\t\n' '/,' <<<"${actual_workloads}"), not the manifest's $(tr '\t\n' '/,' <<<"${expected_workloads}")"
+    local rule_set operation rules texts expected texts_path actual verified=0
+    while IFS=$'\t' read -r rule_set operation rules texts expected || [[ -n "${rule_set}" ]]; do
+        texts_path=-
+        if [[ "${texts}" != - ]]; then
+            texts_path="${UAP_CORE_INPUT_DIR}/${texts}"
+        fi
+        actual="${UAP_CORE_INPUT_DIR}/${rule_set}-${operation}.actual"
+        "${NATIVE_RUNNER}" --verify-uap "${UAP_CORE_INPUT_DIR}/${rules}" "${texts_path}" "${operation}" \
+            > "${actual}" 2>> "${semantic_log}" ||
+            semantic_failure "${uap_core_comparator} could not verify ${rule_set} ${operation}"
+        # A build prints one line once it has built every rule.
+        if [[ "${expected}" == - ]]; then
+            [[ "$(cat "${actual}")" == built ]] ||
+                semantic_failure "${uap_core_comparator} did not build ${rule_set} ${operation}"
+        else
+            cmp -s "${UAP_CORE_INPUT_DIR}/${expected}" "${actual}" ||
+                semantic_failure "${uap_core_comparator} ${rule_set} ${operation} parses differ from Regulator's"
+        fi
+        verified=$((verified + 1))
+    done < "${UAP_CORE_INPUT_DIR}/workloads.tsv"
+    printf 'Verified %s %s uap-core workloads\n' "${verified}" "${uap_core_comparator}" | tee -a "${semantic_log}"
+}
+
 case "${handler}" in
     trino-operations)
         if [[ "${ROUTE}" == native-access ]]; then
@@ -689,6 +771,12 @@ case "${handler}" in
         # Only the native-access route measures the comparator.
         if [[ "${ROUTE}" == native-access ]]; then
             prepare_specialized_comparator
+        fi
+        ;;
+    uap-core)
+        # Only the native-access route measures the comparator.
+        if [[ "${ROUTE}" == native-access ]]; then
+            prepare_uap_core_comparator
         fi
         ;;
 esac
@@ -1211,20 +1299,85 @@ window_seconds()
     }'
 }
 
-# Runs each expected row of the native comparator in its own runner process at its planned
-# selector's protocol: one warmup as long as the warmup iterations together, then one repetition
-# per measurement iteration; SHARD_DISPATCH.md describes how Google Benchmark sizes them. The
-# protocol flags, dry run included, are explicit, because Google Benchmark reads a missing flag
-# from its environment. The comparator keeps its forward workload order, as Joni does.
+# Runs one row of the native comparator in its own runner process at its planned selector's
+# protocol: one warmup as long as the warmup iterations together, then one repetition per
+# measurement iteration; SHARD_DISPATCH.md describes how Google Benchmark sizes them. The protocol
+# flags, dry run included, are explicit, because Google Benchmark reads a missing flag from its
+# environment. The arguments are the system, the row's result label, its JMH operation and
+# parameters, and then the runner's mode and workload arguments. The row's result file joins the
+# caller's native_input_files, and the caller's native_repetitions holds the repetitions the first
+# row planned, which every later row must plan too, since one normalization checks them all.
+run_native_row()
+{
+    local system=$1
+    local label=$2
+    local operation=$3
+    local parameters=$4
+    shift 4
+    local output_base="${RESULT_DIR}/raw/${label}"
+    local selector kind warmup_iterations warmup_time measurement_iterations measurement_time
+    local warmup_seconds measurement_seconds
+    python3 "${UNIT_TOOL}" select \
+        --selectors "${RESULT_DIR}/jmh-selectors.tsv" \
+        --filter "^${operation}$" \
+        --parameter "${parameters}" \
+        --output-base "${output_base}"
+    if [[ $(($(wc -l < "${output_base}-selectors.tsv") - 1)) -ne 1 ]]; then
+        echo "${system} ${operation} ${parameters} is not one planned selector" >&2
+        exit 1
+    fi
+    IFS=$'\t' read -r selector _ _ kind _ warmup_iterations warmup_time measurement_iterations measurement_time _ \
+        < <(tail -n +2 "${output_base}-selectors.tsv")
+    if [[ "${kind}" != native ]]; then
+        echo "${system} ${operation} ${parameters} is planned as ${kind}, not native" >&2
+        exit 1
+    fi
+    if [[ -z "${native_repetitions}" ]]; then
+        native_repetitions=${measurement_iterations}
+    elif [[ "${measurement_iterations}" != "${native_repetitions}" ]]; then
+        echo "${system} ${operation} ${parameters} plans ${measurement_iterations} repetitions, not ${native_repetitions}" >&2
+        exit 1
+    fi
+    local output="${output_base}-selector-${selector}.json"
+    warmup_seconds=$(window_seconds "${warmup_time}" "${warmup_iterations}")
+    measurement_seconds=$(window_seconds "${measurement_time}" 1)
+    taskset --cpu-list "${CPU_LIST}" \
+        "${NATIVE_RUNNER}" "$@" \
+        --benchmark_min_warmup_time="${warmup_seconds}" \
+        --benchmark_min_time="${measurement_seconds}s" \
+        --benchmark_repetitions="${measurement_iterations}" \
+        --benchmark_dry_run=false \
+        --benchmark_context="parameter.${parameters}" \
+        --benchmark_out_format=json \
+        --benchmark_out="${output}" |
+        tee "${RESULT_DIR}/logs/${label}.log"
+    native_input_files+=("${output}")
+}
+
+# Normalizes the native comparator's rows that run_native_row ran, into the given file.
+normalize_native_rows()
+{
+    local system=$1
+    local normalized=$2
+    python3 "${RESULT_TOOL}" normalize-native \
+        --manifest "${SELECTION_MANIFEST}" \
+        --shard "${SHARD_ID}" \
+        --system "${system}" \
+        --input "${native_input_files[@]}" \
+        --expected-repetitions "${native_repetitions}" \
+        --semantic-receipt "${RESULT_DIR}/semantic-gate.tsv" \
+        --output "${normalized}"
+    normalized_files+=("${normalized}")
+}
+
+# Runs each expected row of the native comparator's specialized-pattern runner with run_native_row,
+# with the workload's capture group. The comparator keeps its forward workload order, as Joni does.
 run_specialized_native()
 {
     local system=${specialized_comparator}
-    local normalized="${RESULT_DIR}/normalized/specialized-patterns-${system}.tsv"
-    local input_files=()
+    local native_input_files=()
+    local native_repetitions=""
     local operation parameters workload native_operation group
-    local selector kind warmup_iterations warmup_time measurement_iterations measurement_time
-    local warmup_seconds measurement_seconds
-    local expected_repetitions=""
     while IFS=$'\t' read -r -u 3 operation parameters; do
         workload=${parameters#workload=}
         IFS=$'\t' read -r _ native_operation group < <(
@@ -1234,61 +1387,52 @@ run_specialized_native()
             echo "${system} times ${workload} with ${native_operation}, not ${operation}" >&2
             exit 1
         fi
-        local label="specialized-patterns-${system}-${operation}-workload-${workload}"
-        local output_base="${RESULT_DIR}/raw/${label}"
-        python3 "${UNIT_TOOL}" select \
-            --selectors "${RESULT_DIR}/jmh-selectors.tsv" \
-            --filter "^${operation}$" \
-            --parameter "${parameters}" \
-            --output-base "${output_base}"
-        if [[ $(($(wc -l < "${output_base}-selectors.tsv") - 1)) -ne 1 ]]; then
-            echo "${system} ${operation} ${parameters} is not one planned selector" >&2
-            exit 1
-        fi
-        IFS=$'\t' read -r selector _ _ kind _ warmup_iterations warmup_time measurement_iterations measurement_time _ \
-            < <(tail -n +2 "${output_base}-selectors.tsv")
-        if [[ "${kind}" != native ]]; then
-            echo "${system} ${operation} ${parameters} is planned as ${kind}, not native" >&2
-            exit 1
-        fi
-        # One normalization checks every row's repetitions against a single count.
-        if [[ -z "${expected_repetitions}" ]]; then
-            expected_repetitions=${measurement_iterations}
-        elif [[ "${measurement_iterations}" != "${expected_repetitions}" ]]; then
-            echo "${system} ${operation} ${parameters} plans ${measurement_iterations} repetitions, not ${expected_repetitions}" >&2
-            exit 1
-        fi
-        local output="${output_base}-selector-${selector}.json"
-        warmup_seconds=$(window_seconds "${warmup_time}" "${warmup_iterations}")
-        measurement_seconds=$(window_seconds "${measurement_time}" 1)
-        taskset --cpu-list "${CPU_LIST}" \
-            "${NATIVE_RUNNER}" --specialized "${NATIVE_INPUT_DIR}/${workload}.input" "${operation}" "${group}" \
-            --benchmark_min_warmup_time="${warmup_seconds}" \
-            --benchmark_min_time="${measurement_seconds}s" \
-            --benchmark_repetitions="${measurement_iterations}" \
-            --benchmark_dry_run=false \
-            --benchmark_context="parameter.workload=${workload}" \
-            --benchmark_out_format=json \
-            --benchmark_out="${output}" |
-            tee "${RESULT_DIR}/logs/${label}.log"
-        input_files+=("${output}")
+        run_native_row "${system}" "specialized-patterns-${system}-${operation}-workload-${workload}" \
+            "${operation}" "${parameters}" \
+            --specialized "${NATIVE_INPUT_DIR}/${workload}.input" "${operation}" "${group}"
     done 3< <(awk -F '\t' -v target_system="${system}" 'NR > 1 && $4 == target_system {print $5 "\t" $6}' \
         "${RESULT_DIR}/expected-rows.tsv")
-    python3 "${RESULT_TOOL}" normalize-native \
-        --manifest "${SELECTION_MANIFEST}" \
-        --shard "${SHARD_ID}" \
-        --system "${system}" \
-        --input "${input_files[@]}" \
-        --expected-repetitions "${expected_repetitions}" \
-        --semantic-receipt "${RESULT_DIR}/semantic-gate.tsv" \
-        --output "${normalized}"
-    normalized_files+=("${normalized}")
+    normalize_native_rows "${system}" "${RESULT_DIR}/normalized/specialized-patterns-${system}.tsv"
 }
 
 run_specialized_patterns_shard()
 {
     if [[ "${ROUTE}" == native-access ]]; then
         run_ordered_comparison "${specialized_comparator_command[@]}"
+    else
+        run_regulator_candidates
+    fi
+}
+
+# Runs each expected row of the native comparator's uap-core runner with run_native_row, over its
+# rule set's rules and its operation's texts. The comparator keeps its forward row order.
+run_uap_core_native()
+{
+    local system=${uap_core_comparator}
+    local native_input_files=()
+    local native_repetitions=""
+    local row_id operation parameters rule_set rules texts texts_path
+    while IFS=$'\t' read -r -u 3 row_id operation parameters; do
+        rule_set=$(cut -d / -f 2 <<<"${row_id}")
+        IFS=$'\t' read -r _ _ rules texts _ < <(
+            awk -F '\t' -v rule_set="${rule_set}" -v operation="${operation}" '$1 == rule_set && $2 == operation' \
+                "${UAP_CORE_INPUT_DIR}/workloads.tsv") ||
+            semantic_failure "${system} uap-core inputs have no ${rule_set} ${operation}"
+        texts_path=-
+        if [[ "${texts}" != - ]]; then
+            texts_path="${UAP_CORE_INPUT_DIR}/${texts}"
+        fi
+        run_native_row "${system}" "uap-core-${system}-${operation}-${parameters//[=;]/-}" "${operation}" "${parameters}" \
+            --uap "${UAP_CORE_INPUT_DIR}/${rules}" "${texts_path}" "${operation}"
+    done 3< <(awk -F '\t' -v target_system="${system}" 'NR > 1 && $4 == target_system {print $1 "\t" $5 "\t" $6}' \
+        "${RESULT_DIR}/expected-rows.tsv")
+    normalize_native_rows "${system}" "${RESULT_DIR}/normalized/uap-core-${system}.tsv"
+}
+
+run_uap_core_shard()
+{
+    if [[ "${ROUTE}" == native-access ]]; then
+        run_ordered_comparison "${uap_core_comparator_command[@]}"
     else
         run_regulator_candidates
     fi
@@ -1377,6 +1521,7 @@ case "${handler}" in
     trino-operations) run_trino_operations_shard ;;
     trino-like) run_trino_like_shard ;;
     specialized-patterns) run_specialized_patterns_shard ;;
+    uap-core) run_uap_core_shard ;;
     *)
         echo "Internal error: unsupported handler ${handler}" >&2
         exit 1

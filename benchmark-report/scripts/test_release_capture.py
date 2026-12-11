@@ -242,7 +242,7 @@ class TestReleaseCapture(unittest.TestCase):
             lifecycle = collection.prepare(root / 'lifecycle')
             rows = release_capture.baseline_rows(reduction, lifecycle)
             # Every population imports on both platforms, though each worker ran several units of a shard.
-            populations = ('trino-operations', 'like', 'specialized-patterns', 'diagnostics-and-stress')
+            populations = ('trino-operations', 'like', 'specialized-patterns', 'applications', 'diagnostics-and-stress')
             self.assertEqual({(platform, population) for platform in ('r8i', 'r9g') for population in populations},
                              {(row['platform'], row['population']) for row in rows})
             # Without the flagged host, each comparison's ratio and hosts are the reduction's.

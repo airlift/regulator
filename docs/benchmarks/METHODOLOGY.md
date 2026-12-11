@@ -123,6 +123,34 @@ Current language comparisons use these work contracts:
 - LIKE construction uses prepared Slice patterns on Regulator and prepared String
   patterns on Trino LikeMatcher. This is a compiler-API comparison, not complete
   Slice-to-Trino-SQL conversion. JDK regex similarly receives prepared Strings.
+- [Application](WORKLOAD_ORGANIZATION.md#applications) rows run a whole rule
+  collection under one parse contract: the first rule in order that matches
+  fills the result fields. Both rule sets spell `\d` and `\w` as the ASCII
+  classes uap-core means, so every engine reads the same rules; the simplified
+  rules also make long bounded repeats unbounded, as uap-rust does. Each side
+  uses its library the way its own users do: the `regex-filtered` crate gets
+  uap-rust's whole rewrite in the simplified rules, and only its ASCII classes,
+  with bounded repeats kept, in the rules as written. A library with a grouped,
+  prefiltered approach uses it, such as native `FilteredRE2` with an atom set or
+  the `regex-filtered` crate, and a library without one loops over the rules, as
+  JDK `Pattern` and Joni do.
+
+  Regulator reads pre-encoded UTF-8 Slices and the JDK reads Strings, both
+  prepared outside the timed region. Every engine writes each parse to storage
+  the pass reuses: a field taken from a group is copied into its own buffer, and
+  a fixed replacement is prepared with its hash when the parser is built.
+
+  The RE2 comparator builds its atom set as Python's `re2.Filter` does, confirms
+  the winning rule with `FirstMatch`, and then searches that rule again for its
+  captures, the route uap-rust also takes. On the browser parse of the rules as
+  written, native RE2's default 8 MiB memory budget resets one rule's DFA once
+  per pass, which 24 MiB and the simplified rules do not; every engine runs on
+  its own default budget, as [Memory budgets](#memory-budgets) describes.
+
+  Java user-agent libraries cache results by user agent; no benchmark engine
+  caches results, so the rows measure the uncached parse. Each comparator's
+  parse of every text must equal Regulator's byte for byte before its own
+  timings are collected.
 
 Retain results from unequal-work or obsolete API comparisons as historical
 evidence, without speedups, deltas, win/loss colors, or crossover claims. Do not
@@ -251,9 +279,10 @@ shows these times in its methodology, never as ranked rows. The lifecycle class
 selects its null engine with `engine=null`; every everyday and specialized JMH
 class has a `nullEngine` method for diagnostics.
 
-The bulk, TPC-H LIKE, and single-input LIKE harnesses are outside pass-v1.
-Their operations are already a whole workload, a whole column, or one fixed
-input, and both sides of each comparison run the same loop.
+The bulk, TPC-H LIKE, single-input LIKE, and uap-core application harnesses
+are outside pass-v1. Their operations are already a whole workload, a whole
+column, one fixed input, or a whole parse pass or parser build, and both sides
+of each comparison run the same loop.
 
 ## Java benchmarks
 
@@ -289,6 +318,10 @@ Representative JMH classes include:
 | `BenchmarkTrinoRegexp` | Fixed-haystack Trino operation diagnostics |
 | `BenchmarkTrinoRows` | [Normative Trino rows](#normative-trino-rows): one Trino function per real corpus row, for literals, ordered pairs, and `.*literal.*` |
 | `BenchmarkTrinoLikeRows` | [Normative Trino rows](#normative-trino-rows): one Trino LIKE contains or ordered match per real corpus row, interpreted or generated |
+| `BenchmarkUapCoreRe2` | [Application](WORKLOAD_ORGANIZATION.md#applications) rows: uap-core's browser and OS rules, as written or simplified, parsing uap-core's test user agents and building each section's parser through a `FilteredRe2`, beside native `FilteredRE2` |
+| `BenchmarkUapCoreJavaRegexp` | The application rows through a `FilteredJavaRegexp` and a first-match loop of `JavaRegexp`s, beside a loop of JDK `Pattern`s |
+| `BenchmarkUapCoreRustRegexp` | The application rows through a `FilteredRustRegexp`, beside the `regex-filtered` crate |
+| `BenchmarkUapCoreTrinoRegexp` | The application rows through a `FilteredTrinoRegexp` and a first-match loop of `TrinoRegexp`s, beside a loop of Joni |
 | `BenchmarkUapCore` | The public uap-core browser and OS user-agent rules as an application runs them: each section's rules in a `FilteredRe2` whose atoms one `Re2Set` finds, over uap-core's test user agents and a seeded diagnostic corpus of atom fragments; the crawler rule (browser rule 51), each atom set, each prefilter step, and full parses on per-thread or shared compiled sections |
 
 Compile the test classes and resolve their classpath with Maven:

@@ -505,6 +505,40 @@ for (const [language, comparator] of [['re2', 'native RE2'], ['java', 'JDK Patte
   assert.doesNotMatch(details, /Slice list/);
 }
 
+// Application rows get their own section in reading order: each operation, rules as written before simplified,
+// and the filtered collection before its loop control. They stay out of the headline summaries and, beside their
+// Rust partners, out of the language comparison.
+const applicationOperations = [['browser-parse', 'browser parse'], ['os-parse', 'OS parse'],
+  ['os-parse-ua', 'OS parse of browser agents'], ['browser-build', 'browser build'], ['os-build', 'OS build']];
+const javaNote = search => `Java has no prefilter like the ones RE2, the Rust crate and Regulator use${search ? ', so every rule before the winner runs a full search and these rows are very slow' : ''}. Products such as Elasticsearch and uap-java run uap-core this way, which is why it is measured this way.`;
+const application = (language, ruleSet, [operation, name], loop = false) => ({ ...reused, platform: 'c9g',
+  id: `baseline/${language}-uap-core/${ruleSet}/${operation}${loop ? '/loop' : ''}`, caseId: `uap-core/${ruleSet}/${operation}${loop ? '/loop' : ''}`,
+  name: `${name}${ruleSet === 'simplified' ? ' · simplified rules' : ''}${loop ? ' · Regulator loop' : ''}`,
+  operation, model: operation, language, population: 'applications', family: 'uap-core user agents', source: 'baseline', inputBytes: null,
+  result: { ...result, uncertainty: interval },
+  workload: { performanceContext: `${loop ? 'Control: Regulator without its prefilter. ' : ''}${language === 'java' ? javaNote(!operation.endsWith('-build')) : 'The comparator is regex-filtered as uap-rust runs it.'}` } });
+const ordered = applicationOperations.flatMap(operation => ['as-written', 'simplified'].flatMap(ruleSet =>
+  [application('java', ruleSet, operation), application('java', ruleSet, operation, true)]));
+const applications = [...ordered].reverse();
+const rustApplications = applicationOperations.flatMap(operation => ['as-written', 'simplified'].map(ruleSet => application('rust', ruleSet, operation)));
+assert.deepEqual(exports.applicationRows([...data.rows, ...applications]).map(entry => entry.id), ordered.map(entry => entry.id));
+assert.equal(exports.displayedMeasurements(applications).length, 20);
+// A control row shares its filtered row's comparator measurement, which the quality summary counts once.
+assert.equal(exports.qualityDistribution(applications, 'candidate').count, 20);
+assert.equal(exports.qualityDistribution(applications, 'comparator').count, 10);
+assert.deepEqual(exports.summaryRatios({ ...data, rows: [...summaryRows, ...applications, ...rustApplications] }), exports.summaryRatios({ ...data, rows: summaryRows }));
+assert.deepEqual(exports.languageComparison({ ...rustData, rows: [...comparisonRows, ...[...applications, ...rustApplications].map(entry => ({ ...entry, platform: 'r9g' }))] }), languageComparison);
+const javaPage = specializedPage('java', [...data.rows.map(entry => ({ ...entry, language: 'java' })), ...applications]);
+assert.deepEqual(javaPage.headings, ['Everyday regex operations', 'Regex pattern lifecycle', 'Applications', 'Measurement notes']);
+context.window = { location: { hash: '#language=java&cpu=c9g&memory=native' } };
+const applicationSection = renderToStaticMarkup(React.createElement(LanguageReport, { data: { ...data, rows: applications } }))
+  .split('<h2>Applications</h2>')[1].split('</section>')[0];
+delete context.window;
+assert.match(applicationSection, /Regulator loop rows are a control: each rule tried in order, without the prefilter\. Expand a row for how JDK Pattern runs the rules\./);
+assert.match(applicationSection, /<summary>browser parse<\/summary>/);
+const controlDetails = renderToStaticMarkup(React.createElement(RowEvidence, { row: applications[0], comparator: 'JDK Pattern' }));
+assert.match(controlDetails, /<h4>Performance context<\/h4><p>Control: Regulator without its prefilter\. Java has no prefilter like the ones RE2, the Rust crate and Regulator use\. Products such as Elasticsearch and uap-java run uap-core this way, which is why it is measured this way\.<\/p><p>Build the parser of the OS rules from their text\.<\/p>/);
+
 // Without intervals, a gain cell shows the host-paired warnings the import supplies against the uncompiled row,
 // not either variant's warnings against Joni and not those against the regular engine. Against Joni uncompiled
 // code is 0.8, 1.0 and 1.2 and compiled code 0.1, 0.125 and 0.15, so the uncompiled hosts disagree about Joni,

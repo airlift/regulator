@@ -92,6 +92,25 @@ class TestGenerateManifest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                 GENERATE_MANIFEST.add_everyday_trino_rows([], root)
 
+    def testUapCoreCorpusRejectsAnEmptyOrChangedManifest(self):
+        header = "resource\tkind\tresource_path\tuncompressed_bytes\tsha256\n"
+        data = b"Mozilla/5.0\n"
+        digest = hashlib.sha256(data).hexdigest()
+        for name, rows, message in (
+                ("empty", "", "manifest is empty"),
+                ("size", f"texts\tlicense\ttexts.txt\t{len(data) + 1}\t{digest}\n",
+                 f"texts.txt has uncompressed_bytes {len(data)}, not its manifest's {len(data) + 1}"),
+                ("hash", f"texts\tlicense\ttexts.txt\t{len(data)}\t{'0' * 64}\n",
+                 f"texts.txt has sha256 {digest}, not its manifest's {'0' * 64}")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                manifest = root / "tools/re2-benchmark/manifests/uap-core-corpus.tsv"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(header + rows)
+                (root / "texts.txt").write_bytes(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    GENERATE_MANIFEST.add_uap_core_rows([], root)
+
 
 if __name__ == "__main__":
     unittest.main()

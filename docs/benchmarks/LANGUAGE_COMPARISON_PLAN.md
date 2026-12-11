@@ -169,9 +169,10 @@ remain the defaults. Each language view contains:
 2. compiled patterns where measured
 3. representative single-use and reused lifecycle results
 4. Trino-specific operations where available
-5. text processing workloads
-6. literal-probe distributions
-7. folded adversarial and synthetic stress results
+5. applications where measured
+6. text processing workloads
+7. literal-probe distributions
+8. folded adversarial and synthetic stress results
 
 LIKE uses its integrated lifecycle table, with separate DFA-enabled and disabled
 rows for patterns that can use Trino's DFA optimization. Compile-only results

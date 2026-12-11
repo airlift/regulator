@@ -280,10 +280,11 @@ complete baseline evidence.
 
 Every API page combines single-use and multi-use timings in its pattern
 lifecycle table. The page order is everyday operations, compiled patterns where
-measured, pattern lifecycle, Trino-specific operations where available, text
-processing, literal-probe distributions, then collapsed adversarial and
-synthetic stress groups. Compile-only measurements remain in the public JSON
-download, without a separate construction or compiler-stress table.
+measured, pattern lifecycle, Trino-specific operations where available,
+applications where measured, text processing, literal-probe distributions, then
+collapsed adversarial and synthetic stress groups. Compile-only measurements
+remain in the public JSON download, without a separate construction or
+compiler-stress table.
 
 The everyday operations table shows each workload's contains, count, and find.
 Results collected before the find operation have no find rows; the page lists
@@ -313,6 +314,22 @@ are warmed steady-state operations without compilation; each LIKE time scans
 the leading rows of a TPC-H column, whose row count comes from the TPC-H corpus
 manifest. Any page with `specialized-patterns` rows shows the section; these
 rows never enter the README summary.
+
+The applications table has one row per uap-core operation, rule set, and
+Regulator system, in that order: browser parse, OS parse, OS parse of browser
+agents, browser build, and OS build, each with the rules as written before the
+simplified rules, and Regulator's filtered collection before its first-match
+loop, a control measured on the Java and Trino regex pages. Each shard's
+comparator selects its page: RE2 for native `FilteredRE2`, Rust for the
+`regex-filtered` crate, Java for a JDK `Pattern` loop, and Trino regex for a
+Joni loop. Every row's details say how the page's comparator runs the rules,
+and a control row's also say that it is Regulator without its prefilter. A
+control row shares its filtered row's comparator measurement, which the
+quality summary counts once. Baseline import rejects a uap-core row compared
+with another comparator, an unknown system, a rule set that does not match its
+row identity, or a time not in nanoseconds per operation. These rows carry the
+`applications` population and never enter the README summary or language
+comparison.
 
 LIKE's default row order starts with prefix, suffix, exact and contains checks,
 then ordered literals and fixed-character gaps, then one-character wildcards.

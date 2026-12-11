@@ -374,9 +374,10 @@ def native_repetitions(path, expected_repetitions):
     """One Google Benchmark result file's repetition times per operation, keyed by operation and row parameters.
 
     The file must hold the planned selector's repetitions, so a dry run or a runner flag read
-    from the environment cannot stand in for the frozen protocol. Each repetition's iterations
-    pass over every input of the workload, as its inputs_per_iteration counter reports, so its
-    time per operation is its time divided by that count.
+    from the environment cannot stand in for the frozen protocol. Each iteration of a repetition
+    runs the number of operations its inputs_per_iteration counter reports, one per input of a
+    workload pass, or one for a uap-core pass or build, so its time per operation is its time
+    divided by that count.
     """
     document = json.loads(path.read_text(encoding="utf-8"))
     context = document.get("context") if isinstance(document, dict) else None

@@ -87,7 +87,8 @@ public workloads:
 1. Regulator through `RustRegexp`, compared with the pinned Rust `regex`
    crate's `str` API on validated UTF-8, or its bytes API where `RustRegexp`
    uses byte mode (a source that turns Unicode off, or a haystack that is not
-   UTF-8), built with the pinned Rust toolchain
+   UTF-8), built with the pinned Rust toolchain; the uap-core application rows
+   also pin the `regex-filtered` crate 0.2.1 that uap-rust runs
 2. pinned native RE2 at `972a15cedd008d846f1a39b2e88ce48d7f166cbd`
 3. Regulator through the public Slice API
 4. Regulator through `JavaRegexp`, compared with the pinned JDK's

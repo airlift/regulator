@@ -13,3 +13,7 @@ trino-like-specialized	TPC-H LIKE predicates for the specialized engine and comp
 like-compile	Trino LIKE pattern construction against Trino SQL
 like-single-use	Trino LIKE construction and first match against Trino SQL
 like-dfa-single-use	Trino LIKE first match for DFA-eligible patterns in both modes
+re2-uap-core	uap-core user-agent parsing through RE2 rules against native FilteredRE2
+rust-uap-core	uap-core user-agent parsing through Rust rules against regex-filtered
+java-uap-core	uap-core user-agent parsing through Java rules against a JDK Pattern loop
+trino-uap-core	uap-core user-agent parsing through Trino rules against a Joni loop

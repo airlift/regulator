@@ -2,7 +2,7 @@
 
 This suite measures ordinary regex operations and pattern lifecycles across
 the four regex languages. Run it alongside the baseline Trino-operation,
-specialized-pattern, and LIKE shards, not instead of them.
+specialized-pattern, uap-core, and LIKE shards, not instead of them.
 
 The current corpus is the 14 workloads in `everyday-trino-workloads.tsv`, with
 eight inputs each. Each workload runs through:
@@ -187,9 +187,10 @@ each source without timing and prints the values it returns, one line per
 source. Before the shard times a native row, its semantic gate requires those
 lines to equal the values every Regulator variant returns.
 
-Two runners time the native comparators of uap-core parsing over the rules,
-texts, and expected parses that `UapCoreNativeInputs` writes.
-`language_uap_benchmark` runs a section's rules in a `FilteredRE2`
+Two runners time the native comparators of the baseline's
+[application](../../../docs/benchmarks/WORKLOAD_ORGANIZATION.md#applications)
+shards over the rules, texts, and expected parses that `UapCoreNativeInputs`
+writes. `language_uap_benchmark` runs a section's rules in a `FilteredRE2`
 whose atoms an `RE2::Set` finds, the atom set built as Python's `re2.Filter`
 builds one, and parses with `FirstMatch`, where uap-python calls `AllMatches`
 and takes the lowest rule; it is built from the same pinned RE2 as the other
@@ -205,6 +206,8 @@ the texts are `-`, and reports each as one input per iteration.
 `--verify-uap <rules> <texts|-> <operation>` runs a parse
 operation twice without timing, requires both passes to agree, and prints each
 parse once, or prints `built` for a build.
+Before the shard times a native row, its semantic gate requires those parses to
+equal Regulator's.
 
 `--null <inputs> <operation> [benchmark flags]` times a reused operation with
 the runner's null engine, which returns each input's byte length through the
