@@ -1228,8 +1228,10 @@ any an older layout left, and creates each bucket as `add-region` does.
 The `build` phase builds, once per platform, the candidate's classes, the
 pinned Trino harness, and the native comparison runners from the candidate's
 sources: native RE2 (`language_benchmark`) and the Rust `regex` crate
-(`language_rust_benchmark`), and their bulk runners for language units, with
-generic tuning, each beside its build receipt. It freezes them in
+(`language_rust_benchmark`), their bulk runners for language units, and their
+uap-core runners (`language_uap_benchmark` and
+`language_rust_uap_benchmark`), with generic tuning, each beside its build
+receipt. It freezes them in
 `classes.tar.zst`, `trino.tar.zst`, and `native.tar.zst` under a manifest,
 `engine-build.json`. Each archive is a deterministic tar compressed with zstd
 at level 9 on every core; decompression speed does not depend on the level,
