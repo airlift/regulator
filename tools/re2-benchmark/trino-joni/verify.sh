@@ -60,6 +60,9 @@ grep -Fqx "rows_benchmark_source_sha256=$(sha256 "${SCRIPT_DIR}/src/BenchmarkTri
 grep -Fqx "rows_verifier_source_sha256=$(sha256 "${SCRIPT_DIR}/src/TrinoRowsJoniVerifier.java")" "${PROVENANCE_FILE}"
 grep -Fqx "like_rows_benchmark_source_sha256=$(sha256 "${SCRIPT_DIR}/src/BenchmarkTrinoLikeRowsTrino.java")" "${PROVENANCE_FILE}"
 grep -Fqx "like_rows_verifier_source_sha256=$(sha256 "${SCRIPT_DIR}/src/TrinoLikeRowsTrinoVerifier.java")" "${PROVENANCE_FILE}"
+grep -Fqx "uap_core_parser_source_sha256=$(sha256 "${SCRIPT_DIR}/src/UapCoreTrinoJoniParser.java")" "${PROVENANCE_FILE}"
+grep -Fqx "uap_core_benchmark_source_sha256=$(sha256 "${SCRIPT_DIR}/src/BenchmarkUapCoreTrinoJoni.java")" "${PROVENANCE_FILE}"
+grep -Fqx "uap_core_verifier_source_sha256=$(sha256 "${SCRIPT_DIR}/src/UapCoreTrinoJoniVerifier.java")" "${PROVENANCE_FILE}"
 grep -Fqx "slice_operations_source_sha256=$(sha256 "${SCRIPT_DIR}/src/JoniSliceOperations.java")" "${PROVENANCE_FILE}"
 grep -Fqx "slice_operations_verifier_sha256=$(sha256 "${SCRIPT_DIR}/src/JoniSliceOperationsVerifier.java")" "${PROVENANCE_FILE}"
 
@@ -93,8 +96,8 @@ expected_benchmarks=$(mktemp)
 trap 'rm -f "${actual_benchmarks}" "${expected_benchmarks}"' EXIT
 
 java "${java_access_arguments[@]}" -cp "${classpath}" \
-    org.openjdk.jmh.Main -l '^io\.trino\.operator\.scalar\.(BenchmarkEverydayTrinoJoni|BenchmarkSpecializedTrinoJoni|BenchmarkTrinoLikeRowsTrino|BenchmarkTrinoRowsJoni)\..*$' |
-    grep -E '^io\.trino\.operator\.scalar\.(BenchmarkEverydayTrinoJoni|BenchmarkSpecializedTrinoJoni|BenchmarkTrinoLikeRowsTrino|BenchmarkTrinoRowsJoni)\.' |
+    org.openjdk.jmh.Main -l '^io\.trino\.operator\.scalar\.(BenchmarkEverydayTrinoJoni|BenchmarkSpecializedTrinoJoni|BenchmarkTrinoLikeRowsTrino|BenchmarkTrinoRowsJoni|BenchmarkUapCoreTrinoJoni)\..*$' |
+    grep -E '^io\.trino\.operator\.scalar\.(BenchmarkEverydayTrinoJoni|BenchmarkSpecializedTrinoJoni|BenchmarkTrinoLikeRowsTrino|BenchmarkTrinoRowsJoni|BenchmarkUapCoreTrinoJoni)\.' |
     sort > "${actual_benchmarks}"
 cat > "${expected_benchmarks}" <<'EOF'
 io.trino.operator.scalar.BenchmarkEverydayTrinoJoni.contains
@@ -117,6 +120,11 @@ io.trino.operator.scalar.BenchmarkTrinoRowsJoni.extract
 io.trino.operator.scalar.BenchmarkTrinoRowsJoni.position
 io.trino.operator.scalar.BenchmarkTrinoRowsJoni.replace
 io.trino.operator.scalar.BenchmarkTrinoRowsJoni.split
+io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.browserBuild
+io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.browserParse
+io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.osBuild
+io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.osParse
+io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.osParseUa
 EOF
 diff -u "${expected_benchmarks}" "${actual_benchmarks}"
 if [[ "${IDENTITY_ONLY}" == true ]]; then
@@ -154,3 +162,9 @@ java \
 
 java --add-modules jdk.incubator.vector "${java_access_arguments[@]}" -cp "${classpath}" \
     io.trino.operator.scalar.JoniSliceOperationsVerifier
+
+java \
+    --add-modules jdk.incubator.vector \
+    "${java_access_arguments[@]}" \
+    -cp "${classpath}" \
+    io.trino.operator.scalar.UapCoreTrinoJoniVerifier

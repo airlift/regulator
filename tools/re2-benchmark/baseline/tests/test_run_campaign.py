@@ -2274,7 +2274,7 @@ class TestRunCampaign(unittest.TestCase):
                                     env={**os.environ, "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"})
             self.assertEqual(0, result.returncode, result.stderr)
             verifier_classes = sorted(set(re.findall(r"io\.trino\.operator\.scalar\.(\w+Verifier)\b", verify)))
-            self.assertEqual(5, len(verifier_classes), verifier_classes)
+            self.assertEqual(6, len(verifier_classes), verifier_classes)
             self.assertEqual([f"io.trino.operator.scalar.{verifier}" for verifier in verifier_classes],
                              sorted((root / "verifiers").read_text().splitlines()))
 
