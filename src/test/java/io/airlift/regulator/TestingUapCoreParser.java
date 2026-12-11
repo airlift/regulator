@@ -14,6 +14,7 @@
 package io.airlift.regulator;
 
 import io.airlift.regulator.GoldenJsonl.JsonObject;
+import io.airlift.regulator.TestingUapCoreResult.Fields;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.zip.GZIPInputStream;
 
 import static io.airlift.regulator.Re2Set.MatchMode.FIND;
+import static io.airlift.regulator.TestingUapCoreResult.MAX_GROUP;
 import static java.util.Objects.requireNonNull;
 
 /// One section of the uap-core user-agent rules, `regexes.yaml` at the revision
@@ -39,18 +41,15 @@ import static java.util.Objects.requireNonNull;
 ///
 /// A user agent is cut at [#MAX_USER_AGENT_BYTES] before parsing. The bound models a calling
 /// application's input limit, not uap-core's specification.
-final class TestingUapCoreParser
+public final class TestingUapCoreParser
 {
     static final int MAX_USER_AGENT_BYTES = 1024;
-
-    private static final String NO_MATCH_FAMILY = "Other";
-    private static final int NO_MATCH_RULE_ID = -1;
 
     private static final String RESOURCE_DIRECTORY = "io/airlift/regulator/uap-core/";
 
     /// A section of `regexes.yaml`. A rule's replacement for result field `i` is named by
     /// replacement field `i`, and the field defaults to capturing group `i + 1`.
-    enum Section
+    public enum Section
     {
         USER_AGENT(List.of("family", "major", "minor", "patch"), List.of("family_replacement", "v1_replacement", "v2_replacement", "v3_replacement"), "user-agent-parsers.jsonl.gzip", "test-ua.jsonl.gzip"),
         OS(List.of("family", "major", "minor", "patch", "patch_minor"), List.of("os_replacement", "os_v1_replacement", "os_v2_replacement", "os_v3_replacement", "os_v4_replacement"), "os-parsers.jsonl.gzip", "test-os.jsonl.gzip");
@@ -98,28 +97,29 @@ final class TestingUapCoreParser
 
     /// A rule's regular expression and its replacement for each result field, `null` where the
     /// rule has none.
-    record Rule(String regex, List<String> replacements)
+    public record Rule(String regex, List<String> replacements)
     {
-        Rule
+        public Rule
         {
             requireNonNull(regex, "regex is null");
             requireNonNull(replacements, "replacements is null");
         }
     }
 
-    /// The winning rule's ID, or [#NO_MATCH_RULE_ID], and the result fields in result order, `null`
-    /// where a field is absent.
+    /// The winning rule's ID, or `-1`, and the result fields in result order, `null` where a field
+    /// is absent.
     record Parse(int ruleId, List<String> fields) {}
 
-    private final int fieldCount;
-    private final List<Rule> rules;
+    private final int ruleCount;
+    private final Fields fields;
     private final FilteredRe2 filteredRe2;
     private final Re2Set atomSet;
 
     TestingUapCoreParser(Section section, long ruleMemory, long atomSetMemory)
     {
-        fieldCount = section.resultFields().size();
-        rules = section.rules();
+        List<Rule> rules = section.rules();
+        ruleCount = rules.size();
+        fields = Fields.utf8(replacements(rules));
         Re2.Options ruleOptions = Re2.Options.defaults().setMaxMemory(ruleMemory);
         FilteredRe2.Builder filteredBuilder = FilteredRe2.builder();
         for (Rule rule : rules) {
@@ -136,7 +136,7 @@ final class TestingUapCoreParser
 
     int ruleCount()
     {
-        return rules.size();
+        return ruleCount;
     }
 
     int atomCount()
@@ -171,69 +171,66 @@ final class TestingUapCoreParser
     }
 
     /// Returns the IDs of the candidate rules for the atoms found, in ascending order: the prefilter
-    /// step of [#parse(Slice)].
+    /// step of [#parse(Slice,TestingUapCoreResult)].
     int[] potentialRuleIds(int[] atomIds)
     {
         return filteredRe2.potentialPatternIds(atomIds);
     }
 
+    /// Returns new storage for this parser's results.
+    TestingUapCoreResult<Slice> newResult()
+    {
+        return new TestingUapCoreResult.Utf8(fields);
+    }
+
+    /// Returns the parse of `userAgent`, written into new storage.
     Parse parse(Slice userAgent)
+    {
+        TestingUapCoreResult<Slice> result = newResult();
+        parse(userAgent, result);
+        return parse(result);
+    }
+
+    /// Writes the parse of `userAgent` into `result`, storage [#newResult()] created for this
+    /// parser's section.
+    void parse(Slice userAgent, TestingUapCoreResult<Slice> result)
     {
         Slice text = cut(userAgent);
         int[] atomIds = atomSet.matchingPatternIds(filteredRe2.canonicalizeText(text));
         for (int ruleId : filteredRe2.potentialPatternIds(atomIds)) {
             MatchResult match = filteredRe2.pattern(ruleId).findResult(text);
             if (match != null) {
-                return new Parse(ruleId, fields(rules.get(ruleId), match));
+                match(result, ruleId, match, text);
+                return;
             }
         }
-        String[] fields = new String[fieldCount];
-        fields[0] = NO_MATCH_FAMILY;
-        return new Parse(NO_MATCH_RULE_ID, Arrays.asList(fields));
+        result.noMatch();
     }
 
-    /// Returns the result fields: field `i` is the rule's replacement for it, with each `$1` to `$9`
-    /// replaced by that group's text, or else the text of group `i + 1`. A field whose text is empty
-    /// is absent.
-    private static List<String> fields(Rule rule, MatchResult match)
+    /// Writes the parse of `match`, a match of rule `ruleId` over `text`, into `result`.
+    static void match(TestingUapCoreResult<Slice> result, int ruleId, MatchResult match, Slice text)
     {
-        String[] fields = new String[rule.replacements().size()];
+        int groupCount = match.groupCount();
+        for (int group = 1; group <= Math.min(groupCount, MAX_GROUP); group++) {
+            result.group(group, match.start(group), match.end(group));
+        }
+        result.match(ruleId, groupCount, text);
+    }
+
+    /// Returns the parse `result` holds.
+    static Parse parse(TestingUapCoreResult<?> result)
+    {
+        String[] fields = new String[result.fieldCount()];
         for (int field = 0; field < fields.length; field++) {
-            String replacement = rule.replacements().get(field);
-            String value = replacement == null ? group(match, field + 1) : substitute(replacement, match);
-            fields[field] = value == null || value.isEmpty() ? null : value;
+            fields[field] = result.field(field);
         }
-        return Arrays.asList(fields);
+        return new Parse(result.ruleId(), Arrays.asList(fields));
     }
 
-    private static String substitute(String replacement, MatchResult match)
+    /// Returns each rule's replacements, in rule order.
+    static List<List<String>> replacements(List<Rule> rules)
     {
-        if (replacement.indexOf('$') < 0) {
-            return replacement;
-        }
-        StringBuilder value = new StringBuilder(replacement.length());
-        for (int index = 0; index < replacement.length(); index++) {
-            char character = replacement.charAt(index);
-            char next = index + 1 < replacement.length() ? replacement.charAt(index + 1) : 0;
-            if (character == '$' && next >= '1' && next <= '9') {
-                index++;
-                String group = group(match, next - '0');
-                if (group != null) {
-                    value.append(group);
-                }
-            }
-            else {
-                value.append(character);
-            }
-        }
-        return value.toString();
-    }
-
-    /// Returns the text of `group`, or `null` when the rule has no such group or the group did not
-    /// participate in the match.
-    private static String group(MatchResult match, int group)
-    {
-        return group <= match.groupCount() ? match.groupUtf8(group) : null;
+        return rules.stream().map(Rule::replacements).toList();
     }
 
     /// Reads a uap-core resource `tools/re2-benchmark/manifests/provision-uap-core.py` wrote, one
