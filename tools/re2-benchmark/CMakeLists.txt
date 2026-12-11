@@ -20,33 +20,44 @@ target_link_libraries(language_benchmark PRIVATE re2::re2 benchmark::benchmark)
 add_executable(language_bulk_benchmark language/language_bulk_benchmark.cc)
 target_link_libraries(language_bulk_benchmark PRIVATE re2::re2 benchmark::benchmark)
 
+# The uap-core application rows: a section's rules in one FilteredRE2.
+add_executable(language_uap_benchmark language/language_uap_benchmark.cc)
+target_link_libraries(language_uap_benchmark PRIVATE re2::re2 benchmark::benchmark)
+
 # A runner over a stand-in engine that tests the lifecycle harness's own checks.
 add_executable(language_harness_test language/language_harness_test.cc)
 target_link_libraries(language_harness_test PRIVATE benchmark::benchmark)
 
-# The Rust comparator is the pinned regex crate as a static library, built by
-# Cargo from its lock file with no flags beyond its release profile.
+# The Rust comparators are pinned crates as static libraries, each built by
+# Cargo from its lock file with no flags beyond its release profile: the regex
+# crate, and regex-filtered over it in a crate of its own, so adding it moves
+# none of the code the other Rust runners time.
 find_program(CARGO_EXECUTABLE cargo)
 if(CARGO_EXECUTABLE)
     get_filename_component(CARGO_DIRECTORY "${CARGO_EXECUTABLE}" DIRECTORY)
     find_program(RUSTC_EXECUTABLE rustc HINTS "${CARGO_DIRECTORY}" NO_DEFAULT_PATH)
-    set(RUST_REGEX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/language/rust-regex")
-    set(RUST_REGEX_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-regex")
-    set(RUST_REGEX_LIBRARY "${RUST_REGEX_TARGET_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}language_rust_regex${CMAKE_STATIC_LIBRARY_SUFFIX}")
     # Cargo runs on every build and decides itself whether the library is fresh,
     # after a check that rejects any environment or configuration that would
     # change its release profile. Run from the crate so rustup selects its
     # pinned toolchain. Cargo restores a cached library with its old timestamp,
     # so touching it makes every build relink the runners against the library
-    # Cargo just chose.
-    add_custom_target(language_rust_regex
-        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/language/native_build.py" --check-cargo-environment
-        COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${RUST_REGEX_TARGET_DIR}" "RUSTC=${RUSTC_EXECUTABLE}"
-                "CARGO_ENCODED_RUSTFLAGS=" "${CARGO_EXECUTABLE}" build --release --locked
-        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${RUST_REGEX_LIBRARY}"
-        BYPRODUCTS "${RUST_REGEX_LIBRARY}"
-        WORKING_DIRECTORY "${RUST_REGEX_DIR}"
-        VERBATIM)
+    # Cargo just chose. Sets <library>_PATH to the library the target builds.
+    function(add_rust_library crate library)
+        set(crate_directory "${CMAKE_CURRENT_SOURCE_DIR}/language/${crate}")
+        set(target_directory "${CMAKE_BINARY_DIR}/${crate}")
+        set(path "${target_directory}/release/${CMAKE_STATIC_LIBRARY_PREFIX}${library}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        add_custom_target(${library}
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/language/native_build.py" --check-cargo-environment "${crate_directory}"
+            COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${target_directory}" "RUSTC=${RUSTC_EXECUTABLE}"
+                    "CARGO_ENCODED_RUSTFLAGS=" "${CARGO_EXECUTABLE}" build --release --locked
+            COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${path}"
+            BYPRODUCTS "${path}"
+            WORKING_DIRECTORY "${crate_directory}"
+            VERBATIM)
+        set(${library}_PATH "${path}" PARENT_SCOPE)
+    endfunction()
+    add_rust_library(rust-regex language_rust_regex)
+    add_rust_library(rust-regex-filtered language_rust_regex_filtered)
     # The system libraries rustc reports for the crate's standard library. On
     # macOS they are all libSystem, which the compiler driver already links.
     if(NOT APPLE)
@@ -56,7 +67,12 @@ if(CARGO_EXECUTABLE)
     foreach(target language_rust_benchmark language_rust_bulk_benchmark)
         add_executable(${target} language/${target}.cc)
         add_dependencies(${target} language_rust_regex)
-        target_link_libraries(${target} PRIVATE "${RUST_REGEX_LIBRARY}" benchmark::benchmark ${RUST_REGEX_SYSTEM_LIBRARIES})
+        target_link_libraries(${target} PRIVATE "${language_rust_regex_PATH}" benchmark::benchmark ${RUST_REGEX_SYSTEM_LIBRARIES})
     endforeach()
     target_sources(language_rust_benchmark PRIVATE language/language_null.cc)
+
+    add_executable(language_rust_uap_benchmark language/language_rust_uap_benchmark.cc)
+    add_dependencies(language_rust_uap_benchmark language_rust_regex_filtered)
+    target_link_libraries(language_rust_uap_benchmark PRIVATE "${language_rust_regex_filtered_PATH}" benchmark::benchmark
+        ${RUST_REGEX_SYSTEM_LIBRARIES})
 endif()

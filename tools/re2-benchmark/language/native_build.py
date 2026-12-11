@@ -19,9 +19,24 @@ PINS = {
 }
 RUST_PINS = {"rustc": "1.97.0", "cargo": "1.97.0"}
 RUST_CRATE_DIRECTORY = Path(__file__).resolve().with_name("rust-regex")
-# The crate and the CMake rule that runs Cargo on it.
-RUST_BUILD_INPUTS = ("rust-regex/language_rust_regex.h", "rust-regex/Cargo.toml", "rust-regex/Cargo.lock",
-                     "rust-regex/rust-toolchain.toml", "rust-regex/src/lib.rs", "../CMakeLists.txt")
+# The crate of the uap-core runner, regex-filtered over the same regex crate graph.
+RUST_FILTERED_CRATE_DIRECTORY = Path(__file__).resolve().with_name("rust-regex-filtered")
+
+
+def rust_build_inputs(crate, header):
+    """The crate and the CMake rule that runs Cargo on it."""
+    return (f"{crate}/{header}", f"{crate}/Cargo.toml", f"{crate}/Cargo.lock", f"{crate}/rust-toolchain.toml",
+            f"{crate}/src/lib.rs", "../CMakeLists.txt")
+
+
+RUST_BUILD_INPUTS = rust_build_inputs("rust-regex", "language_rust_regex.h")
+RUST_FILTERED_BUILD_INPUTS = rust_build_inputs("rust-regex-filtered", "language_rust_regex_filtered.h")
+# Each Rust runner's crate and the static library it builds.
+RUST_RUNNER_CRATES = {
+    "language_rust_benchmark": (RUST_CRATE_DIRECTORY, "language_rust_regex"),
+    "language_rust_bulk_benchmark": (RUST_CRATE_DIRECTORY, "language_rust_regex"),
+    "language_rust_uap_benchmark": (RUST_FILTERED_CRATE_DIRECTORY, "language_rust_regex_filtered"),
+}
 # Every source that defines a runner's timed work, relative to this directory.
 SOURCES = {
     "language_benchmark": ("language_benchmark.cc", "language_harness.h", "language_null.h", "language_null.cc"),
@@ -29,6 +44,9 @@ SOURCES = {
     "language_rust_benchmark": ("language_rust_benchmark.cc", "language_harness.h", "language_null.h", "language_null.cc",
                                 *RUST_BUILD_INPUTS),
     "language_rust_bulk_benchmark": ("language_rust_bulk_benchmark.cc", "language_bulk_harness.h", *RUST_BUILD_INPUTS),
+    "language_uap_benchmark": ("language_uap_benchmark.cc", "language_uap_harness.h"),
+    "language_rust_uap_benchmark": ("language_rust_uap_benchmark.cc", "language_uap_harness.h",
+                                    *RUST_FILTERED_BUILD_INPUTS),
 }
 
 
@@ -62,7 +80,7 @@ def lock_packages(text):
     return packages
 
 
-def check_cargo_environment(crate=RUST_CRATE_DIRECTORY):
+def check_cargo_environment(crate):
     """Reject configuration that would change the comparator's release build; the build runs this before Cargo."""
     # A Cargo configuration file could change the release profile or flags; the build allows none.
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
@@ -76,28 +94,33 @@ def check_cargo_environment(crate=RUST_CRATE_DIRECTORY):
         raise ValueError(f"environment would change the comparator build: {', '.join(overrides)}")
 
 
-def rust_evidence(build_directory, cache):
+def rust_evidence(build_directory, cache, target="language_rust_benchmark"):
     """Identify the toolchain, the locked crate graph, and the expected Cargo invocation of the comparator
     (the CMake rule, whose hash is in `sources`)."""
-    check_cargo_environment()
-    rustc = subprocess.check_output([cache["RUSTC_EXECUTABLE"], "-vV"], cwd=RUST_CRATE_DIRECTORY).decode()
-    cargo = subprocess.check_output([cache["CARGO_EXECUTABLE"], "-V"], cwd=RUST_CRATE_DIRECTORY).decode()
+    crate, library = RUST_RUNNER_CRATES[target]
+    check_cargo_environment(crate)
+    rustc = subprocess.check_output([cache["RUSTC_EXECUTABLE"], "-vV"], cwd=crate).decode()
+    cargo = subprocess.check_output([cache["CARGO_EXECUTABLE"], "-V"], cwd=crate).decode()
     # Cargo may follow its version with a commit hash and date.
     if f"release: {RUST_PINS['rustc']}\n" not in rustc or cargo.split()[:2] != ["cargo", RUST_PINS["cargo"]]:
         raise ValueError("wrong pinned Rust toolchain")
-    packages = lock_packages((RUST_CRATE_DIRECTORY / "Cargo.lock").read_text())
-    with (RUST_CRATE_DIRECTORY.parents[1] / "baseline/comparators.tsv").open() as file:
-        pin = next(row for row in csv.DictReader(file, delimiter="\t") if row["component"] == "rust-regex")
-    if packages["regex"] != {"version": pin["version_or_revision"], "checksum": pin["artifact_sha256"]}:
+    packages = lock_packages((crate / "Cargo.lock").read_text())
+    with (crate.parents[1] / "baseline/comparators.tsv").open() as file:
+        pins = {row["component"]: {"version": row["version_or_revision"], "checksum": row["artifact_sha256"]}
+                for row in csv.DictReader(file, delimiter="\t")}
+    if packages["regex"] != pins["rust-regex"]:
         raise ValueError("Cargo.lock does not resolve the pinned regex crate")
-    manifest = (RUST_CRATE_DIRECTORY / "Cargo.toml").read_text()
+    # The uap-core runner's crate also resolves regex-filtered, the prefilter uap-rust runs the rules through.
+    if "regex-filtered" in packages and packages["regex-filtered"] != pins["rust-regex-filtered"]:
+        raise ValueError("Cargo.lock does not resolve the pinned regex-filtered crate")
+    manifest = (crate / "Cargo.toml").read_text()
     profile = manifest.split("[profile.release]\n", 1)[1].split("\n[", 1)[0]
-    staticlib = build_directory / "rust-regex/release/liblanguage_rust_regex.a"
+    staticlib = build_directory / crate.name / "release" / f"lib{library}.a"
     return {
         "rustc_version": rustc, "cargo_version": cargo,
-        "cargo_lock_sha256": digest(RUST_CRATE_DIRECTORY / "Cargo.lock"), "crates": packages,
+        "cargo_lock_sha256": digest(crate / "Cargo.lock"), "crates": packages,
         "cargo_command": ["cargo", "build", "--release", "--locked"],
-        "cargo_environment": {"CARGO_TARGET_DIR": str(build_directory / "rust-regex"),
+        "cargo_environment": {"CARGO_TARGET_DIR": str(build_directory / crate.name),
                               "RUSTC": cache["RUSTC_EXECUTABLE"], "CARGO_ENCODED_RUSTFLAGS": ""},
         "release_profile": profile, "rustflags": [], "staticlib_sha256": digest(staticlib),
     }
@@ -153,12 +176,12 @@ def record(build_directory, target="language_benchmark"):
         "compiler_version": subprocess.check_output([cache["CMAKE_CXX_COMPILER"], "--version"]).decode(),
     }
     if target.startswith("language_rust_"):
-        evidence["rust"] = rust_evidence(build_directory, cache)
+        evidence["rust"] = rust_evidence(build_directory, cache, target)
     binary.with_suffix(".build.json").write_text(json.dumps(evidence, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-cargo-environment"]:
-        check_cargo_environment()
+    if sys.argv[1:2] == ["--check-cargo-environment"] and len(sys.argv) == 3:
+        check_cargo_environment(Path(sys.argv[2]))
     else:
         record(Path(sys.argv[1]).resolve(), sys.argv[2] if len(sys.argv) > 2 else "language_benchmark")
