@@ -366,6 +366,16 @@ Match iteration uses the existing regex execution machinery, the Trino
 and the literal-alternation matcher where applicable; it does not require the
 same specialized route as each higher-level Trino operation.
 
+`FilteredTrinoRegexp` prefilters a large collection of Trino patterns by the
+literal atoms each one requires; see
+[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). It
+canonicalizes atoms and text with the full case folding that case-insensitive
+patterns match with, so `(?i)strasse` keeps its atom `strasse` and is still a
+candidate for `straße`, which canonicalizes to `strasse`, as
+[Language-Specific Filtered Collections](../../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
+records. Its `firstMatchResult` returns the first match of the first matching
+pattern in ID order, with every capturing group.
+
 ## Compilation options
 
 `TrinoRegexp.Options.defaults()` creates mutable, chainable options. Trino's SQL

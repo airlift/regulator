@@ -626,7 +626,8 @@ up from the matched atoms
 The walk's scratch follows the entries the matched atoms reach, and its result
 follows the candidates it returns. Each candidate pattern, in ascending ID
 order, then runs its own compiled pattern's `find`, or `findResult` for
-`firstMatchResult`, with its language's matching rules.
+`firstMatchResult`, with its language's matching rules; a Trino pattern runs
+`contains`, or the first find of a matcher retaining every group.
 
 ## The ordinary engine
 
@@ -1537,4 +1538,4 @@ With `setGenerateBytecode(true)`:
 | [Literal search kernel](#literal-search-kernel) for a literal of 2 to 64 bytes | yields | yields | yields | fits | always |
 | Matcher rules | longest match turns off the cursors; opt-in empty-match filters (`EmptyMatchFilterRe2`) | a region starting on the LF of a CR LF may run the Pike NFA ([Matcher iteration](#matcher-iteration)) | outside bytes mode, empty matches that split a character are skipped and ranged calls check character boundaries ([Decision flow](#decision-flow-per-operation)) | span classes and a deferred capture matcher | — |
 | Operations | `find`, `matches`, `lookingAt`, captures, `count`, `forEachMatch`, matcher, `replaceFirst`, `replaceAll`, `extract` | RE2's without `replaceFirst`, `replaceAll`, and `extract` | RE2's without `replaceFirst`, `replaceAll`, and `extract` | `contains`, `count`, `forEachMatch`, `position`, `extract`, `extractAll`, `split`, `replace`, matcher | `matches` |
-| Multi-pattern | `Re2Set`, `FilteredRe2` | `FilteredJavaRegexp` | `FilteredRustRegexp` | — | — |
+| Multi-pattern | `Re2Set`, `FilteredRe2` | `FilteredJavaRegexp` | `FilteredRustRegexp` | `FilteredTrinoRegexp` | — |

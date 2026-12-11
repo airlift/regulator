@@ -186,6 +186,7 @@ public class TestRetainedSize
         assertMatchesHeapGraph("FilteredRe2 whose atom search exceeds its budget (keeps no atom search)", TestRetainedSize::atomSearchOverBudget, (_, _) -> {}, FilteredRe2::retainedSizeInBytes);
         assertMatchesHeapGraph("FilteredJavaRegexp after one-call matching (atom search DFA)", TestRetainedSize::javaPrefilterDag, FilteredJavaRegexp::matchingPatternIds, FilteredJavaRegexp::retainedSizeInBytes);
         assertMatchesHeapGraph("FilteredRustRegexp after one-call matching (atom search DFA)", TestRetainedSize::rustPrefilterDag, FilteredRustRegexp::matchingPatternIds, FilteredRustRegexp::retainedSizeInBytes);
+        assertMatchesHeapGraph("FilteredTrinoRegexp after one-call matching (atom search DFA)", TestRetainedSize::trinoPrefilterDag, FilteredTrinoRegexp::matchingPatternIds, FilteredTrinoRegexp::retainedSizeInBytes);
 
         Re2 pattern = Re2.compile(Slices.utf8Slice("(\\w*)(\\w)"));
         RegexpMatcher matcher = pattern.matcher(TEXT);
@@ -280,6 +281,9 @@ public class TestRetainedSize
         }
         if (object instanceof FilteredRustRegexp filtered) {
             return collectionDfas(filtered.patternCount(), filtered::pattern, filtered.atomSearchForDiagnostics());
+        }
+        if (object instanceof FilteredTrinoRegexp filtered) {
+            return collectionDfas(filtered.patternCount(), patternId -> filtered.pattern(patternId).re2(), filtered.atomSearchForDiagnostics());
         }
         List<Dfa.DfaInstance> dfas = new ArrayList<>();
         if (!(object instanceof CompiledPattern pattern)) {
@@ -387,6 +391,19 @@ public class TestRetainedSize
         for (int i = 0; i < 10; i++) {
             builder.add(Slices.utf8Slice("(sherlock" + i + "|holmes" + i + ").*watson" + i), options);
             builder.add(Slices.utf8Slice("keyword" + i), RustRegexp.Options.bytes().setCaseInsensitive(true));
+        }
+        return builder.build();
+    }
+
+    // The Trino patterns of prefilterDag, case-insensitive so its literals fold in full.
+    private static FilteredTrinoRegexp trinoPrefilterDag()
+    {
+        TrinoRegexp.Options options = TrinoRegexp.Options.defaults();
+        FilteredTrinoRegexp.Builder builder = FilteredTrinoRegexp.builder();
+        builder.add(Slices.utf8Slice(".*"), options);
+        for (int i = 0; i < 10; i++) {
+            builder.add(Slices.utf8Slice("(?i)(sherlock" + i + "|holmes" + i + ").*watson" + i), options);
+            builder.add(Slices.utf8Slice("(?i)keyword" + i), options);
         }
         return builder.build();
     }

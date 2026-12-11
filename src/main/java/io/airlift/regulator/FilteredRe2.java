@@ -123,9 +123,11 @@ public final class FilteredRe2
 
     /// Returns a canonical copy of `text` suitable for literal searches using [#atoms()].
     ///
-    /// UTF-8 text replaces each valid Unicode code point with its simple case fold under RE2's rule,
-    /// Unicode 18.0.0 CaseFolding.txt statuses C and S. Invalid UTF-8 bytes are preserved. Latin-1
-    /// text lowercases ASCII letters and preserves every other byte.
+    /// UTF-8 text replaces each valid Unicode code point with its simple case fold under RE2's
+    /// rule, Unicode 18.0.0 CaseFolding.txt statuses C and S. A fold can take more bytes than the
+    /// code point, so the copy can be longer than `text`. Invalid UTF-8 bytes are preserved.
+    /// Latin-1 text lowercases ASCII letters and preserves every other byte. Every operation that
+    /// searches the atoms makes this copy, so its length must fit in one Java array.
     public Slice canonicalizeText(Slice text)
     {
         return core.canonicalizeText(text);

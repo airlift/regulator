@@ -28,13 +28,15 @@ import static java.util.Objects.requireNonNull;
 /// pattern's prefilter requires. A rule reads atoms and text either as UTF-8 or as Latin-1, one
 /// byte per character.
 ///
-/// A UTF-8 rule maps each code point, in atoms and text alike, to its simple fold under the case
-/// folding of the patterns' language. A parse spells out a case-insensitive character as a class of
-/// the members of its case class, each of which gives its own atom, except an ASCII letter, whose
-/// case-folded literal matches the letter in either case and no other code point. Any rule that
-/// maps atoms and text one code point at a time, and folds ASCII letters, is therefore sound: each
-/// code point a pattern matches canonicalizes as one of its atoms does. Folding with the
-/// language's own case classes maps a whole class to one code point, so the class gives one atom.
+/// A UTF-8 rule maps each code point, in atoms and text alike, to its fold under the case folding
+/// of the patterns' language: its simple fold, or under [#TRINO_FULL_UTF8], its full fold. An RE2,
+/// Java, or Rust parse spells out a case-insensitive character as a class of the members of its
+/// case class, each of which gives its own atom, except an ASCII letter, whose case-folded literal
+/// matches the letter in either case and no other code point. For those parses, any rule that maps
+/// atoms and text one code point at a time, and folds ASCII letters, is therefore sound: each code
+/// point a pattern matches canonicalizes as one of its atoms does. Folding with the language's own
+/// case classes maps a whole class to one code point, so the class gives one atom. A Trino parse
+/// keeps a case-insensitive literal whole, and [#TRINO_FULL_UTF8] explains why its rule is sound.
 ///
 /// Every UTF-8 atom is valid UTF-8 ([#checkAtom(Slice)]), because [Prefilter] gives no atom to a
 /// rune that is no character of the text. A surrogate code point, which an RE2 pattern can name,
@@ -51,6 +53,24 @@ enum AtomCanonicalization
     /// `(?iu)fix` has the one atom `fix`, where [#RE2_UTF8], which keeps dotted capital I and
     /// dotless small i apart from i, would give three.
     JAVA_UTF8(CaseFolding.JAVA),
+    /// Trino's full case folding over UTF-8: each code point becomes its multi-code-point full fold
+    /// when it has one, such as `ss` for `ß`, and otherwise its simple fold. A Trino
+    /// case-insensitive literal matches text whose full fold equals its own, so `(?i)strasse`
+    /// matches `straße`, but simple folding would leave the atom `strasse` absent from the folded
+    /// text `straße`.
+    ///
+    /// The rule is sound because the full fold maps each code point on its own, so the fold of a
+    /// concatenation is the concatenation of the folds. A case-insensitive literal matches text
+    /// whose characters each lie in the simple case class of one code point of the literal's fold,
+    /// or are the source of a multi-character fold that spells out a run of it; the full fold is
+    /// the same for every member of a simple case class and maps its own result to itself, so such
+    /// text folds to the literal's fold. Every other piece of a pattern, a case-sensitive literal
+    /// or a member of a class, matches only itself. So when a pattern matches text, the fold of the
+    /// text is the concatenation of the folds of what each piece matched, and the folded text holds
+    /// the atoms the matching branch requires, each the fold of what its piece matched, so it
+    /// passes the pattern's prefilter. A case-sensitive literal gives the fold as its atom, as the
+    /// text does, so `ß` gives the atom `ss`.
+    TRINO_FULL_UTF8(CaseFolding.TRINO),
     /// RE2's Latin-1 rule: each byte is one character, and ASCII letters become lowercase.
     RE2_LATIN1(null);
 
@@ -90,9 +110,9 @@ enum AtomCanonicalization
 
     /// Returns a canonical copy of `text` suitable for literal searches for this rule's atoms.
     ///
-    /// UTF-8 text replaces each valid Unicode code point with its simple fold under this rule's
-    /// case folding. Invalid UTF-8 bytes are preserved. Latin-1 text lowercases ASCII letters and
-    /// preserves every other byte.
+    /// UTF-8 text replaces each valid Unicode code point with its fold under this rule's case
+    /// folding, which under [#TRINO_FULL_UTF8] can be several code points. Invalid UTF-8 bytes are
+    /// preserved. Latin-1 text lowercases ASCII letters and preserves every other byte.
     Slice canonicalizeText(Slice text)
     {
         requireNonNull(text, "text is null");
@@ -108,9 +128,11 @@ enum AtomCanonicalization
             return output.slice();
         }
 
-        // ASCII folds to ASCII, so an ASCII byte is replaced without decoding. Any other byte that
-        // decodes alone is invalid and preserved; every longer decode is a valid scalar value, which
-        // indexes the table directly.
+        // ASCII folds to ASCII, and no ASCII code point has a multi-character fold, so an ASCII
+        // byte is replaced without decoding. Any other byte that decodes alone is invalid and
+        // preserved; every longer decode is a valid scalar value, which looks up its
+        // multi-character fold, under a rule that has them, or indexes the simple-fold table
+        // directly.
         byte[] asciiSimpleFolds = caseFolding.asciiSimpleFolds();
         CodePointTable simpleFolds = caseFolding.simpleFoldTable();
         while (index < end) {
@@ -126,7 +148,16 @@ enum AtomCanonicalization
                 output.writeByte(value);
             }
             else {
-                Utf8.encode(output, simpleFolds.get(Utf8.decodedCodePoint(decoded)));
+                int codePoint = Utf8.decodedCodePoint(decoded);
+                int[] multiCharacterFold = caseFolding.multiCharacterFold(codePoint);
+                if (multiCharacterFold == null) {
+                    Utf8.encode(output, simpleFolds.get(codePoint));
+                }
+                else {
+                    for (int foldedCodePoint : multiCharacterFold) {
+                        Utf8.encode(output, foldedCodePoint);
+                    }
+                }
             }
             index += width;
         }
@@ -143,20 +174,39 @@ enum AtomCanonicalization
             }
             return Slices.wrappedBuffer(bytes);
         }
-        // Atoms apply only the simple fold; multi-character folds are not canonicalized.
+        // Each rune folds as a code point of the text does, to one code point or, under a rule with
+        // multi-character folds, to several.
         int length = 0;
         for (int rune : runes) {
-            length += Utf8.encodedLength(canonicalizeCodePoint(rune));
+            int[] multiCharacterFold = caseFolding.multiCharacterFold(rune);
+            if (multiCharacterFold == null) {
+                length += Utf8.encodedLength(canonicalizeCodePoint(rune));
+            }
+            else {
+                for (int foldedCodePoint : multiCharacterFold) {
+                    length += Utf8.encodedLength(foldedCodePoint);
+                }
+            }
         }
         byte[] bytes = new byte[length];
         int offset = 0;
         for (int rune : runes) {
-            offset = Utf8.encode(bytes, offset, canonicalizeCodePoint(rune));
+            int[] multiCharacterFold = caseFolding.multiCharacterFold(rune);
+            if (multiCharacterFold == null) {
+                offset = Utf8.encode(bytes, offset, canonicalizeCodePoint(rune));
+            }
+            else {
+                for (int foldedCodePoint : multiCharacterFold) {
+                    offset = Utf8.encode(bytes, offset, foldedCodePoint);
+                }
+            }
         }
         return Slices.wrappedBuffer(bytes);
     }
 
-    /// Returns the simple fold of `codePoint` under this UTF-8 rule's case folding.
+    /// Returns the simple fold of `codePoint` under this UTF-8 rule's case folding. Under
+    /// [#TRINO_FULL_UTF8], [#atom(int\[\])] and [#canonicalizeText(Slice)] fold a code point with a
+    /// multi-character fold to that fold instead.
     ///
     /// @throws IllegalArgumentException if `codePoint` is a surrogate or outside the Unicode range,
     ///         neither of which has a fold

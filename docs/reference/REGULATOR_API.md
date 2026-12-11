@@ -757,6 +757,7 @@ parses and compiles its patterns as that language's compiler does, and
 | RE2 | `FilteredRe2` | `Re2.Options` | `Re2` |
 | Java | `FilteredJavaRegexp` | `JavaRegexp.Options` | `JavaRegexp` |
 | Rust | `FilteredRustRegexp` | `RustRegexp.Options` | `RustRegexp` |
+| Trino | `FilteredTrinoRegexp` | `TrinoRegexp.Options` | `TrinoRegexp` |
 
 The collections share the matching operations described here, and each
 verifies every candidate the prefilter accepts with the candidate's own pattern,
@@ -765,6 +766,9 @@ canonicalization helpers: its builder rejects patterns with mixed UTF-8 and
 Latin-1 options, and `encoding()` reports the one its patterns use. The other
 collections canonicalize text as UTF-8. A `FilteredRustRegexp` can hold patterns
 of both the string and byte modes, and verifies each candidate in its own mode.
+A `FilteredTrinoRegexp`'s `firstMatchResult` returns the first match of the
+first matching pattern in ID order, with every capturing group, found with a
+`TrinoRegexpMatcher`, since a `TrinoRegexp` has no `findResult`.
 
 ```java
 FilteredRe2.Builder builder = FilteredRe2.builder();
@@ -807,8 +811,11 @@ and `firstMatchResult(input)` canonicalize a copy of the input, run the atom
 search on it, and verify the candidates. `matchingPatternIds` returns every
 matching pattern's ID, ascending. `firstMatchResult` searches candidates in ID
 order, each once, and returns the first pattern that matches with its
-`MatchResult`, or `null`. Like `Re2Set`'s operations, neither fails for memory
-once the collection has built its atom search, with its DFA or without.
+`MatchResult`, or `null`. Like `Re2Set`'s operations, neither fails because
+the atom-search budget runs out once the collection has built its atom search,
+with its DFA or without. That budget does not cover the canonical copy of the
+input, which a collection with atoms makes on every call, so the copy must fit
+in the heap and in one Java array; a collection without atoms makes no copy.
 
 A caller with its own atom scanner uses the two-step methods instead. The
 compiled collection exposes the distinct canonical atoms through `atoms()`;
@@ -829,7 +836,13 @@ case classes, so the dotted capital I and dotless small i of Java's case class
 of i canonicalize to i. `FilteredRustRegexp` uses the simple case folding of a
 UTF-8 `FilteredRe2`, which the Rust crate shares. A byte above 0x7F that a Rust
 byte-mode pattern matches as a raw byte, such as `(?-u:\xFF)`, gives no atom, so
-`(?-u:\xC3\x89)xyz` has the single atom `xyz`.
+`(?-u:\xC3\x89)xyz` has the single atom `xyz`. `FilteredTrinoRegexp` uses
+Trino's full case folding, under which `ß` canonicalizes to `ss`, because a
+Trino case-insensitive literal matches multi-character folds: `(?i)strasse` has
+the atom `strasse` and matches `straße`, which canonicalizes to `strasse`. A
+case-sensitive literal folds in its atom too, so `straße` also has the atom
+`strasse`. A UTF-8 canonical copy can be longer than its input, up to three
+times as long under Trino's full folding.
 
 ## Trino SQL LIKE
 
