@@ -161,6 +161,23 @@ class TestBuildCaptureData(unittest.TestCase):
                     row['population'] = 'literal-probe'
         probe[0]['rows'] += [{**row, 'id': row['id'] + '/tuned', 'caseId': row['caseId'] + '/tuned'}
                              for row in probe[0]['rows'] if row_key(row) in replaced]
+        # The replaced rows measure an application's filtered collection, whose loop control stays in the base
+        # campaign, or the loop control, whose filtered collection stays.
+        def application(campaign, loop):
+            campaign = copy.deepcopy(campaign)
+            for row in campaign['rows']:
+                if row_key(row) in replaced:
+                    row['population'] = 'applications'
+                    if loop:
+                        row.update(id=row['id'] + '/loop', caseId=row['caseId'] + '/loop')
+            return campaign
+
+        filtered = application(base, False), application(remeasure, False)
+        filtered[0]['rows'] += [{**row, 'id': row['id'] + '/loop', 'caseId': row['caseId'] + '/loop'}
+                                for row in filtered[0]['rows'] if row_key(row) in replaced]
+        loop = application(base, True), application(remeasure, True)
+        loop_replaced = [(identifier + '/loop', *rest) for identifier, *rest in replaced]
+        loop[0]['rows'] += [{**row, 'population': 'applications'} for row in base['rows'] if row_key(row) in replaced]
         # A replaced single-use count whose reused count stays in the base campaign.
         lifecycle = {**remeasure, 'rows': remeasure['rows'] + single_use}
         release = copy.deepcopy(remeasure)
@@ -183,6 +200,8 @@ class TestBuildCaptureData(unittest.TestCase):
              "another candidate build's"),
             ('specialized variant split', *specialized, replaced, [control], 'leave 4 base rows the report compares'),
             ('literal-probe pair split', *probe, replaced, [control], 'leave 4 base rows the report compares'),
+            ('application control split', *filtered, replaced, [control], 'leave 4 base rows the report compares'),
+            ('application filtered split', *loop, loop_replaced, [control], 'leave 4 base rows the report compares'),
             ('lifecycle pair split', base, lifecycle, [*replaced, *map(row_key, single_use)], [control],
              'leave 4 base rows the report compares'),
             ('another release', base, release, replaced, [control],

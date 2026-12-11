@@ -301,6 +301,12 @@ can divide one variant's ratio by another's. The rows take their names,
 patterns, and descriptions from
 [`specialized-patterns.tsv`](specialized-patterns.tsv).
 
+The report builds its `applications` population from the `re2-uap-core`,
+`rust-uap-core`, `java-uap-core`, and `trino-uap-core` suites. Each Regulator
+system's ratio to its same-host comparator becomes one row, with case ID
+`uap-core/<rule-set>/<operation>`, and `/loop` added for the first-match loop
+control.
+
 The renderer verifies `output-checksums.tsv`, writes the Markdown report, and
 writes a sibling `.sha256` file. It does not use the current time, filesystem
 iteration order, or host locale, so identical reducer inputs produce identical

@@ -96,8 +96,9 @@ as the Regulator rows read them. Before timing, `UapCoreTrinoJoniVerifier`
 checks that, for every rule set and parse operation, Joni parses every text as
 every Regulator system of `BenchmarkUapCoreTrinoRegexp` does, that each timed
 pass returns the fold of those parses, and that each built parser parses its
-section's texts as Regulator does. It has no runner script. To run it by hand
-after `verify.sh`:
+section's texts as Regulator does. It has no runner script: the baseline's
+`trino-uap-core` shard runs it from [`run-shard.sh`](../baseline/run-shard.sh),
+one JMH launch per row. To run it by hand after `verify.sh`:
 
 ```bash
 java --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED \

@@ -398,7 +398,7 @@ int run(int argc, char** argv, const std::string& program) {
             verify<Engine>(operation, rules, texts);
             return 0;
         }
-        // Times without verifying.
+        // Times without verifying, because the shard runs the --verify-uap gate first.
         benchmark::RegisterBenchmark(operation.name.c_str(), [&](benchmark::State& state) {
             measure<Engine>(state, operation, rules, texts);
         });

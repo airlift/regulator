@@ -48,9 +48,9 @@ iteration counts while avoiding a new forked JVM for every row:
   the bounded Regulator process set. Rows over the 5% relative standard-error
   ceiling remain explicitly precision-rejected and are candidates for a
   targeted longer-protocol rerun. The JDK comparator of the Java
-  specialized-pattern shards has the same fork protocol as Joni: one JMH fork
-  per host with ten warmup and ten measurement iterations, on Regulator's
-  classpath.
+  specialized-pattern and uap-core shards has the same fork protocol as Joni:
+  one JMH fork per host with ten warmup and ten measurement iterations, on
+  Regulator's classpath.
 - Native comparators, `native-re2` and `rust-regex`, run under
   `native-repetitions`: one runner process measures one row with Google
   Benchmark, warming it for the total of its ten warmup windows and then timing
@@ -113,9 +113,9 @@ iteration counts while avoiding a new forked JVM for every row:
 - Every process writes a separate JSON file. Normalization requires identical
   row sets in every file, combines all five process groups before computing the
   row score, and obtains normalized allocation from the profiled process. The
-  specialized-pattern shards run each workload in its own JVMs, so they hold
-  one row per file, and their normalization checks each row's process-group
-  count instead of identical row sets.
+  specialized-pattern and uap-core shards run each workload in its own JVMs, so
+  they hold one row per file, and their normalization checks each row's
+  process-group count instead of identical row sets.
 - The semantic gate is derived from the actual successful test cases, which
   the JUnit console launcher reports in Surefire's XML format, and
   differential-verifier receipts. It is not a declaration that tests were run.
@@ -150,7 +150,7 @@ with the JUnit console launcher, from the source root, selecting the test
 classes `shard-dispatch.tsv` names as Surefire's `-Dtest` would. Each route's
 `run-metadata.txt` records `regulator_classes_build` as
 `prebuilt:<archive-sha256>`, and `trino_harness_build` and, for a specialized
-shard's native comparator runner, `native_runner_build` as
+or uap-core shard's native comparator runner, `native_runner_build` as
 `prebuilt:<archive-sha256>` or `not-used`; `engine-build.txt` in the route
 records the installed build. A route fails, and is retried, when an engine it
 needs is missing or the harness fails its identity check. Engine builds change
@@ -158,9 +158,9 @@ where the classes and engines came from, not what a route measures or how it
 is accepted and reduced. A baseline unit worker also installs the native RE2
 and Rust runners, at `language-native/<runner>` under the shared work
 directory, with `engine-build/native.sha256` naming their archive; a
-specialized shard's native-access route runs its comparator's runner from
-there. A language unit worker installs the same classes and runners, without
-the harness.
+specialized or uap-core shard's native-access route runs its comparator's
+runner from there. A language unit worker installs the same classes and
+runners, without the harness.
 
 ## Work Units
 
@@ -284,7 +284,8 @@ section covers baseline units.
 ## Comparator Ordering
 
 `JONI_COMPARATOR_ORDER=forward|reverse` controls the accepted measurement
-order for `trino-operations` and the specialized-pattern regex shards. It is
+order for `trino-operations`, the specialized-pattern regex shards, and the
+uap-core shards. It is
 named for Joni, the comparator it first ordered, and orders every comparator the
 same way: forward runs Regulator before the comparator; reverse runs the
 comparator before Regulator. Each system uses separate exact invocations and
@@ -317,6 +318,17 @@ smoke or qualification protocol.
   the Rust shards need the engine build's runner. Each native row then runs in
   its own runner process at its planned selector's protocol. The JDK's values
   are checked by the shard's semantic tests.
+- `uap-core` runs `re2-uap-core` beside native `FilteredRE2`,
+  `rust-uap-core` beside the `regex-filtered` crate, `java-uap-core` beside
+  the JDK, and `trino-uap-core` beside pinned Joni. Each row is one rule set
+  and operation, and runs in its own JVMs, or its own native runner process,
+  like a specialized workload; the Java and Trino shards also run Regulator's
+  first-match loop as a second candidate system. Before measuring a native
+  comparator, the native-access route writes the rules, texts, and expected
+  parses with `UapCoreNativeInputs`, and the runner must then print every parse
+  of every workload exactly as Regulator does. Before measuring Joni, the Joni
+  verifier must report every parse of both rule sets equal to Regulator's. The
+  JDK's parses are checked by the shard's semantic tests.
 - `trino-like` runs the Regulator, Trino optimized, and Trino SQL methods as
   separate exact filters. For `trino-like-specialized` it runs
   `BenchmarkTrinoLikeTpch`'s interpreted, generated, and Trino SQL methods over

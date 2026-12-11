@@ -424,7 +424,7 @@ export function displayedMeasurements(rows: Row[]): Row[] {
   const eligible = rows.filter(row => workloadSection(row) !== "diagnostic-only" && !comparisonIssue(row) && !regularEngineRow(row));
   const displayed = eligible.filter(row => (row.population === "ordinary-scalar" && row.operation.startsWith("reused"))
     || row.population === "trino-operations"
-    || ["specialized-patterns", "bulk-text", "literal-probe", "diagnostics-and-stress", "synthetic-stress"].includes(workloadSection(row)));
+    || ["specialized-patterns", "applications", "bulk-text", "literal-probe", "diagnostics-and-stress", "synthetic-stress"].includes(workloadSection(row)));
   for (const pair of lifecycleRows(eligible)) {
     if (pair.single) displayed.push(pair.single);
     displayed.push(pair.reused);
@@ -433,8 +433,10 @@ export function displayedMeasurements(rows: Row[]): Row[] {
 }
 
 export function qualityDistribution(rows: Row[], side: TimingSide) {
-  // Specialized-pattern variants share one comparator measurement, carried by the uncompiled row.
-  const measured = side === "comparator" ? rows.filter(row => row.population !== "specialized-patterns" || specializedVariantOf(row) === uncompiledVariant) : rows;
+  // Specialized-pattern variants share one comparator measurement, carried by the uncompiled row, and an application's
+  // control row shares its filtered row's.
+  const measured = side === "comparator" ? rows.filter(row => (row.population !== "specialized-patterns" || specializedVariantOf(row) === uncompiledVariant)
+    && !applicationControlRow(row)) : rows;
   const values = measured.map(row => timingUncertainty(row.result, side)).filter((value): value is number => value !== null).sort((a, b) => a - b);
   if (!values.length) return null;
   const quantile = (fraction: number) => {
@@ -551,6 +553,11 @@ function operationDescription(row: Row): string {
     split: "Split the input at matches and return a Slice list.",
     replace: "Replace matches and construct the resulting Slice.",
     replaceLambda: "Replace matches using a capture-based function and construct the resulting Slice.",
+    "browser-parse": "Parse every user agent of uap-core's browser tests with the browser rules.",
+    "os-parse": "Parse every user agent of uap-core's OS tests with the OS rules.",
+    "os-parse-ua": "Parse every user agent of uap-core's browser tests with the OS rules, as a full parse runs them.",
+    "browser-build": "Build the parser of the browser rules from their text.",
+    "os-build": "Build the parser of the OS rules from their text.",
   } as Record<string, string>)[operation] || operationName(operation);
 }
 
@@ -623,7 +630,7 @@ function operationName(operation: string): string {
   return ({ reusedContains: "contains", reusedCount: "count", reusedFind: "find", singleUseContains: "single-use contains", singleUseCount: "single-use count", compile: "construction", singleUse: "single use", matches: "reused match" } as Record<string, string>)[operation] || operation;
 }
 
-function ResultsTable({ rows, comparator }: { rows: Row[]; comparator: string }) {
+function ResultsTable({ rows, comparator, hideOperation }: { rows: Row[]; comparator: string; hideOperation?: boolean }) {
   const [sort, setSort] = useState<Sort>(null);
   const bytes = rows.some(row => !comparisonIssue(row) && row.result.deltaNsPerByte != null);
   const numeric = rows.some(row => row.result.candidateNs != null || row.result.comparatorNs != null);
@@ -639,7 +646,7 @@ function ResultsTable({ rows, comparator }: { rows: Row[]; comparator: string })
       {bytes && <Header label="Δ ns / byte" column="deltaNsPerByte" sort={sort} setSort={setSort} />}
     </tr></thead>
     <tbody>{ordered.map(row => <tr key={row.id} className={`comparison-row ${comparisonIssue(row) ? "na" : rowSignificance(row)}`}>
-      <td><Name row={row} comparator={comparator} /></td>
+      <td><Name row={row} comparator={comparator} hideOperation={hideOperation} /></td>
       {numeric && <><td className="measurement">{duration(row.result.candidateNs)}<TimingFlags row={row} side="candidate" comparator={comparator} /></td><td className="measurement">{duration(row.result.comparatorNs)}<TimingFlags row={row} side="comparator" comparator={comparator} /></td></>}
       <td className="measurement">{comparisonIssue(row) ? <span>{comparisonIssue(row)!.label}</span> : <Ratio row={row} comparator={comparator} />}</td>
       {numeric && comparable && <td className="measurement delta">{!comparisonIssue(row) && duration(row.result.deltaNs, true)}</td>}
@@ -648,6 +655,22 @@ function ResultsTable({ rows, comparator }: { rows: Row[]; comparator: string })
       </td>}
     </tr>)}</tbody>
   </table></div>;
+}
+
+// Application rows in reading order: each operation, its rules as written before simplified, and Regulator's
+// filtered collection before its loop control.
+const applicationOperations = ["browser-parse", "os-parse", "os-parse-ua", "browser-build", "os-build"];
+
+function applicationControlRow(row: Row): boolean {
+  return row.population === "applications" && row.caseId.endsWith("/loop");
+}
+
+export function applicationRows(rows: Row[]): Row[] {
+  const simplified = (row: Row) => Number(row.caseId.includes("/simplified/"));
+  return rows.filter(row => row.population === "applications").sort((left, right) =>
+    applicationOperations.indexOf(left.operation) - applicationOperations.indexOf(right.operation)
+      || simplified(left) - simplified(right)
+      || Number(applicationControlRow(left)) - Number(applicationControlRow(right)));
 }
 
 // Only these collected LIKE workloads select Trino's DFA when enabled; LIKE_DFA_PATTERNS in
@@ -926,6 +949,7 @@ export function LanguageReport({ data, selection = selectionFromUrl(data), onSel
   const specialized = rows.filter(row => workloadSection(row) === "specialized-patterns" && !regularEngineRow(row));
   const columnRows: number[] = [...new Set(specialized.flatMap(row => row.workload?.columnRows ?? []))].sort((left, right) => left - right);
   const operations = rows.filter(row => row.population === "trino-operations");
+  const applications = applicationRows(rows);
   const diagnostic = rows.filter(row => workloadSection(row) === "diagnostics-and-stress")
     .map(row => row.population === "bulk-text" ? { ...row, family: "reported-regression" } : row);
   const stress = rows.filter(row => workloadSection(row) === "synthetic-stress");
@@ -960,6 +984,7 @@ export function LanguageReport({ data, selection = selectionFromUrl(data), onSel
     {hasLifecycle && section(language === "like" ? "LIKE pattern lifecycle" : "Regex pattern lifecycle", <>Single use includes compilation and the first operation. Multi-use measures each operation on a warmed, reused pattern.{language !== "like" && " Break-even is an estimate, not a measured execution count."}
       {language === "like" && <><br />Trino's DFA optimization applies only to some patterns. Those patterns have separate enabled and disabled rows.</>}</>, <LifecycleTable rows={lifecycle} like={language === "like"} comparator={comparator} />)}
     {operations.length > 0 && section("Trino regex operations", "Complete public operations using reused patterns over each workload's Slice values in order, compared with pinned Joni.", <ResultsTable rows={operations} comparator={comparator} />)}
+    {applications.length > 0 && section("Applications", <>User-agent parsing with uap-core's browser and OS rules, as a user-agent library runs them: the first rule in order that matches fills the result fields, and a text no rule matches parses as Other. Each parse time is one pass over every user agent of a uap-core test file; each build time builds one section's parser from its rules. Rules as written are uap-core's, with {"\\d"}, {"\\w"}, {"\\D"} and {"\\W"} spelled as the ASCII classes uap-core means, and {"\\d"} and {"\\w"} as bare ranges inside a class, so every engine reads the same rules; simplified rules also make long bounded repeats unbounded, completing a port of uap-rust's rewrite. Both keep {"\\s"} and {"\\b"} as written, as uap-rust does. Regulator runs each section as one filtered collection, which skips the rules whose required literals a text lacks.{applications.some(applicationControlRow) && " Regulator loop rows are a control: each rule tried in order, without the prefilter."} Expand a row for how {comparator} runs the rules.</>, <ResultsTable rows={applications} comparator={comparator} hideOperation />)}
     {bulk.length > 0 && section("Text processing workloads", "Document searches, tokenization, log parsing and capture workloads using reused patterns. Expand a row for its pattern, operation and input details.", <ResultsTable rows={bulk} comparator={comparator} />)}
     {literalProbes.length > 0 && section("Literal probe distributions", <>Count every match of one literal across a whole corpus. Regulator runs once with its default uniform byte-frequency distribution and once with a distribution matched to the corpus; {comparator} has no such option. Tuned vs default divides the two {comparator}-relative ratios, so differences between hosts cancel.</>, <LiteralProbeTable rows={literalProbes} comparator={comparator} />)}
     {(diagnostic.length > 0 || stress.length > 0) && section("Adversarial and stress workloads", "Pathological inputs and synthetic stress tests. These are not representative of typical application performance; interpret them individually.", <div className="adversarial-groups">

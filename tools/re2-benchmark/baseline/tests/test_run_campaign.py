@@ -2116,7 +2116,7 @@ class TestRunCampaign(unittest.TestCase):
         statements = re.sub(r"(\\|\|\||&&)\n\s*", r"\1 ", source).splitlines()
         # A verifier that verified too few cases fails as a verdict.
         checks = [statement for statement in statements if "grep -Fx 'Verified" in statement]
-        self.assertEqual(3, len(checks), checks)
+        self.assertEqual(4, len(checks), checks)
         self.assertTrue(all("|| semantic_failure " in statement for statement in checks), checks)
         # The DFA probe, every Java verifier, and the pinned Trino comparator's verification fail as a verdict.
         # Only the identity check of the prebuilt harness, whose failure is a missing engine, runs bare.

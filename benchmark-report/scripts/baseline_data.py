@@ -25,8 +25,36 @@ BASELINE_WARNINGS = {
 SPECIALIZED_SYSTEM_VARIANTS = {'': '', '-regular-engine': '/regular-engine', '-generated': '/generated'}
 # Regex variants run on each memory route; LIKE has no routes, so its rows appear in both views.
 SPECIALIZED_ROUTES = {'-native-access': ('native',), '-object-row': ('safe',), '': ('native', 'safe')}
-# The report language of each baseline comparator a specialized-pattern catalog row can name.
+# Report language for each baseline comparator.
 COMPARATOR_LANGUAGES = {'native-re2': 're2', 'jdk': 'java', 'joni': 'trino', 'rust-regex': 'rust', 'trino-sql': 'like'}
+# Comparator for each uap-core application suite.
+UAP_CORE_COMPARATORS = {'re2-uap-core': 'native-re2', 'rust-uap-core': 'rust-regex', 'java-uap-core': 'jdk', 'trino-uap-core': 'joni'}
+# Each uap-core operation's row name, and each rule set's benchmark parameter and name suffix.
+UAP_CORE_OPERATIONS = {'browser-parse': 'browser parse', 'os-parse': 'OS parse', 'os-parse-ua': 'OS parse of browser agents',
+                       'browser-build': 'browser build', 'os-build': 'OS build'}
+UAP_CORE_RULE_SETS = {'as-written': ('AS_WRITTEN', ''), 'simplified': ('SIMPLIFIED', ' · simplified rules')}
+# Regulator's filtered collection, and on the Java and Trino pages its first-match loop, a control without the
+# prefilter, in each memory route.
+UAP_CORE_SYSTEMS = {'regulator-native-access': ('', 'native'), 'regulator-object-row': ('', 'safe'),
+                    'regulator-loop-native-access': ('/loop', 'native'), 'regulator-loop-object-row': ('/loop', 'safe')}
+# How each page's comparator runs each rule set, shown with every row, and the note of a control row. A parse row of a
+# comparator without a prefilter also says why it is slow; a build row searches nothing.
+UAP_CORE_COMPARATOR_NOTES = {
+    **{('re2', rule_set): "The comparator is FilteredRE2 with an atom set built as Python's re2.Filter builds one; a parse "
+                          "takes its FirstMatch, where uap-python takes the lowest of AllMatches." for rule_set in UAP_CORE_RULE_SETS},
+    ('rust', 'simplified'): 'The comparator is regex-filtered as uap-rust runs it, on the rules as uap-rust rewrites them: '
+                            '\\d and \\w as ASCII classes and long bounded repeats unbounded. \\s and \\b stay as written.',
+    ('rust', 'as-written'): 'The comparator is regex-filtered, the engine uap-rust uses, on the rules with \\d and \\w as ASCII '
+                            'classes, as uap-rust rewrites them, and bounded repeats kept. \\s and \\b stay as written, as '
+                            'uap-rust leaves them.',
+    **{('java', rule_set): 'Java has no prefilter like the ones RE2, the Rust crate and Regulator use{search}. Products such as '
+                           'Elasticsearch and uap-java run uap-core this way, which is why it is measured this way.'
+       for rule_set in UAP_CORE_RULE_SETS},
+    **{('trino', rule_set): 'Joni has no prefilter like the ones RE2, the Rust crate and Regulator use{search}. Trino runs a '
+                            'regexp this way.' for rule_set in UAP_CORE_RULE_SETS},
+}
+UAP_CORE_SEARCH_NOTE = ', so every rule before the winner runs a full search and these rows are very slow'
+UAP_CORE_CONTROL_NOTE = 'Control: Regulator without its prefilter.'
 BENCHMARK_TOOLS = Path(__file__).resolve().parents[2] / 'tools/re2-benchmark'
 SPECIALIZED_CATALOG = BENCHMARK_TOOLS / 'baseline/specialized-patterns.tsv'
 
@@ -154,13 +182,14 @@ def baseline_rows(directory, lifecycle_manifest):
     catalog = columns = None
     grouped = defaultdict(list)
     for row in read_rows(directory / 'host-comparator-ratios.tsv'):
-        if specialized_suite(row['suite']):
-            # Reject specialized comparisons instead of silently dropping unsupported units. The
+        if specialized_suite(row['suite']) or row['suite'] in UAP_CORE_COMPARATORS:
+            # Reject specialized and application comparisons instead of silently dropping unsupported units. The
             # reducer scales the comparator's unit into the ratio, but these rows publish both times.
             units = {row['score_unit'], *(hosts[row['platform'], row['host_epoch'], comparator]['score_unit']
                                           for comparator in row['comparator_row_ids'].split(','))}
             if units != {'ns/op'}:
-                raise ValueError(f'specialized-pattern comparison {row["comparison_id"]} is in {", ".join(sorted(units - {"ns/op"}))}, not ns/op')
+                population = 'specialized-pattern' if specialized_suite(row['suite']) else 'uap-core'
+                raise ValueError(f'{population} comparison {row["comparison_id"]} is in {", ".join(sorted(units - {"ns/op"}))}, not ns/op')
         if row['score_unit'] == 'ns/op':
             grouped[row['platform'], row['comparison_id']].append(row)
     surviving = {identity: [pair for pair in pairs if (pair['platform'], pair['host_epoch']) not in excluded]
@@ -204,6 +233,14 @@ def baseline_rows(directory, lifecycle_manifest):
         elif suite == 'trino-everyday-operations' and comparator == 'joni':
             language, population, family = 'trino', 'trino-operations', 'Trino operations'
             modes = ('native',) if candidate_system == 'regulator-native-access' else ('safe',)
+        elif suite in UAP_CORE_COMPARATORS:
+            if comparator != UAP_CORE_COMPARATORS[suite]:
+                raise ValueError(f'uap-core row {row["logical_row_id"]} is compared with {comparator}, not {UAP_CORE_COMPARATORS[suite]}')
+            if candidate_system not in UAP_CORE_SYSTEMS:
+                raise ValueError(f'uap-core row {row["logical_row_id"]} has unknown system {candidate_system}')
+            language, population, family = COMPARATOR_LANGUAGES[comparator], 'applications', 'uap-core user agents'
+            variant, mode = UAP_CORE_SYSTEMS[candidate_system]
+            modes = (mode,)
         else:
             continue
         candidate = timings[row['platform'], row['candidate_row_id']]
@@ -243,6 +280,17 @@ def baseline_rows(directory, lifecycle_manifest):
             size = sizes[case_id]
             family = cases[case_id]['family']
             name = workload
+        elif suite in UAP_CORE_COMPARATORS:
+            # Row IDs name the rule set and the operation after the shard.
+            _, rule_set, operation = row['logical_row_id'].split('/')
+            rule_set_parameter, rule_set_name = UAP_CORE_RULE_SETS[rule_set]
+            if parameters['ruleSet'] != rule_set_parameter:
+                raise ValueError(f'uap-core row {row["logical_row_id"]} measures rule set {parameters["ruleSet"]}')
+            case_id = f'uap-core/{rule_set}/{operation}{variant}'
+            name = UAP_CORE_OPERATIONS[operation] + rule_set_name + (' · Regulator loop' if variant else '')
+            note = UAP_CORE_COMPARATOR_NOTES[language, rule_set].format(
+                search='' if operation.endswith('-build') else UAP_CORE_SEARCH_NOTE)
+            workload_details = {'workload': {'performanceContext': f'{UAP_CORE_CONTROL_NOTE} {note}' if variant else note}}
         elif suite == 'trino-like':
             case_id = 'trino-like/' + parameters['scenario']
             name = parameters['scenario'].replace('_', ' ').lower()

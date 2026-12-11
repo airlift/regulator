@@ -12,20 +12,21 @@ within each language.
 
 ## Questions answered separately
 
-The benchmark data has six workload populations. They are never combined
+The benchmark data has seven workload populations. They are never combined
 into a row-count-weighted overall score.
 
 | Population | Purpose | Comparators | Headline use |
 |---|---|---|---|
-| Application-shaped scalar operations | Reused patterns applied to changing, short and medium inputs | The `regex` crate, native RE2, JDK `Pattern`, or Joni for the selected language; Joni for additional Trino operations | Primary application view |
+| Application-shaped scalar operations | Reused patterns applied to changing, short and medium inputs | The `regex` crate, native RE2, JDK `Pattern`, or Joni for the selected language; Joni for additional Trino operations | Primary everyday view |
 | Compiled patterns | Representative patterns uncompiled and compiled, as warmed steady-state operations; Rust, RE2, Java, Trino regex, and LIKE today | The page comparator: the `regex` crate for Rust, native RE2 for RE2, JDK `Pattern` for Java, Joni for Trino regex, Trino SQL LIKE for LIKE | Separate report section; excluded from headlines |
+| Applications | One application's whole rule collection: uap-core's user-agent rules parsing uap-core's test user agents, and building each section's parser | Each library as its users run the rules: FilteredRE2 with an atom set for RE2, the `regex-filtered` crate for Rust, a JDK `Pattern` loop for Java, a Joni loop for Trino regex | Separate report section; excluded from headlines |
 | Bulk text search | Whole files, books, source trees, dictionaries, and large logs | The `regex` crate, native RE2, JDK `Pattern`, or Joni for the selected language, where supported | Separate throughput view |
 | Compilation | Cold and repeated pattern compilation | Comparator for the pattern language | Integrated lifecycle view; compile-only data in raw downloads |
 | Literal-probe distributions | One literal counted over a pinned corpus with Regulator's default and a corpus-matched byte-frequency distribution | The `regex` crate, native RE2, JDK `Pattern`, or Joni for the selected regex language | Separate report section; excluded from headlines |
 | User-relevant adversarial and stress | Pathological inputs, reported failures, quadratic cases, and resource pressure that users can encounter | Applicable public APIs | Folded report section; excluded from headlines |
 
 Internal route probes, compiler experiments, synthetic scaling sweeps, memory
-censuses, and capacity checks are diagnostic evidence rather than a seventh
+censuses, and capacity checks are diagnostic evidence rather than an eighth
 publication population. Run them only when a qualification result or an
 explicit investigation requires them. Give that work its own frozen inventory,
 budget, and archive; do not make it part of every release campaign.
@@ -160,6 +161,58 @@ counts in `validate-manifest.py` and the `--expected-manifest-rows` default of
 `aggregate_results.py` by hand. The rows' protocols and work units are
 generated when the candidate is frozen.
 
+## Applications
+
+Application rows run one application's whole rule collection. They use the
+`user_agent_parsers` and `os_parsers` sections of `regexes.yaml` in
+ua-parser/uap-core at commit 73e7340c, used under the Apache-2.0 license;
+[`uap-core/README.md`](../../src/test/resources/io/airlift/regulator/uap-core/README.md)
+carries their notice. Every engine parses a text the same way: the rules are
+tried in order, the first whose expression finds a match fills the result
+fields through its replacements, and a text no rule matches parses as `Other`.
+Each language has five operations: a browser parse of every user agent in
+uap-core's `tests/test_ua.yaml`, an OS parse of every user agent in
+`tests/test_os.yaml`, an OS parse of the browser test user agents, as a full
+parse runs the OS rules, and building each section's parser from its rules.
+Each operation runs over two rule sets, both from a port of uap-rust's rewrite,
+adapted so every engine accepts them. The rules as written are uap-core's with
+`\d`, `\w`, `\D` and `\W` spelled as ASCII classes, and `\d` and `\w` as bare
+ranges inside a class, where uap-rust nests a class. uap-core means these
+classes as ASCII, as RE2, Java and Trino regex read them; Rust regex reads them
+as Unicode, which would compile different and much larger rules. The simplified
+rules also make long bounded repeats unbounded, completing uap-rust's rewrite.
+Both keep `\s` and `\b` as written, as uap-rust does.
+
+Regulator runs each section as one filtered collection, whose literal
+prefilter skips the rules a text cannot match. Each comparator uses its
+library the way its own users do, over the same rules: the `regex-filtered`
+crate gets uap-rust's whole rewrite in the simplified rules, and only its ASCII
+classes, with bounded repeats kept, in the rules as written. A library with a
+grouped, prefiltered approach uses it, and a library without one runs a plain
+loop over the rules.
+
+- RE2 compares with native `FilteredRE2` behind an atom set, as RE2's Python
+  binding builds one, at the RE2 pin in `comparators.tsv`.
+- Rust compares with the `regex-filtered` crate, which uap-rust uses, at its
+  own `rust-regex-filtered` pin.
+- Java compares with a loop of JDK `Pattern`s, as uap-java runs the rules.
+- Trino regex compares with a loop of Joni, each rule compiled as pinned Trino
+  compiles it, as Trino runs a regexp.
+
+Java and Trino regex also measure a Regulator first-match loop over the same
+rules, a control that shows what the prefilter saves; it compares with the same
+comparator measurement. Each comparator's parse of every text must equal
+Regulator's byte for byte before its own timings are collected, and the gate
+tests check Regulator's parses against uap-core's expected fields.
+
+Case `uap-core/<rule-set>/<operation>` is the filtered collection and
+`uap-core/<rule-set>/<operation>/loop` the control. These rows carry their own
+`applications` population and never enter a headline summary. Each row runs in
+its own JVM and its comparator in its own process, like a compiled pattern.
+`UAP_CORE_SUITES` in `generate-manifest.py` lists the suites, and the
+`uap-core` handler of `run-shard.sh` runs the `re2-uap-core`, `rust-uap-core`,
+`java-uap-core`, and `trino-uap-core` shards.
+
 ## Bulk text search
 
 Rebar workloads over books, source code, dictionaries, and production-derived
@@ -215,17 +268,13 @@ The internal diagnostic inventory includes:
 Public adversarial and stress results remain visible in folded sections.
 Internal diagnostics stay in the private evidence archive and are absent from
 the public report and its download. Neither population's count, median, nor
-direction changes an application or bulk-text summary.
+direction changes an everyday or bulk-text summary.
 
-`BenchmarkUapCore` runs the `user_agent_parsers` and `os_parsers` sections of
-`regexes.yaml` in ua-parser/uap-core at commit 73e7340c, used under the
-Apache-2.0 license;
-[`uap-core/README.md`](../../src/test/resources/io/airlift/regulator/uap-core/README.md)
-carries their notice. It runs each section as a whole rule collection through
-`FilteredRe2` and `Re2Set`, an operation none of the six populations covers,
-over the user agents of uap-core's `tests/test_ua.yaml` and `tests/test_os.yaml`
-and a synthetic corpus of atom fragments. It is diagnostic evidence, not a
-publication row.
+`BenchmarkUapCore` runs the uap-core sections of the
+[applications](#applications) through the steps of Regulator's `FilteredRe2`
+and `Re2Set`, the atom search, the candidate rules, and the full parse, over
+the same user agents and a synthetic corpus of atom fragments. It compares no
+outside library, so it is diagnostic evidence, not a publication row.
 
 Classify by purpose. The public report publishes every campaign row except a
 short hide list in `benchmark-report/scripts/publication_data.py`. Hide
@@ -246,9 +295,10 @@ Within each regex language page, report in this order:
 2. compiled patterns where measured
 3. integrated single-use and multi-use pattern lifecycle
 4. Trino-specific operations where available
-5. text processing workloads
-6. literal-probe distributions
-7. folded adversarial and synthetic stress workloads
+5. applications
+6. text processing workloads
+7. literal-probe distributions
+8. folded adversarial and synthetic stress workloads
 
 LIKE has its own integrated lifecycle table, preceded by compiled patterns
 where measured. Put ordinary prefix, suffix, exact, and contains shapes first
