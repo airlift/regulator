@@ -13,7 +13,6 @@
  */
 package io.airlift.regulator;
 
-import io.airlift.regulator.TestingUapCoreParser.Parse;
 import io.airlift.regulator.TestingUapCoreParser.Section;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -34,7 +33,6 @@ import org.openjdk.jmh.runner.options.Options;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
@@ -61,16 +59,18 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 ///   [FilteredRe2]'s candidate rules for each text; setup searches each canonicalized text for
 ///   atoms with the section's atom set, and the row receives the resulting atom IDs; folds each
 ///   candidate rule ID, in the ascending order they come, then their number
-/// - `parseBrowser` and `parseOs`: the full parse of each text; folds the winning rule ID, or `-1`,
-///   and the hash of each result field, `0` when absent
+/// - `parseBrowser` and `parseOs`: the full parse of each text, written into result storage each
+///   thread reuses; folds the parse as [TestingUapCoreResult#fold(long)] does: the winning rule ID,
+///   or `-1`, and the hash of each result field, `0` when absent
 /// - `parseBrowserShared` and `parseOsShared`: the same parses with one compiled section that every
 ///   JMH thread shares; run them with `-t 16`, so that many threads contend on each shared section's
 ///   lazily built DFA caches. The other rows compile the sections for each thread, so with the same
 ///   `-t`, `parseBrowser` and `parseOs` are their per-thread controls.
 ///
 /// Every thread reads one corpus, loaded and canonicalized once. Absolute numbers measured before
-/// the corpus was shared and the atom-set rows stopped sorting their IDs aren't comparable with
-/// later ones; compare legs within one round.
+/// the corpus was shared, the atom-set rows stopped sorting their IDs, and the parse rows began
+/// reusing each thread's result storage aren't comparable with later ones; compare legs within one
+/// round.
 ///
 /// `ruleMemoryMiB` is every rule's memory budget, and `atomSetMemoryMiB` the atom set's.
 @BenchmarkMode(Mode.AverageTime)
@@ -133,6 +133,22 @@ public class BenchmarkUapCore
             canonicalTexts = shared.canonicalTexts;
             browserAtomIds = shared.browserAtomIds;
             osAtomIds = shared.osAtomIds;
+        }
+    }
+
+    /// The storage each thread's parses of each section write their results to, whether the thread
+    /// compiles its own sections or shares them.
+    @State(Scope.Thread)
+    public static class ParseResults
+    {
+        private TestingUapCoreResult<Slice> browserResult;
+        private TestingUapCoreResult<Slice> osResult;
+
+        @Setup
+        public void setup(SharedParsers shared)
+        {
+            browserResult = shared.browserParser.newResult();
+            osResult = shared.osParser.newResult();
         }
     }
 
@@ -224,27 +240,27 @@ public class BenchmarkUapCore
     }
 
     @Benchmark
-    public long parseBrowser(BenchmarkData data)
+    public long parseBrowser(BenchmarkData data, ParseResults results)
     {
-        return parse(data.browserParser, data.userAgents);
+        return parse(data.browserParser, results.browserResult, data.userAgents);
     }
 
     @Benchmark
-    public long parseOs(BenchmarkData data)
+    public long parseOs(BenchmarkData data, ParseResults results)
     {
-        return parse(data.osParser, data.userAgents);
+        return parse(data.osParser, results.osResult, data.userAgents);
     }
 
     @Benchmark
-    public long parseBrowserShared(SharedParsers parsers)
+    public long parseBrowserShared(SharedParsers parsers, ParseResults results)
     {
-        return parse(parsers.browserParser, parsers.userAgents);
+        return parse(parsers.browserParser, results.browserResult, parsers.userAgents);
     }
 
     @Benchmark
-    public long parseOsShared(SharedParsers parsers)
+    public long parseOsShared(SharedParsers parsers, ParseResults results)
     {
-        return parse(parsers.osParser, parsers.userAgents);
+        return parse(parsers.osParser, results.osResult, parsers.userAgents);
     }
 
     private static long matchingAtomIds(TestingUapCoreParser parser, Slice[] canonicalTexts)
@@ -276,15 +292,12 @@ public class BenchmarkUapCore
         return checksum;
     }
 
-    private static long parse(TestingUapCoreParser parser, Slice[] userAgents)
+    private static long parse(TestingUapCoreParser parser, TestingUapCoreResult<Slice> result, Slice[] userAgents)
     {
         long checksum = 0;
         for (Slice userAgent : userAgents) {
-            Parse parse = parser.parse(userAgent);
-            checksum = fold(checksum, parse.ruleId());
-            for (String field : parse.fields()) {
-                checksum = fold(checksum, Objects.hashCode(field));
-            }
+            parser.parse(userAgent, result);
+            checksum = result.fold(checksum);
         }
         return checksum;
     }

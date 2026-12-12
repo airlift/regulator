@@ -2116,7 +2116,7 @@ class TestRunCampaign(unittest.TestCase):
         statements = re.sub(r"(\\|\|\||&&)\n\s*", r"\1 ", source).splitlines()
         # A verifier that verified too few cases fails as a verdict.
         checks = [statement for statement in statements if "grep -Fx 'Verified" in statement]
-        self.assertEqual(3, len(checks), checks)
+        self.assertEqual(4, len(checks), checks)
         self.assertTrue(all("|| semantic_failure " in statement for statement in checks), checks)
         # The DFA probe, every Java verifier, and the pinned Trino comparator's verification fail as a verdict.
         # Only the identity check of the prebuilt harness, whose failure is a missing engine, runs bare.
@@ -2274,7 +2274,7 @@ class TestRunCampaign(unittest.TestCase):
                                     env={**os.environ, "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"})
             self.assertEqual(0, result.returncode, result.stderr)
             verifier_classes = sorted(set(re.findall(r"io\.trino\.operator\.scalar\.(\w+Verifier)\b", verify)))
-            self.assertEqual(5, len(verifier_classes), verifier_classes)
+            self.assertEqual(6, len(verifier_classes), verifier_classes)
             self.assertEqual([f"io.trino.operator.scalar.{verifier}" for verifier in verifier_classes],
                              sorted((root / "verifiers").read_text().splitlines()))
 

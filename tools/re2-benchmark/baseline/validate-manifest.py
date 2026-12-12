@@ -8,8 +8,8 @@ from pathlib import Path
 import topology
 
 
-EXPECTED_ROW_COUNT = 578
-EXPECTED_SHARD_COUNT = 14
+EXPECTED_ROW_COUNT = 738
+EXPECTED_SHARD_COUNT = 18
 EXPECTED_PLATFORMS = {
     "r8i": ("intel", "r8i.large", "2"),
     "r9g": ("arm", "r9g.large", "2"),
@@ -17,6 +17,7 @@ EXPECTED_PLATFORMS = {
 EXPECTED_COMPARATORS = {
     "native-re2": "972a15cedd008d846f1a39b2e88ce48d7f166cbd",
     "rust-regex": "1.13.1",
+    "rust-regex-filtered": "0.2.1",
     "rebar": "463d00f31887e84c38467805b9e3122c314b9521",
     "trino": "c7503d170344c4e266f03fdb39e53c82aa7e3594",
     "airlift-joni": "2.1.5.3",

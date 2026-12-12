@@ -26,6 +26,15 @@ which have no regular-engine variant. They measure warmed steady-state
 operations only, not compilation cost. The workloads are listed in
 [`specialized-patterns.tsv`](specialized-patterns.tsv).
 
+The uap-core shards are in the formal campaign to answer how a whole
+application's rule collection compares: `re2-uap-core`, `rust-uap-core`,
+`java-uap-core`, and `trino-uap-core` parse uap-core's test user agents with
+its browser and OS rules, and build each section's parser, through Regulator's
+filtered collections beside each comparator run as its users run the rules:
+native `FilteredRE2` for RE2, the `regex-filtered` crate for Rust, a JDK
+`Pattern` loop for Java, and a Joni loop for Trino regex. The Java and Trino
+shards also run Regulator's first-match loop as a control.
+
 ## Enforcement
 
 Formal campaign orchestration and aggregation accept only rows from the frozen

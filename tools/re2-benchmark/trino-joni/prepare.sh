@@ -116,7 +116,10 @@ javac \
     "${SCRIPT_DIR}/src/BenchmarkTrinoRowsJoni.java" \
     "${SCRIPT_DIR}/src/TrinoRowsJoniVerifier.java" \
     "${SCRIPT_DIR}/src/BenchmarkTrinoLikeRowsTrino.java" \
-    "${SCRIPT_DIR}/src/TrinoLikeRowsTrinoVerifier.java"
+    "${SCRIPT_DIR}/src/TrinoLikeRowsTrinoVerifier.java" \
+    "${SCRIPT_DIR}/src/UapCoreTrinoJoniParser.java" \
+    "${SCRIPT_DIR}/src/BenchmarkUapCoreTrinoJoni.java" \
+    "${SCRIPT_DIR}/src/UapCoreTrinoJoniVerifier.java"
 
 printf '%s' "${COMPARATOR_CLASSPATH}" > "${WORK_DIR}/classpath.txt"
 printf '%s\n' "${joni_jar}" > "${WORK_DIR}/joni-jar.path"
@@ -135,6 +138,9 @@ printf '%s\n' "${joni_jar}" > "${WORK_DIR}/joni-jar.path"
     printf 'rows_verifier_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/TrinoRowsJoniVerifier.java")"
     printf 'like_rows_benchmark_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/BenchmarkTrinoLikeRowsTrino.java")"
     printf 'like_rows_verifier_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/TrinoLikeRowsTrinoVerifier.java")"
+    printf 'uap_core_parser_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/UapCoreTrinoJoniParser.java")"
+    printf 'uap_core_benchmark_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/BenchmarkUapCoreTrinoJoni.java")"
+    printf 'uap_core_verifier_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/UapCoreTrinoJoniVerifier.java")"
     printf 'slice_operations_source_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/JoniSliceOperations.java")"
     printf 'slice_operations_verifier_sha256=%s\n' "$(sha256 "${SCRIPT_DIR}/src/JoniSliceOperationsVerifier.java")"
 } > "${WORK_DIR}/provenance.properties"

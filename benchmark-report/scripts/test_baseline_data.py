@@ -200,6 +200,60 @@ class TestSpecializedPatternRows(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs the language-lifecycle plan's case everyday/delimiter"):
             self.rows(operations)
 
+    def test_uap_core_rows_are_applications_with_their_comparator_notes(self):
+        manifest = [row for row in read_rows(BENCHMARK_TOOLS / 'baseline/rows.tsv') if row['suite'].endswith('-uap-core')]
+        rows = self.rows(manifest)
+        self.assertEqual({row['population'] for row in rows}, {'applications'})
+        # Five operations over two rule sets, with Regulator's loop as a control on the Java and Trino pages.
+        views = Counter((row['language'], row['memoryMode']) for row in rows)
+        self.assertEqual(views, {(language, mode): 20 if language in ('java', 'trino') else 10
+                                 for language in ('re2', 'rust', 'java', 'trino') for mode in ('native', 'safe')})
+        by_id = {(row['id'], row['memoryMode']): row for row in rows}
+        self.assertEqual(len(by_id), len(rows))
+        loop = by_id['baseline/java-uap-core/simplified/os-parse-ua/loop', 'safe']
+        self.assertEqual((loop['caseId'], loop['name'], loop['operation'], loop['workload']),
+                         ('uap-core/simplified/os-parse-ua/loop', 'OS parse of browser agents · simplified rules · Regulator loop',
+                          'os-parse-ua', {'performanceContext': 'Control: Regulator without its prefilter. Java has no prefilter '
+                                                                'like the ones RE2, the Rust crate and Regulator use, so every '
+                                                                'rule before the winner runs a full search and these rows are '
+                                                                'very slow. Products such as Elasticsearch and uap-java run '
+                                                                'uap-core this way, which is why it is measured this way.'}))
+        # A build searches nothing, so its note gives no search as the reason Joni is slow.
+        self.assertEqual(by_id['baseline/trino-uap-core/as-written/os-build', 'native']['workload']['performanceContext'],
+                         'Joni has no prefilter like the ones RE2, the Rust crate and Regulator use. Trino runs a regexp '
+                         'this way.')
+        # The Rust comparator runs as uap-rust does only on uap-rust's whole rewrite of the rules; the rules as written
+        # keep their bounded repeats.
+        filtered = by_id['baseline/rust-uap-core/as-written/browser-build', 'native']
+        self.assertEqual((filtered['caseId'], filtered['name'], filtered['workload']['performanceContext']),
+                         ('uap-core/as-written/browser-build', 'browser build',
+                          'The comparator is regex-filtered, the engine uap-rust uses, on the rules with \\d and \\w as '
+                          'ASCII classes, as uap-rust rewrites them, and bounded repeats kept. \\s and \\b stay as '
+                          'written, as uap-rust leaves them.'))
+        self.assertEqual(by_id['baseline/rust-uap-core/simplified/browser-build', 'native']['workload']['performanceContext'],
+                         'The comparator is regex-filtered as uap-rust runs it, on the rules as uap-rust rewrites them: '
+                         '\\d and \\w as ASCII classes and long bounded repeats unbounded. \\s and \\b stay as written.')
+
+        def changed(row_id, **changes):
+            return [{**row, **changes} if row['row_id'] == row_id else row for row in manifest]
+        def unit(system):
+            return lambda rows: [{**row, 'score_unit': 'us/op'} if row['row_id'].endswith('/' + system) else row for row in rows]
+        unknown = [{**row, 'row_id': row['row_id'].replace('/regulator-loop-', '/regulator-other-'),
+                    'system': row['system'].replace('regulator-loop-', 'regulator-other-')}
+                   for row in manifest if row['system'].startswith('regulator-loop-')]
+        for fixture, error in (
+                ({'manifest': manifest + unknown},
+                 'uap-core row java-uap-core/as-written/browser-build has unknown system regulator-other-native-access'),
+                ({'manifest': changed('re2-uap-core/simplified/os-parse/regulator-native-access', parameters='ruleSet=AS_WRITTEN')},
+                 'measures rule set AS_WRITTEN'),
+                # JMH and the native runners must both report nanoseconds; the report would drop any other unit.
+                ({'hosts': unit('regulator-object-row')}, 'uap-core comparison .* is in us/op, not ns/op'),
+                ({'hosts': unit('jdk')}, 'uap-core comparison .* is in us/op, not ns/op'),
+                ({'comparisons': lambda ratios: [{**ratio, 'comparator_system': 'joni'} if ratio['suite'] == 'java-uap-core' else ratio
+                                                 for ratio in ratios]}, 'is compared with joni, not jdk')):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.rows(**{'manifest': manifest, **fixture})
+
     def test_duplicate_catalog_entries_fail(self):
         with self.catalog([*self.CATALOG, self.CATALOG[1]]), self.assertRaisesRegex(ValueError, 'duplicate specialized pattern'):
             specialized_patterns()

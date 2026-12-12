@@ -13,3 +13,7 @@ trino-like-specialized	trino-like	regulator,regulator-generated,trino-sql	-	-	Te
 like-compile	trino-like	regulator,trino-sql	-	-	TestTrinoLikeCorpus	-
 like-single-use	trino-like	regulator,trino-sql	-	-	TestTrinoLikeCorpus	-
 like-dfa-single-use	trino-like	regulator,trino-sql,trino-optimized	-	-	TestTrinoLikeCorpus	-
+re2-uap-core	uap-core	regulator-native-access,native-re2	uap-core	regulator-object-row	TestBenchmarkUapCoreLanguages,TestBenchmarkUapCoreRuleSets	-
+rust-uap-core	uap-core	regulator-native-access,rust-regex	uap-core	regulator-object-row	TestBenchmarkUapCoreLanguages,TestBenchmarkUapCoreRuleSets	-
+java-uap-core	uap-core	regulator-native-access,regulator-loop-native-access,jdk	uap-core	regulator-object-row,regulator-loop-object-row	TestBenchmarkUapCoreLanguages,TestBenchmarkUapCoreRuleSets	-
+trino-uap-core	uap-core	regulator-native-access,regulator-loop-native-access,joni	uap-core	regulator-object-row,regulator-loop-object-row	TestBenchmarkUapCoreLanguages,TestBenchmarkUapCoreRuleSets	-

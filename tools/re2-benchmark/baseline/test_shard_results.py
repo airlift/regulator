@@ -39,7 +39,8 @@ def run_shard_handler(shard, route, replica, joni_order="forward"):
     runner is processes or forks, and each normalization call as its argument list. A native
     comparator's call is (native, its operation as a filter, its parameters, its capture group and
     protocol flags, output), at the frozen qualification protocol of its row; the nth native
-    workload of the shard captures group n.
+    workload of a specialized shard captures group n, and a uap-core row names its rules and texts
+    files, relative to the result directory, in place of a group.
     """
     source = SOURCE.with_name("run-shard.sh").read_text(encoding="utf-8")
 
@@ -66,14 +67,28 @@ def run_shard_handler(shard, route, replica, joni_order="forward"):
         (root / "native" / "workloads.tsv").write_text("".join(
             f"{row['parameters'].removeprefix('workload=')}\t{row['benchmark']}\t{group}\n"
             for group, row in enumerate(native_rows, 1)))
+        # The uap-core inputs list each rule set and operation as UapCoreNativeInputs writes them.
+        (root / "generated" / "uap-core").mkdir(parents=True)
+        (root / "generated" / "uap-core" / "workloads.tsv").write_text("".join(
+            f"{rule_set}\t{operation}\t{rule_set}-{section}.rules\t{texts}\t-\n"
+            for rule_set in ("as-written", "simplified")
+            for operation, section, texts in UAP_CORE_OPERATIONS))
         functions = [shell_function(source, name) for name in (
             "run_jmh", "run_jmh_per_workload", "run_ordered_comparison", "run_regulator_candidate",
             "run_forked_comparator", "run_regulator_candidates", "run_trino_operations_shard",
-            "prepare_specialized_comparator", "window_seconds", "run_specialized_native",
-            "run_specialized_patterns_shard", "run_trino_like_system", "run_trino_like_shard")]
-        # The comparator's runner and inputs are already in place.
-        preparation = (["prepare_specialized_native() { :; }", "prepare_specialized_comparator"]
-                       if handler == "specialized-patterns" and route == "native-access" else [])
+            "prepare_specialized_comparator", "window_seconds", "run_native_row", "normalize_native_rows",
+            "run_specialized_native", "run_specialized_patterns_shard", "prepare_uap_core_comparator", "run_uap_core_native",
+            "run_uap_core_shard", "run_trino_like_system", "run_trino_like_shard")]
+        # The comparator's runner and inputs are already in place, and its verifiers pass.
+        preparation = []
+        if handler == "specialized-patterns" and route == "native-access":
+            preparation = ["prepare_specialized_native() { :; }", "prepare_specialized_comparator"]
+        elif handler == "uap-core" and route == "native-access":
+            preparation = [
+                "run_semantic_verifier() { :; }", "prepare_uap_core_native() { :; }", "prepare_pinned_trino() { :; }",
+                f"semantic_log={shlex.quote(str(root / 'semantic.log'))}",
+                "echo 'Verified 7370 uap-core Joni parses over 2 rule sets against Regulator' > \"${semantic_log}\"",
+                "prepare_uap_core_comparator"]
         recorder = (
             "    local runner=$1 filter=$3 output=$4 parameters=() unit=-\n"
             "    shift 4\n"
@@ -86,9 +101,11 @@ def run_shard_handler(shard, route, replica, joni_order="forward"):
             "    done\n"
             "    printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"${runner}\" \"${filter}\" \"${parameters[*]}\" \"${unit}\" \"${output##*/}\" \\\n"
             "        >> \"${RESULT_DIR}/launches.tsv\"\n")
+        # A specialized runner reads <input> <operation> <group>; a uap-core runner <rules> <texts> <operation>.
         native_recorder = (
             "    shift 2\n"
             "    local operation=$4 group=$5\n"
+            "    if [[ $2 == --uap ]]; then operation=$5 group=\"${3#\"${RESULT_DIR}\"/} ${4#\"${RESULT_DIR}\"/}\"; fi\n"
             "    shift 5\n"
             "    printf 'native\\t^%s$\\t%s\\t%s\\t%s\\n' \"${operation}\" \"${5#--benchmark_context=parameter.}\" \\\n"
             "        \"group ${group} ${*:1:4}\" \"${7##*/}\" >> \"${RESULT_DIR}/launches.tsv\"\n")
@@ -124,6 +141,12 @@ def run_shard_handler(shard, route, replica, joni_order="forward"):
         launches = [tuple(line.split("\t")) for line in (root / "launches.tsv").read_text().splitlines()]
         normalizations = [line.split("\x1f")[:-1] for line in (root / "normalizations.txt").read_text().splitlines()]
     return launches, normalizations
+
+
+# Each uap-core operation, its section's rules file, and its texts file, as UapCoreNativeInputs lists them.
+UAP_CORE_OPERATIONS = (
+    ("browser-parse", "browser", "test-ua.texts"), ("os-parse", "os", "test-os.texts"),
+    ("os-parse-ua", "os", "test-ua.texts"), ("browser-build", "browser", "-"), ("os-build", "os", "-"))
 
 
 def argument_values(arguments, name):
@@ -188,6 +211,55 @@ class TestShardResults(unittest.TestCase):
                     for arguments in normalizations:
                         if arguments[1] == "normalize-native":
                             self.assertEqual(["10"], argument_values(arguments, "--expected-repetitions"))
+
+    def testUapCoreRunsEachRowInItsOwnInvocation(self):
+        manifest = SHARD_RESULTS.load_manifest(MANIFEST)
+        inputs = {operation: (section, texts) for operation, section, texts in UAP_CORE_OPERATIONS}
+
+        def native_inputs(row):
+            rule_set = row["row_id"].split("/")[1]
+            section, texts = inputs[row["benchmark"]]
+            return (f"generated/uap-core/{rule_set}-{section}.rules "
+                    + ("-" if texts == "-" else f"generated/uap-core/{texts}"))
+
+        def launches_of(shard, system, reverse):
+            rows = [row for row in manifest if row["shard_id"] == shard and row["system"] == system]
+            if system in ROW_PROTOCOL.NATIVE_SYSTEMS:
+                # A native comparator runs each row over its rule set's rules and its operation's texts at the
+                # frozen protocol, never as a dry run.
+                launches = [(system, ("native", f"^{row['benchmark']}$", row["parameters"],
+                                      f"group {native_inputs(row)} --benchmark_min_warmup_time=10 "
+                                      "--benchmark_min_time=1s --benchmark_repetitions=10 --benchmark_dry_run=false"))
+                            for row in rows]
+            else:
+                runner = "forks" if system in ROW_PROTOCOL.FORKED_SYSTEMS else "processes"
+                launches = [(system, (runner, "^" + row["benchmark"].replace(".", "\\.") + "$", row["parameters"], "-"))
+                            for row in rows]
+            return launches[::-1] if reverse else launches
+
+        shards = [shard for shard, row in DISPATCH.items() if row["native_access_handler"] == "uap-core"]
+        self.assertEqual({"re2-uap-core", "rust-uap-core", "java-uap-core", "trino-uap-core"}, set(shards))
+        for shard in shards:
+            comparator = next(row["comparator"] for row in manifest if row["shard_id"] == shard)
+            for route in ("native-access", "object-row"):
+                candidates = [system for system in DISPATCH[shard][f"{route.replace('-', '_')}_systems"].split(",")
+                              if system.startswith("regulator")]
+                for replica, joni_order in ((1, "forward"), (2, "forward"), (1, "reverse")):
+                    with self.subTest(shard=shard, route=route, replica=replica, joni_order=joni_order):
+                        launches, normalizations = run_shard_handler(shard, route, replica, joni_order)
+
+                        # Even replicas reverse the Regulator systems and their rows; only the native-access route
+                        # measures the comparator, in its forward row order.
+                        reverse = replica % 2 == 0
+                        expected = [launch for system in (candidates[::-1] if reverse else candidates)
+                                    for launch in launches_of(shard, system, reverse)]
+                        if route == "native-access":
+                            comparison = launches_of(shard, comparator, False)
+                            expected = comparison + expected if joni_order == "reverse" else expected + comparison
+                        self.assertEachWorkloadLaunches(expected, launches, normalizations)
+                        for arguments in normalizations:
+                            if arguments[1] == "normalize-native":
+                                self.assertEqual(["10"], argument_values(arguments, "--expected-repetitions"))
 
     def testTrinoOperationsKeepsOneInvocationPerSystemOnEveryReplica(self):
         for replica in (1, 2):
@@ -264,7 +336,7 @@ class TestShardResults(unittest.TestCase):
                     for benchmark in selector["benchmarks"].split(","):
                         with self.subTest(unit=unit["unit_id"], route=route, benchmark=benchmark):
                             self.assertTrue(any(pattern.search(benchmark) for pattern in filters[key]))
-        self.assertEqual({"specialized-patterns", "trino-like", "trino-operations"}, handlers)
+        self.assertEqual({"specialized-patterns", "trino-like", "trino-operations", "uap-core"}, handlers)
 
     def testUnitHandlerCallRunsEachSelectorAtItsProtocol(self):
         source = SOURCE.with_name("run-shard.sh").read_text(encoding="utf-8")
@@ -378,6 +450,62 @@ class TestShardResults(unittest.TestCase):
                         semantic_functions, shell_function(source, "prebuilt_engine"),
                         shell_function(source, "prepare_specialized_native"), java,
                         f"FAIL={failure} LISTED={shlex.quote(listing)} prepare_specialized_native"])
+                    result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=False)
+                    self.assertEqual(status, result.returncode, result.stderr)
+                    self.assertIn(message, result.stdout + result.stderr)
+
+    def testUapCoreNativeComparatorMustParseAsRegulatorBeforeTiming(self):
+        source = SOURCE.with_name("run-shard.sh").read_text(encoding="utf-8")
+        semantic_functions = source[source.index("SEMANTIC_FAILURE_STATUS="):source.index(
+            "\n}\n", source.index("run_semantic_verifier()")) + 3]
+        workloads = [(rule_set, operation, section, texts) for rule_set in ("as-written", "simplified")
+                     for operation, section, texts in UAP_CORE_OPERATIONS]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "logs").mkdir()
+            (root / "shared/engine-build").mkdir(parents=True)
+            (root / "shared/engine-build/native.sha256").write_text("a" * 64)
+            # The prebuilt runner prints a parse's expected lines and a build's one line, unless the case makes it
+            # fail, parse differently, or not build.
+            runner = root / "shared/language-native/language_uap_benchmark"
+            runner.parent.mkdir()
+            runner.write_text(
+                '#!/bin/bash\n[[ ${FAIL} != runner ]] || exit 3\n'
+                'rules=$(basename "$2"); rule_set=${rules%-*}\n'
+                'if [[ $4 == *-build ]]; then [[ ${FAIL} == build ]] || echo built; exit 0; fi\n'
+                '[[ ${FAIL} != values ]] || echo other\ncat "$(dirname "$2")/${rule_set}-$4.expected"\n')
+            runner.chmod(0o755)
+            inputs = root / "generated/uap-core"
+            inputs.mkdir(parents=True)
+            manifest = root / "rows.tsv"
+            semantic_failure = 44
+            for failure, listed, status, message in (
+                    ("none", workloads, 0, "Verified 10 native-re2 uap-core workloads"),
+                    ("none", workloads[1:], semantic_failure, "not the manifest's"),
+                    ("runner", workloads, semantic_failure, "native-re2 could not verify as-written browser-parse"),
+                    ("values", workloads, semantic_failure,
+                     "native-re2 as-written browser-parse parses differ from Regulator's"),
+                    ("build", workloads, semantic_failure, "native-re2 did not build as-written browser-build")):
+                with self.subTest(failure=failure, listed=len(listed)):
+                    # UapCoreNativeInputs lists the workloads, each parse with its expected lines.
+                    (inputs / "workloads.tsv").write_text("".join(
+                        f"{rule_set}\t{operation}\t{rule_set}-{section}.rules\t{texts}\t"
+                        f"{'-' if texts == '-' else f'{rule_set}-{operation}.expected'}\n"
+                        for rule_set, operation, section, texts in listed))
+                    for rule_set, operation, _, texts in listed:
+                        if texts != "-":
+                            (inputs / f"{rule_set}-{operation}.expected").write_text(f"{rule_set} {operation}\n")
+                    manifest.write_text("row_id\tshard_id\tsuite\tsystem\n" + "".join(
+                        f"re2-uap-core/{rule_set}/{operation}/{system}\tre2-uap-core\tre2-uap-core\t{system}\n"
+                        for rule_set, operation, _, _ in workloads for system in ("native-re2", "regulator-native-access")))
+                    script = "\n".join([
+                        "set -euo pipefail",
+                        f"RESULT_DIR={shlex.quote(str(root))} MANIFEST={shlex.quote(str(manifest))} SHARD_ID=re2-uap-core",
+                        f"SHARED_WORK_DIR={shlex.quote(str(root / 'shared'))} UAP_CORE_INPUT_DIR={shlex.quote(str(inputs))}",
+                        f"semantic_log={shlex.quote(str(root / 'logs/semantic.log'))} uap_core_comparator=native-re2",
+                        semantic_functions, shell_function(source, "prebuilt_engine"),
+                        shell_function(source, "prepare_uap_core_native"),
+                        f"FAIL={failure} prepare_uap_core_native"])
                     result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=False)
                     self.assertEqual(status, result.returncode, result.stderr)
                     self.assertIn(message, result.stdout + result.stderr)
@@ -872,6 +1000,14 @@ class TestShardResults(unittest.TestCase):
                for suite, comparator in (("trino-specialized-patterns", "joni"), ("re2-specialized-patterns", "native-re2"),
                                          ("java-specialized-patterns", "jdk"), ("rust-specialized-patterns", "rust-regex"))
                for system in (comparator, *variants)},
+            # Each uap-core suite measures five operations over two rule sets with the filtered collection on both
+            # routes beside its comparator, and on the Java and Trino pages the first-match loop too.
+            **{(suite, system): 10
+               for suite, comparator, loop in (("re2-uap-core", "native-re2", ()), ("rust-uap-core", "rust-regex", ()),
+                                               ("java-uap-core", "jdk", ("regulator-loop",)),
+                                               ("trino-uap-core", "joni", ("regulator-loop",)))
+               for system in (comparator, *(f"{variant}-{route}" for variant in ("regulator", *loop)
+                                            for route in ("native-access", "object-row")))},
         }, counts)
 
     def testCurrentManifestUsesAccurateAllocationContracts(self):

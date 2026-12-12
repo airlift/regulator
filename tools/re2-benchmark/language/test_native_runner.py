@@ -145,6 +145,69 @@ class TestNativeRustRunner(NativeRunnerChecks, unittest.TestCase):
     REPLACES = False
 
 
+class NativeUapRunnerChecks:
+    """Each native uap-core comparator runs the same checks through the shared uap-core harness."""
+
+    RUNNER = None
+
+    def test_verify_prints_each_parse_as_its_canonical_line(self):
+        # The first rule fills its fields from a template over two groups, a default group, a constant and an empty
+        # replacement; the second takes the default group of each field. The first rule wins a text both match, a
+        # group that did not participate adds nothing, and a text no rule matches is family Other.
+        def hexed(text):
+            return text.encode().hex()
+
+        with tempfile.TemporaryDirectory() as directory:
+            rules = Path(directory) / "browser.rules"
+            rules.write_text("".join("\t".join(columns) + "\n" for columns in (
+                [hexed("x(a)?(b)"), hexed("$1-$2"), "-", hexed("Const"), ""], [hexed("(q)"), "-", "-", "-", "-"])))
+            texts = Path(directory) / "test-ua.texts"
+            texts.write_text("".join(hexed(text) + "\n" for text in ("xab", "xbq", "q", "zz")))
+            result = subprocess.run([os.environ[self.RUNNER], "--verify-uap", str(rules), str(texts), "browser-parse"],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                "\t".join(["0", hexed("a-b"), hexed("b"), hexed("Const"), "-"]),
+                "\t".join(["0", hexed("-b"), hexed("b"), hexed("Const"), "-"]),
+                "\t".join(["1", hexed("q"), "-", "-", "-"]),
+                "\t".join(["-1", hexed("Other"), "-", "-", "-"])])
+            result = subprocess.run([os.environ[self.RUNNER], "--verify-uap", str(rules), "-", "browser-build"],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "built\n")
+
+    def test_each_operation_is_one_iteration(self):
+        # A browser rule with one explicit replacement and three default fields, and two texts. One iteration of each,
+        # only to read the counter; the times are meaningless and unread. A parse pass and a build are each one
+        # operation of their row, as one JMH invocation is.
+        with tempfile.TemporaryDirectory() as directory:
+            rules = Path(directory) / "browser.rules"
+            rules.write_text("\t".join(["(a)".encode().hex(), "$1".encode().hex(), "-", "-", "-"]) + "\n")
+            texts = Path(directory) / "test-ua.texts"
+            texts.write_text("a".encode().hex() + "\n" + "b".encode().hex() + "\n")
+            for operation, operation_texts in (("browser-parse", str(texts)), ("browser-build", "-")):
+                with self.subTest(operation=operation):
+                    output = Path(directory) / f"{operation}.json"
+                    result = subprocess.run([os.environ[self.RUNNER], "--uap", str(rules), operation_texts, operation,
+                                             "--benchmark_min_time=1x", "--benchmark_out_format=json",
+                                             f"--benchmark_out={output}"], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    [row] = json.loads(output.read_text())["benchmarks"]
+                    self.assertEqual(row.get("inputs_per_iteration"), 1)
+
+
+@unittest.skipUnless(os.environ.get("LANGUAGE_NATIVE_UAP_RUNNER"),
+                     "build and set LANGUAGE_NATIVE_UAP_RUNNER for native uap-core checks")
+class TestNativeUapRunner(NativeUapRunnerChecks, unittest.TestCase):
+    RUNNER = "LANGUAGE_NATIVE_UAP_RUNNER"
+
+
+@unittest.skipUnless(os.environ.get("LANGUAGE_NATIVE_RUST_UAP_RUNNER"),
+                     "build and set LANGUAGE_NATIVE_RUST_UAP_RUNNER for native Rust uap-core checks")
+class TestNativeRustUapRunner(NativeUapRunnerChecks, unittest.TestCase):
+    RUNNER = "LANGUAGE_NATIVE_RUST_UAP_RUNNER"
+
+
 @unittest.skipUnless(os.environ.get("LANGUAGE_NATIVE_HARNESS_TEST_RUNNER"),
                      "build and set LANGUAGE_NATIVE_HARNESS_TEST_RUNNER for the harness's own checks")
 class TestNativeHarness(unittest.TestCase):

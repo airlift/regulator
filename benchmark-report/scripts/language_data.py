@@ -54,14 +54,17 @@ def specialized_variant(case_id):
 def comparison_group(row):
     """Return this row's comparison-group key, or None when the report compares it with no other row.
 
-    A specialized pattern's variants, a literal probe's uniform and tuned distributions, and a lifecycle's single-use
-    and reused operations are each compared in one language, CPU and memory mode."""
+    A specialized pattern's variants, a literal probe's uniform and tuned distributions, an application's filtered
+    collection and its loop control, and a lifecycle's single-use and reused operations are each compared in one
+    language, CPU and memory mode."""
     view = row['language'], row['platform'], row['memoryMode']
     if row['population'] == 'specialized-patterns':
         pattern = row['caseId'].removesuffix(specialized_variant(row['caseId']))
         return (*view, row['population'], row['operation'], pattern)
     if row['population'] == 'literal-probe':
         return (*view, row['population'], row['operation'], row['caseId'].removesuffix('/tuned'))
+    if row['population'] == 'applications':
+        return (*view, row['population'], row['operation'], row['caseId'].removesuffix('/loop'))
     pair = next((pair for pair in LIFECYCLE_PAIRS if row['operation'] in pair), None)
     return None if pair is None else (*view, 'lifecycle', pair, row['caseId'])
 

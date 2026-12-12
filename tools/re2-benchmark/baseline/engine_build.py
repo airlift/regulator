@@ -31,10 +31,11 @@ UNIT_ARTIFACTS = ("environment-manifest.txt", "environment.txt", "unit-session.t
 TRINO_DIRECTORY = "pinned-trino"
 TRINO_METADATA = ("classpath.txt", "joni-jar.path", "provenance.properties")
 # The native comparison runners, native RE2 and the Rust regex crate, each beside its build receipt, as build.sh
-# writes them from the candidate's sources: the lifecycle runners, and the bulk runners a language unit measures.
+# writes them from the candidate's sources: the lifecycle runners, the bulk runners a language unit measures, and the
+# uap-core runners of the application shards.
 LANGUAGE_NATIVE_DIRECTORY = "language-native"
 LANGUAGE_NATIVE_TARGETS = ("language_benchmark", "language_bulk_benchmark", "language_rust_benchmark",
-                           "language_rust_bulk_benchmark")
+                           "language_rust_bulk_benchmark", "language_uap_benchmark", "language_rust_uap_benchmark")
 # The candidate's classes, test classes, and test-scope dependency jars, compiled once per platform, with their
 # classpath relative to the directory, and the JUnit console launcher that runs a route's semantic tests from them.
 CLASSES_DIRECTORY = "regulator-classes"

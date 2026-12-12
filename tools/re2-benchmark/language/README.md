@@ -2,7 +2,7 @@
 
 This suite measures ordinary regex operations and pattern lifecycles across
 the four regex languages. Run it alongside the baseline Trino-operation,
-specialized-pattern, and LIKE shards, not instead of them.
+specialized-pattern, uap-core, and LIKE shards, not instead of them.
 
 The current corpus is the 14 workloads in `everyday-trino-workloads.tsv`, with
 eight inputs each. Each workload runs through:
@@ -164,10 +164,10 @@ source hash also covers the shim crate. The crate lock must resolve the same
 `regex` graph as `tools/rust-regex-golden`, and `regex` must match its row in
 `baseline/comparators.tsv`.
 
-Each native runner is a shared harness, `language_harness.h` or
-`language_bulk_harness.h`, instantiated with an engine adapter. A comparator
-may choose among adapters from the case's inputs before timing, as the Rust
-bulk runner does. The harness owns input loading, the command line, phase
+Each native runner is a shared harness, `language_harness.h`,
+`language_bulk_harness.h`, or `language_uap_harness.h`, instantiated with an
+engine adapter. A comparator may choose among adapters from the case's inputs
+before timing, as the Rust bulk runner does. The harness owns input loading, the command line, phase
 markers, and benchmark registration. A lifecycle adapter supplies compile,
 contains, find, count with an optional match trace, and the input check; its harness
 makes each iteration one pass over the inputs and runs the timed operations. A bulk adapter supplies
@@ -186,6 +186,28 @@ per-pattern scratch state allocated before timing.
 each source without timing and prints the values it returns, one line per
 source. Before the shard times a native row, its semantic gate requires those
 lines to equal the values every Regulator variant returns.
+
+Two runners time the native comparators of the baseline's
+[application](../../../docs/benchmarks/WORKLOAD_ORGANIZATION.md#applications)
+shards over the rules, texts, and expected parses that `UapCoreNativeInputs`
+writes. `language_uap_benchmark` runs a section's rules in a `FilteredRE2`
+whose atoms an `RE2::Set` finds, the atom set built as Python's `re2.Filter`
+builds one, and parses with `FirstMatch`, where uap-python calls `AllMatches`
+and takes the lowest rule; it is built from the same pinned RE2 as the other
+RE2 runners. `language_rust_uap_benchmark` runs them through the
+`regex-filtered` crate as uap-rust uses it, at 0.2.1, the version and checksum
+that released ua-parser 0.2.2 locks, built in its own crate under
+`rust-regex-filtered` so that the other Rust runners' code does not move; its
+`Cargo.lock` must resolve the `rust-regex-filtered` and `rust-regex` pins in
+`../baseline/comparators.tsv`. Both write each parse's fields to storage the
+pass reuses, as the Java rows do. `--uap <rules> <texts|-> <operation> [benchmark flags]`
+times one parse pass over the texts, or one build of the section's parser when
+the texts are `-`, and reports each as one input per iteration.
+`--verify-uap <rules> <texts|-> <operation>` runs a parse
+operation twice without timing, requires both passes to agree, and prints each
+parse once, or prints `built` for a build.
+Before the shard times a native row, its semantic gate requires those parses to
+equal Regulator's.
 
 `--null <inputs> <operation> [benchmark flags]` times a reused operation with
 the runner's null engine, which returns each input's byte length through the
@@ -228,9 +250,12 @@ Tests:
 ```sh
 ./mvnw -Dtest=TestLanguageBenchmark test
 python3 -m unittest discover -s tools/re2-benchmark/language -p 'test_*.py'
-RE2_BENCHMARK_TARGETS=language_harness_test tools/re2-benchmark/build.sh
+RE2_BENCHMARK_TARGETS="language_uap_benchmark language_rust_uap_benchmark language_harness_test" \
+  tools/re2-benchmark/build.sh
 LANGUAGE_NATIVE_RUNNER=target/re2-benchmark-build/language_benchmark \
 LANGUAGE_NATIVE_RUST_RUNNER=target/re2-benchmark-build/language_rust_benchmark \
+LANGUAGE_NATIVE_UAP_RUNNER=target/re2-benchmark-build/language_uap_benchmark \
+LANGUAGE_NATIVE_RUST_UAP_RUNNER=target/re2-benchmark-build/language_rust_uap_benchmark \
 LANGUAGE_NATIVE_HARNESS_TEST_RUNNER=target/re2-benchmark-build/language_harness_test \
   python3 -m unittest discover -s tools/re2-benchmark/language -p 'test_native_*.py'
 ```

@@ -82,6 +82,30 @@ over the inputs and results. It has no runner script: the baseline's
 `trino-specialized-patterns-a` and `trino-specialized-patterns-b` shards run it
 from [`run-shard.sh`](../baseline/run-shard.sh), one JMH launch per workload.
 
+`BenchmarkUapCoreTrinoJoni` is the Joni comparator of
+`BenchmarkUapCoreTrinoRegexp`, the uap-core application rows: the same
+`ruleSet` parameter and the methods `browserParse`, `osParse`, `osParseUa`,
+`browserBuild`, and `osBuild`. `UapCoreTrinoJoniParser` runs a section's rules
+as a Joni first-match loop. Each rule is compiled as pinned Trino compiles a
+regexp. The rules are tried in rule order, each with a new matcher and an
+unanchored search, as `regexp_extract` runs one, and the first that matches
+wins. Its captures fill the result fields in storage every parse reuses,
+Regulator's `TestingUapCoreResult`, as the Regulator rows fill theirs. Joni has
+no prefilter. The rules and texts come from Regulator's uap-core test helpers,
+as the Regulator rows read them. Before timing, `UapCoreTrinoJoniVerifier`
+checks that, for every rule set and parse operation, Joni parses every text as
+every Regulator system of `BenchmarkUapCoreTrinoRegexp` does, that each timed
+pass returns the fold of those parses, and that each built parser parses its
+section's texts as Regulator does. It has no runner script: the baseline's
+`trino-uap-core` shard runs it from [`run-shard.sh`](../baseline/run-shard.sh),
+one JMH launch per row. To run it by hand after `verify.sh`:
+
+```bash
+java --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED \
+    -cp "$(cat target/trino-joni-comparator/classpath.txt)" \
+    org.openjdk.jmh.Main '^io\.trino\.operator\.scalar\.BenchmarkUapCoreTrinoJoni\..*$'
+```
+
 `BenchmarkTrinoRowsJoni` is the Joni twin of the
 [normative Trino rows](../trino-rows/README.md) benchmark. It reads the same
 manifests and has the same methods and `workload`, `literal`, and

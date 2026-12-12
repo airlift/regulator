@@ -66,8 +66,10 @@ def compares_with_reference(protocol):
 
 
 def runs_each_workload(row):
-    """A specialized-pattern suite runs each workload in its own JMH invocation, as a Trino query would."""
-    return "specialized" in row["suite"].split("-")
+    """A specialized-pattern suite runs each workload in its own JMH invocation, as a Trino query would, and a
+    uap-core suite each row in its own invocation: its own JVMs for Regulator and a JVM comparator, and its own
+    runner process for a native comparator."""
+    return "specialized" in row["suite"].split("-") or row["suite"].endswith("-uap-core")
 
 
 def selectors(rows, protocols):

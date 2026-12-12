@@ -43,9 +43,10 @@ class TestUnitCost(unittest.TestCase):
         # Three rows whose 50 ms windows add up to five seconds each, two selectors that each start a
         # compiler-hints JVM and five processes at two seconds, and one representative.
         self.assertAlmostEqual(15 + 24 + 132, unit_cost.estimate(rows, protocols, representative_count=1))
-        # A specialized-pattern suite runs each workload in its own selector.
-        specialized = [{**row, "suite": "trino-specialized-patterns"} for row in rows]
-        self.assertAlmostEqual(15 + 36, unit_cost.estimate(specialized, protocols))
+        # A specialized-pattern or uap-core suite runs each workload in its own selector.
+        for suite in ("trino-specialized-patterns", "java-uap-core"):
+            alone = [{**row, "suite": suite} for row in rows]
+            self.assertAlmostEqual(15 + 36, unit_cost.estimate(alone, protocols), msg=suite)
         # Another method, or another protocol of the same method, starts a selector of its own.
         longer = protocol("jmh-processes", 5, 10, "300ms", 10, "50ms")
         for split, row, row_protocol_fields in (

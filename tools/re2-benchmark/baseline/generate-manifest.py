@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import gzip
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,13 +41,16 @@ def allocation_contract(system, operation):
     as ordinary-engine search state for a word boundary, though a warm DFA search does not.
     Regulator's position and extraction create a matcher per call on a pattern without a
     specialized path, as release 1.0 did, and a JVM comparator promises nothing, so those rows
-    record allocation. A native runner records none.
+    record allocation. A uap-core parse reuses its result storage, but its engine may allocate per
+    text, such as a match result or a JDK matcher, and a build builds a whole parser, so those rows
+    record it too. A native runner records none.
     """
     if system in row_protocol.NATIVE_SYSTEMS:
         return "not-measured"
     if operation in {"contains", "count", "matches"}:
         return "recorded" if system in row_protocol.COMPARATOR_SYSTEMS else "allocation-free"
-    if operation in {"positionThird", "extract", "extractAll", "replace", "replaceLambda", "split", "compile", "singleUse"}:
+    if operation in {"positionThird", "extract", "extractAll", "replace", "replaceLambda", "split", "compile", "singleUse",
+                     *UAP_CORE_OPERATIONS.values()}:
         return "recorded"
     raise ValueError(f"missing operation-specific allocation contract: {operation}")
 
@@ -203,6 +207,82 @@ def add_specialized_rows(rows, root):
             raise ValueError(f"unknown specialized-pattern shard: {shard}")
 
 
+# Each uap-core suite, one shard of the same name: its Regulator benchmark class, its Regulator
+# systems with their method suffixes, its comparator, and the comparator's benchmark for a method.
+# A native comparator's benchmark is the runner operation itself. The Java and Trino pages also run
+# Regulator's first-match loop, a control without the prefilter.
+UAP_CORE_SUITES = {
+    "re2-uap-core": ("io.airlift.regulator.BenchmarkUapCoreRe2", (("regulator", ""),), "native-re2", "{operation}"),
+    "rust-uap-core": ("io.airlift.regulator.BenchmarkUapCoreRustRegexp", (("regulator", ""),), "rust-regex", "{operation}"),
+    "java-uap-core": (
+        "io.airlift.regulator.BenchmarkUapCoreJavaRegexp", (("regulator", ""), ("regulator-loop", "Loop")), "jdk",
+        "io.airlift.regulator.BenchmarkUapCoreJavaRegexp.{method}Jdk"),
+    "trino-uap-core": (
+        "io.airlift.regulator.BenchmarkUapCoreTrinoRegexp", (("regulator", ""), ("regulator-loop", "Loop")), "joni",
+        "io.trino.operator.scalar.BenchmarkUapCoreTrinoJoni.{method}"),
+}
+# Each uap-core operation, as the native runners and row identities name it, and its JMH method.
+UAP_CORE_OPERATIONS = {
+    "browser-parse": "browserParse",
+    "os-parse": "osParse",
+    "os-parse-ua": "osParseUa",
+    "browser-build": "browserBuild",
+    "os-build": "osBuild",
+}
+# Each rule set, as row identities name it, and its value of the benchmarks' ruleSet parameter.
+UAP_CORE_RULE_SETS = {"as-written": "AS_WRITTEN", "simplified": "SIMPLIFIED"}
+
+
+def uap_core_corpus_checksum(root):
+    """Return the checksum of the uap-core corpus manifest, after verifying every resource it pins."""
+    manifest = root / "tools/re2-benchmark/manifests/uap-core-corpus.tsv"
+    with manifest.open(newline="") as source:
+        resources = list(csv.DictReader(source, delimiter="\t"))
+    if not resources:
+        raise ValueError("uap-core corpus manifest is empty")
+    for resource in resources:
+        data = (root / resource["resource_path"]).read_bytes()
+        if resource["kind"] != "license":
+            data = gzip.decompress(data)
+        for field, actual in (("uncompressed_bytes", str(len(data))), ("sha256", hashlib.sha256(data).hexdigest())):
+            if actual != resource[field]:
+                raise ValueError(f"uap-core resource {resource['resource_path']} has {field} {actual}, "
+                                 f"not its manifest's {resource[field]}")
+    return hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def add_uap_core_rows(rows, root):
+    """Add the uap-core application rows.
+
+    Each language page parses uap-core's test user agents with each section's rules, as written and
+    simplified, and builds each section's parser, through Regulator's filtered collection in both
+    memory routes and, on the Java and Trino pages, Regulator's first-match loop, beside its
+    language's comparator: native FilteredRE2 for RE2, regex-filtered for Rust, a JDK loop for Java,
+    and a Joni loop for Trino.
+    """
+    checksum = uap_core_corpus_checksum(root)
+    for shard, (benchmark_class, variants, comparator, comparator_benchmark) in UAP_CORE_SUITES.items():
+        for rule_set, rule_set_parameter in UAP_CORE_RULE_SETS.items():
+            for operation, method in UAP_CORE_OPERATIONS.items():
+                benchmarks = [
+                    (system + route, f"{benchmark_class}.{method}{suffix}")
+                    for system, suffix in variants
+                    for route in ("-native-access", "-object-row")]
+                benchmarks.append((comparator, comparator_benchmark.format(operation=operation, method=method)))
+                for system, benchmark in benchmarks:
+                    rows.append(Row(
+                        f"{shard}/{rule_set}/{operation}/{system}",
+                        shard,
+                        shard,
+                        system,
+                        benchmark,
+                        f"ruleSet={rule_set_parameter}",
+                        comparator,
+                        f"{comparator}-differential",
+                        allocation_contract(system, method),
+                        f"uap-core={checksum}"))
+
+
 def add_trino_like_rows(rows):
     scenarios = (
         "EXACT_MATCH", "PREFIX_LARGE", "SUFFIX_LARGE", "CONTAINS_ABSENT", "CONTAINS_LATE",
@@ -261,6 +341,7 @@ def main():
     add_everyday_trino_rows(rows, root)
     add_trino_like_rows(rows)
     add_specialized_rows(rows, root)
+    add_uap_core_rows(rows, root)
     validate(rows, shards)
 
     rows.sort()
