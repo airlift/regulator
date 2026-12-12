@@ -62,7 +62,7 @@ final class Compiler
     // fields, the 256-entry bytemap, the word array's least capacity of 16 words, and, while
     // flattening, the 256 hint colors, the first block of emitted words and the block directory,
     // and the scratch objects and their array headers. A program of three instructions peaks at
-    // 2,864 bytes while flattening, 2,648 past the per-instruction charge below, against 2,416
+    // 2,904 bytes while flattening, 2,688 past the per-instruction charge below, against 2,448
     // with compressed references. A compiled program keeps less, as the scratch, the hint colors
     // and the blocks go once it is flattened.
     static final int PROGRAM_OVERHEAD_BYTES = 2688;

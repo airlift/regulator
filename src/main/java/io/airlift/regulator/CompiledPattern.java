@@ -1697,12 +1697,12 @@ abstract sealed class CompiledPattern
 
     /// Returns an estimate of the heap bytes this pattern retains now, plus the native memory of
     /// its live DFA pointer tables, as Trino's and Airlift's `getRetainedSizeInBytes` estimates:
-    /// the pattern bytes, the inputs of its compile, its programs and planned matchers, and the DFA
-    /// caches its searches have built so far, each counted once however many routes share it. It
-    /// reads the DFAs without locking, while other threads search; [#maxMemoryBytes()] bounds what
-    /// the caches can grow to. Rarely, when concurrent growth or resets replace a DFA's tables
-    /// throughout a read, the read reports that DFA's whole state budget in place of what its cache
-    /// holds: a conservative over-report, not a leak.
+    /// the pattern bytes, the inputs of its compile, its programs and planned matchers, the DFA
+    /// caches its searches have built so far, each counted once however many routes share it, and
+    /// the NFA workspaces its pool keeps. It reads the DFAs without locking, while other threads
+    /// search; [#maxMemoryBytes()] bounds what the caches can grow to. Rarely, when concurrent
+    /// growth or resets replace a DFA's tables throughout a read, the read reports that DFA's whole
+    /// state budget in place of what its cache holds: a conservative over-report, not a leak.
     ///
     /// The estimate leaves out static tables every pattern shares, such as the Unicode data; the
     /// matchers a caller creates, which report their own size, except for the match start set an
@@ -3955,11 +3955,11 @@ abstract sealed class CompiledPattern
         // empty-match filter after an empty match that splits a character. A pattern with a
         // required literal never makes such a retry, since none of its matches is empty. None of
         // these callers has checked for the required literal yet. A matcher's searches take
-        // matchRegionInto after their own check, and RE2's replaceAll takes
-        // matchIntoAfterLoopCheck after its loop's check. A caller's own loop of range finds
-        // checks on every call, without the back-off, since each call is one search and the
-        // pattern keeps no state between them. The capture buffer is checked first, as the engine
-        // checks it before it reads any input.
+        // matchRegionInto after their own check, and RE2's replaceAll takes matchIntoAfterLoopCheck
+        // after its loop's check. A caller's own loop of range finds checks on every call, without
+        // the back-off, since each call is one search and the pattern keeps no back-off state
+        // between them. The capture buffer is checked first, as the engine checks it before it
+        // reads any input.
         if (groups != null) {
             checkGroupsLength(groups);
         }
@@ -5059,6 +5059,13 @@ abstract sealed class CompiledPattern
         Slice submatchContext = logicalContext(text, contextStart, contextEnd);
         boolean matched;
         if (captureCount > 1 && prog.hasTextDependentAssertions() && booleanPlans.taggedAlternationProgram() != null) {
+            // A search without a workspace of its own borrows one from the program's pool, and
+            // gives it back unless the search throws; an unplanned program's borrow returns null,
+            // and its search allocates its own. The tagged program's group-zero queues share the
+            // workspace the semantic program's capture plan allows for, so this search borrows
+            // from that program's pool.
+            Nfa.Workspace ownWorkspace = nfaWorkspace(workspaces);
+            Nfa.Workspace borrowedWorkspace = ownWorkspace == null ? prog.borrowNfaWorkspace() : null;
             matched = booleanPlans.taggedAlternationProgram().search(
                     submatchContext,
                     submatchStart - contextStart,
@@ -5066,7 +5073,8 @@ abstract sealed class CompiledPattern
                     submatchAnchored,
                     submatchKind,
                     mutableGroupOffsets,
-                    nfaWorkspace(workspaces));
+                    ownWorkspace != null ? ownWorkspace : borrowedWorkspace);
+            prog.giveBackNfaWorkspace(borrowedWorkspace);
         }
         else {
             matched = runSubmatchEngine(
@@ -5544,8 +5552,12 @@ abstract sealed class CompiledPattern
         if (groupZeroOnly && prog.positionNfa() != null) {
             return searchOnPositionNfa(prog, context, start, end, submatchAnchored, matchKind, groupOffsets, workspaces);
         }
+        Nfa.Workspace ownWorkspace = nfaWorkspace(workspaces);
+        Nfa.Workspace borrowedWorkspace = ownWorkspace == null ? prog.borrowNfaWorkspace() : null;
+        Nfa.Workspace workspace = ownWorkspace != null ? ownWorkspace : borrowedWorkspace;
+        boolean matched;
         if (groupOffsets != null && groupOffsets.length == 2) {
-            return Nfa.searchGroupZero(
+            matched = Nfa.searchGroupZero(
                     prog,
                     context,
                     start,
@@ -5553,17 +5565,21 @@ abstract sealed class CompiledPattern
                     submatchAnchored,
                     matchKind,
                     groupOffsets,
-                    nfaWorkspace(workspaces));
+                    workspace);
         }
-        return Nfa.search(
-                prog,
-                context,
-                start,
-                end,
-                submatchAnchored,
-                matchKind,
-                groupOffsets,
-                nfaWorkspace(workspaces));
+        else {
+            matched = Nfa.search(
+                    prog,
+                    context,
+                    start,
+                    end,
+                    submatchAnchored,
+                    matchKind,
+                    groupOffsets,
+                    workspace);
+        }
+        prog.giveBackNfaWorkspace(borrowedWorkspace);
+        return matched;
     }
 
     /// Finds group zero, or whether there is a match, with the program's position automaton, or,
@@ -5622,11 +5638,14 @@ abstract sealed class CompiledPattern
                 prog.listCount() * (windowEnd - windowStart + 1L) <= POSITION_NFA_WINDOW_BIT_STATE_MAXIMUM_BYTES * Byte.SIZE) {
             matched = BitState.search(prog, context, windowStart, windowEnd, anchored, matchKind, groupOffsets, bitStateWorkspace(workspaces));
         }
-        else if (groupOffsets != null) {
-            matched = Nfa.searchGroupZero(prog, context, windowStart, windowEnd, anchored, matchKind, groupOffsets, nfaWorkspace(workspaces));
-        }
         else {
-            matched = Nfa.search(prog, context, windowStart, windowEnd, anchored, matchKind, null, nfaWorkspace(workspaces));
+            Nfa.Workspace ownWorkspace = nfaWorkspace(workspaces);
+            Nfa.Workspace borrowedWorkspace = ownWorkspace == null ? prog.borrowNfaWorkspace() : null;
+            Nfa.Workspace workspace = ownWorkspace != null ? ownWorkspace : borrowedWorkspace;
+            matched = groupOffsets != null
+                    ? Nfa.searchGroupZero(prog, context, windowStart, windowEnd, anchored, matchKind, groupOffsets, workspace)
+                    : Nfa.search(prog, context, windowStart, windowEnd, anchored, matchKind, null, workspace);
+            prog.giveBackNfaWorkspace(borrowedWorkspace);
         }
         if (matched && groupOffsets != null && windowStart != start) {
             shiftGroupOffsets(groupOffsets, windowStart - start);

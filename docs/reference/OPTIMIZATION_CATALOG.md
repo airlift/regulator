@@ -1603,15 +1603,16 @@ those threads search.
 
 ## OnePass, BitState, and NFA
 
-Capture searches use RE2's OnePass, BitState, and NFA engines in RE2's order.
-A group-zero or boolean search whose forward DFA fails runs the
+Capture searches use RE2's OnePass, BitState, and NFA engines in RE2's order. A
+group-zero or boolean search whose forward DFA fails runs the
 [bit-parallel position automaton](#bit-parallel-position-automaton-for-bounded-repeats)
-where the NFA would step the whole text, when the pattern meets the
-automaton's gates (bounded matches and at most 512 positions, among others). These entries cover what Regulator
-changed or added in OnePass and in that fallback. BitState's
+where the NFA would step the whole text, when the pattern meets the automaton's
+gates (bounded matches and at most 512 positions, among others). These entries
+cover what Regulator changed or added in OnePass and in that fallback, and the
+pool that lends searches without a matcher their working memory. BitState's
 bitmap, text limit, and eligibility, and the NFA's bounded capture passes, are
-in [Limits and defaults](REGULATOR_API.md#limits-and-defaults), and the
-capture work skipped for boolean and group-zero calls is in
+in [Limits and defaults](REGULATOR_API.md#limits-and-defaults), and the capture
+work skipped for boolean and group-zero calls is in
 [Boolean-call shortcuts](#boolean-call-shortcuts).
 
 ### OnePass next-state offsets
@@ -1709,6 +1710,31 @@ capture work skipped for boolean and group-zero calls is in
   `{10,30}` 0.32 to 0.67), while text dense with one-byte matches of a pattern
   that also has a long alternative takes 1.17 to 1.24, about 50 ns more a
   match for running two engines.
+
+### Capture workspace pool for searches without a matcher
+
+- **Origin:** Adapted from the Rust regex crate, whose `Pool` keeps each
+  regex's search caches, one for the thread that first searched and eight
+  stacks for the others, and drops a cache it cannot put back without waiting
+  ([pool.rs][ra-pool]). Regulator: slots taken and filled by compare-and-set,
+  and a byte limit, the program's capture allowance, on the workspaces kept.
+- **Where:** `CaptureWorkspacePool`, `Prog.borrowNfaWorkspace`,
+  `Prog.giveBackNfaWorkspace`, `CompiledPattern.runSubmatchEngine`
+- **Applies when:** A capture NFA search without a matcher, such as a compiled
+  pattern's `find`, `findResult`, or `findInto`, of a program planned for
+  capture searches; a set program has no capture plan and keeps no pool
+- **What it does:** The program keeps eight slots of NFA workspaces. A search
+  takes one by clearing its slot, or builds one when every slot is empty, and
+  gives it back to an empty slot whether or not it matched, so the next search
+  reuses its queues, stacks, and thread arena instead of allocating
+  program-sized arrays. A workspace that finds every slot full, or would take
+  the pooled workspaces past the capture allowance, is dropped, so an idle
+  pattern keeps at most one capture search's working memory, and its retained
+  size counts it. A filtered collection of uap-core's published browser rules
+  in Rust syntax, whose Unicode `\w` gives one rule 137,973 instructions and a
+  first-match DFA that cannot initialize, allocated 1.4 GB over a pass of the
+  browser tests, about 3.7 MB for each search of that rule; with the pool it
+  allocates 8.4 MB.
 
 ## Counting
 
@@ -2965,6 +2991,7 @@ change is described.
 [ra-onepass]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/dfa/onepass.rs
 [ra-pattern-ids]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/meta/regex.rs#L360-L365
 [ra-pikevm]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/nfa/thompson/pikevm.rs
+[ra-pool]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/util/pool.rs
 [ra-reverse-inner]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/meta/reverse_inner.rs
 [ra-start]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/util/start.rs
 [ra-strategy]: https://github.com/rust-lang/regex/blob/regex-automata-0.4.18/regex-automata/src/meta/strategy.rs

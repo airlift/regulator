@@ -607,8 +607,8 @@ reports the IDs the many-match DFA would, in the same layout as the DFA; it goes
 on until the text ends or no thread is left, with no bail. The program's start
 holds every member, which the search re-enters at each text byte, so its work
 per byte grows with the member count. Its thread queues, sized to the program,
-which the budget bounds, are allocated for each search, as an ordinary NFA
-search without a workspace allocates them.
+which the budget bounds, are allocated for each search; a set program has no
+capture plan, so it keeps no workspace pool.
 
 A filtered collection's methods that take atom IDs use the caller's;
 `matchingPatternIds` and `firstMatchResult` with only the text run the atom
@@ -1098,6 +1098,11 @@ program; and `Nfa.searchMany` and `Nfa.searchManyIds` serve an NFA-only set
 Its capture passes are planned at compile time within the forward
 share (`Nfa.planCaptureSearches`): one pass when its slots fit, otherwise
 bounded passes, and compilation fails if even four-slot passes do not fit.
+A search runs with its matcher's workspace; one without, such as a compiled
+pattern's `find` or `findResult`, borrows a workspace from the planned
+program's pool (`Prog.borrowNfaWorkspace`, `CaptureWorkspacePool`) and gives it
+back when it returns, or allocates one when every slot is empty. A program
+without a capture plan, such as a set program, keeps no pool.
 [OnePass, BitState, and NFA](OPTIMIZATION_CATALOG.md#onepass-bitstate-and-nfa),
 [RE2 optimizations used as ported](OPTIMIZATION_CATALOG.md#re2-optimizations-used-as-ported).
 

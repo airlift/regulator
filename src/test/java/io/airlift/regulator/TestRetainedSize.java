@@ -170,6 +170,7 @@ public class TestRetainedSize
             dfas(pattern).forEach(Dfa.DfaInstance::resetCacheExternal);
             pattern.count(TEXT);
         }, RustRegexp::retainedSizeInBytes);
+        assertMatchesHeapGraph("Rust Unicode \\w after a one-shot capture (pooled NFA workspace)", () -> RustRegexp.compile(Slices.utf8Slice("\\b(\\w{0,30})favicon(\\w{0,30})\\b")), (pattern, _) -> pattern.findResult(Slices.utf8Slice("GET /favicon.ico")), RustRegexp::retainedSizeInBytes);
         assertMatchesHeapGraph("Rust \\w before reverse compile (shared Unicode ranges)", () -> RustRegexp.compile(Slices.utf8Slice("([\\w!]*)([\\w!])")), (_, _) -> {}, RustRegexp::retainedSizeInBytes);
         assertMatchesHeapGraph("named-group map views (duplicate names, cached views)", () -> Re2.compile(Slices.utf8Slice("(?P<same>a)(?P<same>b)")), (pattern, _) -> {
             assertThat(pattern.capturingGroupNames().keySet()).hasSize(2);

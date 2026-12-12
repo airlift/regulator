@@ -5178,7 +5178,7 @@ groups beyond group zero runs BitState directly when the program is not
 one-pass and the search window is at least 4 KiB and within the program's
 unanchored BitState text limit. This single pass replaces forward and reverse
 DFA boundary searches followed by an anchored capture pass. Windows outside
-those bounds, programs that cannot use BitState, and stateless caller-buffer
+those bounds, programs that cannot use BitState, and one-shot caller-buffer
 operations retain the ordinary engine cascade.
 
 Upstream caps the visited bitmap at 256 Kibit (32 KiB). Unanchored searches (the
@@ -5238,7 +5238,7 @@ and a declined pick falls back to BitState and the other capture engines. On
 rebar's `unicode/overlapping-words/ascii`, a 119-instruction program, captures
 took 0.42x to 0.43x BitState's time on r9g and 0.32x to 0.33x on r8i.
 
-## Matcher-Owned Capture Workspaces
+## Capture Workspaces
 
 `RegexpMatcher` owns reusable OnePass, BitState, NFA, and position-automaton
 scratch storage. The position automaton's holds at most 16 longs, and only an
@@ -5255,10 +5255,39 @@ An exceptional NFA exit invalidates its workspace before propagating the
 failure. This prevents a later search from observing partially live capture
 threads or queue state.
 
-The low-level `Re2.findInto`, `lookingAtInto`, and `matchesInto` APIs remain
-stateless: they acquire no hidden shared state or reusable workspace, and
-allocate their search scratch per call. This separates the ordinary Java matcher
-lifecycle from the caller-managed low-level contract.
+A search without a matcher, such as a compiled pattern's `find`, `findResult`,
+or `findInto`, borrows an NFA workspace from a pool the pattern's forward
+program keeps, and gives it back when the search returns, as the Rust regex
+crate keeps a pool of caches for each regex. A search takes a workspace by
+clearing its slot and gives it back to an empty slot, so no workspace serves
+two searches at once, and neither waits: a search that finds no workspace
+builds one, and one that finds the pool full drops its own. A search that
+throws drops its workspace. The pool has eight slots and keeps at most the
+program's capture allowance, its forward share, in workspaces together, so a
+pattern that no search is using keeps at most the working memory one capture
+search may hold; its `retainedSizeInBytes()` counts them. Only a program
+planned for capture searches keeps a pool, so set programs, such as an
+NFA-only atom search, still allocate their queues for each search.
+
+Decided (Dain, 2026-12-12): searches without a matcher borrow their workspaces
+from the program's pool. Until then they acquired no shared workspace and
+allocated their scratch for each call. A one-shot capture search of a pattern
+whose first-match DFA cannot initialize allocated six program-sized arrays
+every time: about 3.7 MB a search, and 1.4 GB over one pass of the uap-core
+browser tests, for one of uap-core's published user-agent rules compiled in
+Rust syntax, where `\w` is Unicode, a program of 137,973 instructions. The
+benchmark's rule sets spell `\w` as an ASCII class instead.
+
+A reused workspace releases storage the next search cannot use before it
+allocates more, so a search holds at most its own working memory, within the
+allowance: it drops its capture tables before building tables for another slot
+count, or before building group-zero queues beside tables wider than one
+pass's slots.
+
+A BitState search without a matcher still allocates its visited bitmap and job
+stack on each call, sized to the text within the text limit. A OnePass capture
+search without a matcher allocates its scratch on each call unless it writes
+into the caller's buffer.
 
 ## Allocation-Free Matcher Regions
 
@@ -5498,7 +5527,7 @@ no-match ends the streak, and a matcher at the limit skips the cursor too.
 The implementation uses the existing DFA reader and exclusive-cache mutation
 protocol. Cached object transitions still require recovering the authoritative
 state offset before the end-of-text transition; tests cover this warm-cache
-case directly. The cursor adds no public API and does not change stateless,
+case directly. The cursor adds no public API and does not change one-shot,
 capturing, longest-match, anchored, or nullable searches, or fixed-length
 searches without a transparent start literal.
 

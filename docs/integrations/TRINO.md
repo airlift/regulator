@@ -167,7 +167,8 @@ A Trino integration should:
 - make any unsupported-language fallback explicit rather than automatic
 
 The shared compiled object is safe to reuse. Mutable matching state belongs to a
-`TrinoRegexpMatcher`, `RegexpMatcher`, or operation-local workspace.
+`TrinoRegexpMatcher`, `RegexpMatcher`, or operation-local workspace, or to a
+workspace the compiled pattern's pool lends one search at a time.
 When the pattern keeps required bytes and its capture find takes the general
 route, a capture matcher defers its engine matcher until a find passes the
 length and short-window required-bytes checks, so a matcher created for a row

@@ -154,7 +154,7 @@ final class Prog
 
         /// The record and its run program, which holds the run as its prefix, its fail
         /// instruction's word in its instruction word array, its per-opcode counts and bytemap,
-        /// and its empty DFA and NFA references and failed DFA budgets.
+        /// and its empty DFA, NFA and workspace pool references and failed DFA budgets.
         long estimatedRetainedSize()
         {
             return INSTANCE_SIZE +
@@ -163,7 +163,7 @@ final class Prog
                     SizeOf.sizeOf(runProgram.words) +
                     SizeOf.sizeOf(runProgram.instCount) +
                     SizeOf.sizeOf(runProgram.bytemap) +
-                    4 * ATOMIC_REFERENCE_INSTANCE_SIZE +
+                    5 * ATOMIC_REFERENCE_INSTANCE_SIZE +
                     ATOMIC_LONG_ARRAY_INSTANCE_SIZE +
                     SizeOf.sizeOfLongArray(runProgram.failedDfaBudgets.length());
         }
@@ -598,6 +598,9 @@ final class Prog
     private final AtomicLongArray failedDfaBudgets = new AtomicLongArray(Dfa.DfaInstance.Kind.values().length);
     // Immutable flattened instruction tables for NFA no-submatch fast path.
     private final AtomicReference<NoSubmatchTables> noSubmatchNfaTables = new AtomicReference<>();
+    // The NFA workspaces searches without a workspace of their own borrow, built by the first
+    // such search of a program with a capture allowance; see getOrCreateCaptureWorkspacePool.
+    private final AtomicReference<CaptureWorkspacePool> captureWorkspacePool = new AtomicReference<>();
     // Whether the greedy ALT_MATCH words carry their greedy bit, after which the capture engines
     // read the words; see getOrCreateCaptureInstructionWords.
     private volatile boolean instructionWordsFinished;
@@ -605,6 +608,10 @@ final class Prog
     // program it never plans keeps these defaults and runs every capture search in one pass.
     private int singlePassCaptureSlots = Integer.MAX_VALUE;
     private int boundedPassCaptureSlots = Integer.MAX_VALUE;
+    // The allowance the capture NFA's plan keeps a search's working memory within, set with the
+    // plan, which also bounds the pooled workspaces' retained size; 0 for a program never
+    // planned, whose searches without a workspace allocate their own.
+    private long captureSearchAllowance;
 
     public Prog()
     {
@@ -903,10 +910,11 @@ final class Prog
 
     /// The heap bytes this program retains now, plus the native memory of its live DFA pointer
     /// tables: its instruction words and tables, its OnePass tables, prefix scan, start literal
-    /// search and position automaton, and each DFA and NFA table it has built so far. Unlike
-    /// [Compiler#estimatedProgramMemory], which bounds the memory a compile may use, this sizes
-    /// the arrays the program keeps. Each DFA is read without locking; see
-    /// [Dfa.DfaInstance#estimatedRetainedSize()].
+    /// search and position automaton, each DFA and NFA table it has built so far, and the NFA
+    /// workspaces its pool holds. Unlike [Compiler#estimatedProgramMemory], which bounds the
+    /// memory a compile may use, this sizes the arrays the program keeps. Each DFA and the pool
+    /// are read without locking; see [Dfa.DfaInstance#estimatedRetainedSize()] and
+    /// [CaptureWorkspacePool#estimatedRetainedSize()].
     long estimatedRetainedSize()
     {
         long size = RetainedSizes.INSTANCE_SIZE +
@@ -927,7 +935,7 @@ final class Prog
                 (transparentStartLiteralSearch == null ? 0 : transparentStartLiteralSearch.estimatedRetainedSize()) +
                 (positionNfa == null ? 0 : positionNfa.estimatedRetainedSize()) +
                 SizeOf.sizeOf(requiredPrefix) +
-                4L * RetainedSizeSupport.ATOMIC_REFERENCE_INSTANCE_SIZE +
+                5L * RetainedSizeSupport.ATOMIC_REFERENCE_INSTANCE_SIZE +
                 RetainedSizeSupport.ATOMIC_LONG_ARRAY_INSTANCE_SIZE +
                 SizeOf.sizeOfLongArray(failedDfaBudgets.length());
         size += estimatedRetainedSize(dfaFirstMatch.get());
@@ -936,6 +944,10 @@ final class Prog
         NoSubmatchTables noSubmatchTables = noSubmatchNfaTables.get();
         if (noSubmatchTables != null) {
             size += noSubmatchTables.estimatedRetainedSize();
+        }
+        CaptureWorkspacePool workspacePool = captureWorkspacePool.get();
+        if (workspacePool != null) {
+            size += workspacePool.estimatedRetainedSize();
         }
         return size;
     }
@@ -2867,6 +2879,52 @@ final class Prog
     {
         this.singlePassCaptureSlots = singlePassCaptureSlots;
         this.boundedPassCaptureSlots = boundedPassCaptureSlots;
+    }
+
+    /// Sets the allowance the capture NFA's plan keeps a search's working memory within, which
+    /// also bounds the pooled workspaces' retained size; see [Nfa#planCaptureSearches].
+    void setCaptureSearchAllowance(long captureSearchAllowance)
+    {
+        this.captureSearchAllowance = captureSearchAllowance;
+    }
+
+    /// Returns an NFA workspace for a search that has none of its own, which the search owns
+    /// until it gives it back with [#giveBackNfaWorkspace]: one an earlier search gave back, or
+    /// a new one. Returns `null` for a program never planned, whose search then allocates its
+    /// own working memory. Concurrent searches share the pool without locking; see
+    /// [CaptureWorkspacePool].
+    Nfa.Workspace borrowNfaWorkspace()
+    {
+        CaptureWorkspacePool pool = getOrCreateCaptureWorkspacePool();
+        return pool == null ? null : pool.borrowNfaWorkspace();
+    }
+
+    /// Gives back a workspace [#borrowNfaWorkspace] returned, after a search that completed. A
+    /// `null` workspace, which an unplanned program's borrow returns and a search with a
+    /// workspace of its own passes, is ignored.
+    void giveBackNfaWorkspace(Nfa.Workspace workspace)
+    {
+        if (workspace != null) {
+            captureWorkspacePool.get().giveBackNfaWorkspace(workspace);
+        }
+    }
+
+    private CaptureWorkspacePool getOrCreateCaptureWorkspacePool()
+    {
+        if (captureSearchAllowance <= 0) {
+            return null;
+        }
+        CaptureWorkspacePool pool = captureWorkspacePool.get();
+        if (pool == null) {
+            CaptureWorkspacePool created = new CaptureWorkspacePool(captureSearchAllowance);
+            pool = captureWorkspacePool.compareAndSet(null, created) ? created : captureWorkspacePool.get();
+        }
+        return pool;
+    }
+
+    CaptureWorkspacePool captureWorkspacePoolForDiagnostics()
+    {
+        return captureWorkspacePool.get();
     }
 
     /// Returns the most slots a capture NFA search tracks in one ordinary pass.

@@ -331,7 +331,8 @@ per call, a fixed-width count that bails on dense candidates allocates the view
 of the rest of the text that it hands to the ordinary engine, and count creates
 a matcher for a pattern without a specialized counting path. Other patterns may
 allocate on each call: a contains of a pattern using `\b` allocates search
-state, though a warm contains of `(?:ab|cd)+e` does not. Position and extraction
+state when the DFA cannot answer it, though a warm contains of `(?:ab|cd)+e`
+does not. Position and extraction
 create a matcher on each call for a pattern without a specialized path.
 Iterating with a reused matcher can avoid these allocations; compare the
 complete operation on your workload.
