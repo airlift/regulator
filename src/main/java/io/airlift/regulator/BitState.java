@@ -35,8 +35,9 @@ final class BitState
     // initialJobCapacity and nextJobCapacity.
     private static final int INITIAL_JOB_CAPACITY = 16;
     private static final long JOB_BYTES = instanceSize(Job.class);
-    // The search, its workspace, and the Slice view of the context that a region search passes.
-    private static final long SEARCH_BYTES = (long) instanceSize(BitStateImpl.class) + instanceSize(Workspace.class) + instanceSize(Slice.class);
+    // The search, its workspace, and the Slice view of the context that a region search passes. A
+    // pooled workspace, the larger, also keeps a group-zero capture array beside the search's.
+    private static final long SEARCH_BYTES = (long) instanceSize(BitStateImpl.class) + instanceSize(PooledWorkspace.class) + sizeOfIntArray(2) + instanceSize(Slice.class);
 
     /// Returns the jobs a search may push for each position of its text.
     ///
@@ -64,7 +65,8 @@ final class BitState
 
     /// Returns the longest text, at most `textMaxSize`, whose search keeps its visited bitmap,
     /// capture slots, job stack, and objects within `allowance` bytes, or -1 when no text fits.
-    /// The job stack counts as [#modelJobStackBytes].
+    /// The job stack counts as [#modelJobStackBytes], and the growth of a kept stack as
+    /// [#keptJobStackBytes].
     static int maxTextLength(Prog prog, int textMaxSize, long allowance)
     {
         // A search tracks at most the program's capture slots, whatever the caller's buffer.
@@ -94,7 +96,17 @@ final class BitState
         if (stackBytes == Long.MAX_VALUE) {
             return Long.MAX_VALUE;
         }
-        return SEARCH_BYTES + sizeOfLongArray((int) visitedWords) + sizeOfIntArray(slotCount) + stackBytes;
+        return SEARCH_BYTES + sizeOfLongArray((int) visitedWords) + sizeOfIntArray(slotCount) + stackBytes + keptJobStackBytes(prog);
+    }
+
+    /// Returns the bytes a search may hold beyond [#modelJobStackBytes] when it outgrows a job
+    /// stack that an earlier search left in its workspace: the kept array stays live beside the
+    /// larger one until the copy finishes. A search grows only a stack shorter than its maximum
+    /// job count, and never past that maximum, so the two arrays hold fewer slots than the
+    /// model's arrays and one more of its first capacity, and no more headers.
+    private static long keptJobStackBytes(Prog prog)
+    {
+        return sizeOfObjectArray(modelJobCapacity(prog.size()));
     }
 
     /// Returns the job stack bytes that the memory model counts for a search over `textLength`
@@ -263,7 +275,10 @@ final class BitState
         int position;
     }
 
-    static final class Workspace
+    /// A matcher's BitState scratch storage. A matcher searches with the capture width it was
+    /// created with, so the workspace keeps the widest capture array a search has used.
+    static sealed class Workspace
+            permits PooledWorkspace
     {
         private static final int INSTANCE_SIZE = instanceSize(Workspace.class);
 
@@ -271,16 +286,24 @@ final class BitState
         private int[] captures;
         private Job[] jobs;
 
-        // Every slot of the job stack holds a job, created with the stack or as it grows.
         long estimatedRetainedSize()
         {
-            Job[] jobs = this.jobs;
-            return INSTANCE_SIZE + sizeOf(visited) + sizeOf(captures) + (jobs == null ? 0 : sizeOf(jobs) + jobs.length * JOB_BYTES);
+            return INSTANCE_SIZE + scratchRetainedSize();
         }
 
+        // Every slot of the job stack holds a job, created with the stack or as it grows.
+        final long scratchRetainedSize()
+        {
+            Job[] jobs = this.jobs;
+            return sizeOf(visited) + sizeOf(captures) + (jobs == null ? 0 : sizeOf(jobs) + jobs.length * JOB_BYTES);
+        }
+
+        // A bitmap too small for the search is dropped before the larger one is allocated, so the
+        // search never holds both.
         private long[] prepareVisited(int wordCount)
         {
             if (visited == null || visited.length < wordCount) {
+                visited = null;
                 visited = new long[wordCount];
             }
             else {
@@ -289,9 +312,10 @@ final class BitState
             return visited;
         }
 
-        private int[] prepareCaptures(int slotCount)
+        int[] prepareCaptures(int slotCount)
         {
             if (captures == null || captures.length < slotCount) {
+                captures = null;
                 captures = new int[slotCount];
             }
             Arrays.fill(captures, 0, slotCount, -1);
@@ -309,6 +333,50 @@ final class BitState
         private void updateJobs(Job[] jobs)
         {
             this.jobs = jobs;
+        }
+    }
+
+    /// The BitState scratch storage of a program's [CaptureWorkspacePool], which searches of any
+    /// capture width borrow. The search tracks every slot of the capture array it gets, so this
+    /// workspace's array holds exactly the search's slots: a narrower search than the last one,
+    /// such as a boolean search after a capture search, does not track and undo slots it does not
+    /// report. Group-zero and boolean searches keep their own two slots. Once both arrays exist,
+    /// alternating boolean or group-zero searches with capture searches of one width, as a
+    /// filtered collection's `find` before `findResult` does, reuses both arrays; a change of
+    /// width allocates a new capture array. A matcher's workspace has no second array, which would
+    /// make every matcher's workspace larger.
+    static final class PooledWorkspace
+            extends Workspace
+    {
+        private static final int INSTANCE_SIZE = instanceSize(PooledWorkspace.class);
+
+        private int[] groupZeroCaptures;
+        private int[] exactCaptures;
+
+        @Override
+        long estimatedRetainedSize()
+        {
+            return INSTANCE_SIZE + scratchRetainedSize() + sizeOf(groupZeroCaptures) + sizeOf(exactCaptures);
+        }
+
+        // An array of another width is dropped before the new one is allocated.
+        @Override
+        @SuppressFBWarnings(value = "SA_FIELD_DOUBLE_ASSIGNMENT", justification = "Clearing the field first lets the old array be collected while the new one is allocated")
+        int[] prepareCaptures(int slotCount)
+        {
+            if (slotCount == 2) {
+                if (groupZeroCaptures == null) {
+                    groupZeroCaptures = new int[2];
+                }
+                Arrays.fill(groupZeroCaptures, -1);
+                return groupZeroCaptures;
+            }
+            if (exactCaptures == null || exactCaptures.length != slotCount) {
+                exactCaptures = null;
+                exactCaptures = new int[slotCount];
+            }
+            Arrays.fill(exactCaptures, -1);
+            return exactCaptures;
         }
     }
 

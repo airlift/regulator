@@ -13,6 +13,7 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
@@ -73,6 +74,38 @@ public class TestBitStateWorkspace
                 groups,
                 workspace)).isFalse();
         assertThat(groups).containsExactly(-1, -1, -1, -1, -1, -1);
+    }
+
+    @Test
+    public void testNarrowSearchTracksOnlyItsSlots()
+            throws ReflectiveOperationException
+    {
+        // A capture search leaves a pooled workspace with group 1's slots. A group-zero search
+        // reusing it does not track them, so it pushes no undo job for each repetition of the group
+        // and keeps the job stack a fresh workspace keeps.
+        Prog program = compileProg("^(a)*a$");
+        Slice input = Slices.utf8Slice("a".repeat(3_000));
+        BitState.Workspace reused = new BitState.PooledWorkspace();
+        assertThat(BitState.search(program, Slices.utf8Slice("aa"), 0, 2, true, Prog.MatchKind.LONGEST_MATCH, new int[4], reused)).isTrue();
+        int[] reusedGroups = new int[2];
+        assertThat(BitState.search(program, input, 0, input.length(), true, Prog.MatchKind.LONGEST_MATCH, reusedGroups, reused)).isTrue();
+
+        BitState.Workspace fresh = new BitState.Workspace();
+        int[] freshGroups = new int[2];
+        assertThat(BitState.search(program, input, 0, input.length(), true, Prog.MatchKind.LONGEST_MATCH, freshGroups, fresh)).isTrue();
+        assertThat(reusedGroups).containsExactly(0, 3_000);
+        assertThat(freshGroups).containsExactly(0, 3_000);
+        assertThat((Object[]) field("jobs").get(reused)).hasSameSizeAs((Object[]) field("jobs").get(fresh));
+
+        // A capture search narrower than the last one also tracks exactly its own slots.
+        Prog twoGroups = compileProg("^(a)*(a)*a$");
+        BitState.Workspace narrowed = new BitState.PooledWorkspace();
+        assertThat(BitState.search(twoGroups, Slices.utf8Slice("aaa"), 0, 3, true, Prog.MatchKind.LONGEST_MATCH, new int[6], narrowed)).isTrue();
+        assertThat((int[]) pooledField("exactCaptures").get(narrowed)).hasSize(6);
+        int[] narrowGroups = new int[4];
+        assertThat(BitState.search(program, Slices.utf8Slice("aaa"), 0, 3, true, Prog.MatchKind.LONGEST_MATCH, narrowGroups, narrowed)).isTrue();
+        assertThat(narrowGroups).containsExactly(0, 3, 1, 2);
+        assertThat((int[]) pooledField("exactCaptures").get(narrowed)).hasSize(4);
     }
 
     @Test
@@ -194,6 +227,31 @@ public class TestBitStateWorkspace
                 groups,
                 workspace)).isTrue();
         assertThat(field("jobs").get(workspace)).isSameAs(grownJobs);
+
+        // A search that outgrows a kept stack holds the kept array beside the larger one until the
+        // copy finishes. Here a pooled workspace, which also keeps a group-zero array, grows the
+        // 1,021 jobs of a 339-byte text to the 1,024 of a 340-byte one, within the model's bytes
+        // for that text.
+        Prog keptProgram = Re2.compile(Slices.utf8Slice("^(a)*(?:a|z{64})$")).forwardProgramForDiagnostics();
+        BitState.Workspace kept = new BitState.PooledWorkspace();
+        assertThat(BitState.search(keptProgram, Slices.utf8Slice("aa"), 0, 2, true, Prog.MatchKind.FULL_MATCH, new int[2], kept)).isTrue();
+        Slice shorter = Slices.utf8Slice("a".repeat(339));
+        assertThat(BitState.search(keptProgram, shorter, 0, shorter.length(), true, Prog.MatchKind.FULL_MATCH, new int[4], kept)).isTrue();
+        Object[] keptJobs = (Object[]) field("jobs").get(kept);
+        assertThat(keptJobs).hasSize(1_021);
+        Slice longer = Slices.utf8Slice("a".repeat(340));
+        assertThat(BitState.search(keptProgram, longer, 0, longer.length(), true, Prog.MatchKind.FULL_MATCH, new int[4], kept)).isTrue();
+        assertThat((Object[]) field("jobs").get(kept)).hasSize(1_024).startsWith(keptJobs);
+        long copying = kept.estimatedRetainedSize() + SizeOf.sizeOfObjectArray(keptJobs.length) + SizeOf.instanceSize(Class.forName("io.airlift.regulator.BitState$BitStateImpl"));
+        assertThat(copying).isLessThanOrEqualTo(BitState.searchBytes(keptProgram, keptProgram.captureSlotCount(), 340));
+    }
+
+    private static Field pooledField(String name)
+            throws ReflectiveOperationException
+    {
+        Field field = BitState.PooledWorkspace.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     private static Field field(String name)
