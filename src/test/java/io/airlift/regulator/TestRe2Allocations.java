@@ -706,7 +706,8 @@ public class TestRe2Allocations
         expected[2] = 2;
         expected[3] = 5;
         assertThat(groups).containsExactly(expected);
-        // The ceiling covers the scratch that the stateless BitState search allocates on each call.
+        // The ceiling covers what each one-shot BitState search allocates beside the workspace it
+        // borrows from the program's pool.
         assertThat(allocatedBytes / 100).isLessThanOrEqualTo(2_048);
 
         // The engines pick their route by the buffer's length, so a buffer past the pattern's groups
@@ -933,11 +934,14 @@ public class TestRe2Allocations
 
         // The same check for a two-slot program at 4,355 bytes, the smallest budget that compiles
         // it: a buffer that holds exactly the declared groups, all removed, took an 8,002-slot
-        // array against a 2,904-byte share.
+        // array against a 2,904-byte share. The search borrows its workspace from the program's
+        // pool, so searching a second compile first does the JVM's one-time setup for the pool.
         long tightForwardMemory = 4_355 - (4_355 / 3);
-        Re2 allRemoved = Re2.compile(Slices.utf8Slice("(a){0}".repeat(4_000) + "^"), Re2.Options.defaults().setMaxMemory(4_355));
+        Slice allRemovedPattern = Slices.utf8Slice("(a){0}".repeat(4_000) + "^");
+        Re2 allRemoved = Re2.compile(allRemovedPattern, Re2.Options.defaults().setMaxMemory(4_355));
         assertThat(allRemoved.forwardProgramForDiagnostics().captureSlotCount()).isEqualTo(2);
         int[] allRemovedGroups = new int[8_002];
+        assertThat(Re2.compile(allRemovedPattern, Re2.Options.defaults().setMaxMemory(4_355)).findInto(Slices.EMPTY_SLICE, new int[8_002])).isTrue();
         allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
         boolean allRemovedFound = allRemoved.findInto(Slices.EMPTY_SLICE, allRemovedGroups);
         allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;

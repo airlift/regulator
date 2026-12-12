@@ -617,17 +617,21 @@ public class TestPositionNfa
     }
 
     /// Runs the boolean searches of `lines`, each of which skipped the DFA before and skips it
-    /// again while the window lasts, checks their answers, and checks that they allocated almost
-    /// nothing on this thread. A position automaton of at most two words of state keeps its state
-    /// in locals, but the submatch engines try BitState first on a line as short as these, and
-    /// BitState allocates its visited bitmap, thousands of bytes, on each search without a
-    /// workspace.
+    /// again while the window lasts, checks their answers, and checks that none ran BitState and
+    /// that they allocated almost nothing on this thread. The submatch engines try BitState first
+    /// on a line as short as these, with a workspace from the program's pool, so the pool starts
+    /// empty and a BitState search would give a workspace back to it. A position automaton of at
+    /// most two words of state keeps its state in locals.
     private static void assertSkippedSearchesAllocateNothing(CompiledPattern pattern, CompiledPattern reference, List<Slice> lines)
     {
         Prog program = pattern.forwardProgramForDiagnostics();
         assertThat(program.positionNfa().usesWorkspace()).isFalse();
         assertThat(program.canBitState()).isTrue();
         assertThat(lines).allSatisfy(line -> assertThat(line.length()).isLessThanOrEqualTo(program.unanchoredBitStateTextMaxSize()));
+        CaptureWorkspacePool pool = program.captureWorkspacePoolForDiagnostics();
+        while (pool != null && pool.pooledBitStateWorkspaceCountForDiagnostics() > 0) {
+            pool.borrowBitStateWorkspace();
+        }
         Dfa.DfaInstance dfa = booleanSearchDfa(pattern);
         int skipsBefore = dfa.booleanSearchSkipsRemaining();
         boolean[] found = new boolean[lines.size()];
@@ -641,6 +645,8 @@ public class TestPositionNfa
         }
         long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
         assertThat(dfa.booleanSearchSkipsRemaining()).isEqualTo(skipsBefore - found.length);
+        CaptureWorkspacePool searchedPool = program.captureWorkspacePoolForDiagnostics();
+        assertThat(searchedPool == null ? 0 : searchedPool.pooledBitStateWorkspaceCountForDiagnostics()).as("BitState workspaces given back").isZero();
         assertThat(allocatedBytes).isLessThan(16L * lines.size());
         for (int index = 0; index < found.length; index++) {
             assertThat(found[index]).as("line %s", index).isEqualTo(reference.findInto(lines.get(index), new int[2]));

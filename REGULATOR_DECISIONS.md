@@ -5209,10 +5209,21 @@ search's objects fit the forward share, the allowance the capture NFA plans
 against. A search's stack starts at sixteen jobs, or at its maximum when that is
 no more than the modeled first capacity, and grows within that count, taking its
 maximum at once near the end, so a deep search can hold its maximum where the
-modeled doubling would have stopped short. A longer input takes the engine it
-would take without BitState. As in the capture NFA, a search tracks only the
-slots through the program's highest surviving CAPTURE, so a trailing group the
-simplifier removes costs it nothing.
+modeled doubling would have stopped short. A search that outgrows a stack an
+earlier search left in its workspace holds the kept array beside the larger one
+until the copy finishes. The kept array is shorter than the search's maximum, so
+the model adds one array of its first capacity for it. A longer input takes the
+engine it would take without BitState. As in the capture NFA, a search tracks
+only the slots through the program's highest surviving CAPTURE, so a trailing
+group the simplifier removes costs it nothing.
+
+The job stack keeps one object per job. In December 2026 a stack packed into an
+int array, three ints a job, made one-shot capture searches up to 1.73x slower
+on Graviton (extract, extractAll, and replace without a scan plan; Java
+`URL_4096` boundaries 1.6x) and up to 1.23x on Intel, likely because each pop
+loads, at a 12-byte stride, ints a paired store has just written, which aarch64
+does not forward. Separate arrays, a stride of four, the top job held in fields,
+and reordered loads were all slower than the objects.
 
 Upstream gives list heads, and so BitState, only to programs of at most 512
 instructions. Regulator gives output list ids to every program with at most
@@ -5256,38 +5267,77 @@ failure. This prevents a later search from observing partially live capture
 threads or queue state.
 
 A search without a matcher, such as a compiled pattern's `find`, `findResult`,
-or `findInto`, borrows an NFA workspace from a pool the pattern's forward
-program keeps, and gives it back when the search returns, as the Rust regex
-crate keeps a pool of caches for each regex. A search takes a workspace by
-clearing its slot and gives it back to an empty slot, so no workspace serves
+or `findInto`, borrows a BitState or NFA workspace from a pool the pattern's
+forward program keeps, and gives it back when the search returns, as the Rust
+regex crate keeps a pool of caches for each regex. A search takes a workspace
+by clearing its slot and gives it back to an empty slot, so no workspace serves
 two searches at once, and neither waits: a search that finds no workspace
 builds one, and one that finds the pool full drops its own. A search that
-throws drops its workspace. The pool has eight slots and keeps at most the
-program's capture allowance, its forward share, in workspaces together, so a
-pattern that no search is using keeps at most the working memory one capture
-search may hold; its `retainedSizeInBytes()` counts them. Only a program
-planned for capture searches keeps a pool, so set programs, such as an
+throws drops its workspace. The pool has eight slots for each engine and keeps
+at most the program's capture allowance, its forward share, in workspaces
+together, so a pattern that no search is using keeps at most the working memory
+one capture search may hold; its `retainedSizeInBytes()` counts them. Only a
+program planned for capture searches keeps a pool, so set programs, such as an
 NFA-only atom search, still allocate their queues for each search.
 
-Decided (Dain, 2026-12-12): searches without a matcher borrow their workspaces
-from the program's pool. Until then they acquired no shared workspace and
-allocated their scratch for each call. A one-shot capture search of a pattern
-whose first-match DFA cannot initialize allocated six program-sized arrays
-every time: about 3.7 MB a search, and 1.4 GB over one pass of the uap-core
-browser tests, for one of uap-core's published user-agent rules compiled in
-Rust syntax, where `\w` is Unicode, a program of 137,973 instructions. The
-benchmark's rule sets spell `\w` as an ASCII class instead.
+The two engines share the pool's byte limit, and the pool never evicts a
+workspace to make room for another. A pooled workspace stays until a search
+takes it, so an idle workspace of one engine can lock the other out: a pattern
+that once searched a short text with BitState and then only long texts with the
+NFA can keep that BitState workspace while every NFA search drops its own and
+allocates again. This needs idle workspaces of one engine that leave no room
+for the other's. Evicting the idle engine's workspace would instead reallocate
+on every search of a workload that alternates the engines, so the pool keeps
+the simpler policy.
+
+Decided (Dain, 2026-12-12): searches without a matcher borrow their BitState
+and NFA workspaces from the program's pool. Until then they acquired no shared
+workspace and allocated their scratch for each call. A one-shot capture search
+of a pattern whose first-match DFA cannot initialize allocated six
+program-sized arrays every time: about 3.7 MB a search, and 1.4 GB over one
+pass of the uap-core browser tests, for one of uap-core's published user-agent
+rules compiled in Rust syntax, where `\w` is Unicode, a program of 137,973
+instructions. The benchmark's rule sets spell `\w` as an ASCII class instead.
+With NFA workspaces pooled, a one-shot BitState capture still allocated its
+visited bitmap, capture slots, and a stack of job objects every call, about
+2.3 KB a search and 59% of a pass's allocation for the simplified uap-core
+browser rules in Rust syntax.
+
+A pooled BitState workspace keeps the largest bitmap and job stack a search has
+grown it to and clears only the words the next search uses, as a matcher's
+does. Both are bounded by the program's BitState text limit, which compilation
+lowers until one search fits the forward share, counting the pooled
+workspace's larger object, its two-slot array, and the kept job stack a search
+may outgrow. So a reused workspace holds at most one search's allowance, and
+the pool keeps it only while the pooled workspaces fit their limit. Its capture
+array holds exactly the slots of the search using it, so a boolean or
+group-zero search after a capture search does not track, and push undo jobs
+for, slots it does not report. Group-zero and boolean searches keep a separate
+array of two slots. Once both arrays exist, alternating them with capture
+searches of one width reuses both; a change of width allocates a new capture
+array. A matcher searches with one capture width, so its workspace keeps the
+widest array instead and has no second one, which would make every matcher's
+workspace larger.
 
 A reused workspace releases storage the next search cannot use before it
 allocates more, so a search holds at most its own working memory, within the
-allowance: it drops its capture tables before building tables for another slot
-count, or before building group-zero queues beside tables wider than one
-pass's slots.
+allowance. A BitState workspace drops a visited bitmap or capture array it
+cannot use before allocating the new one, and an NFA workspace drops its
+capture tables before building tables for another slot count, or before
+building group-zero queues beside tables wider than one pass's slots.
 
-A BitState search without a matcher still allocates its visited bitmap and job
-stack on each call, sized to the text within the text limit. A OnePass capture
-search without a matcher allocates its scratch on each call unless it writes
-into the caller's buffer.
+A reused job stack rarely needs to grow, and when warm-up never grows it, C2
+compiles BitState's search loop with the grow call replaced by a trap and keeps
+far more of the loop's values on the stack. On Graviton that made the uap-core
+OS parse of Java-syntax simplified rules about 2% slower than with fresh stacks
+in most JVMs, while the same rules in RE2 syntax parse 5% faster. Growing a
+reused stack on a fresh stack's schedule, allocating only past its kept length,
+keeps the grow call and removed the slowdown, but it slowed direct BitState
+searches by 3–6% on Graviton and Xeon, so the pool keeps the plain length
+check.
+
+A OnePass capture search without a matcher allocates its scratch on each call
+unless it writes into the caller's buffer.
 
 ## Allocation-Free Matcher Regions
 

@@ -1718,11 +1718,13 @@ work skipped for boolean and group-zero calls is in
   stacks for the others, and drops a cache it cannot put back without waiting
   ([pool.rs][ra-pool]). Regulator: slots taken and filled by compare-and-set,
   and a byte limit, the program's capture allowance, on the workspaces kept.
-- **Where:** `CaptureWorkspacePool`, `Prog.borrowNfaWorkspace`,
-  `Prog.giveBackNfaWorkspace`, `CompiledPattern.runSubmatchEngine`
-- **Applies when:** A capture NFA search without a matcher, such as a compiled
-  pattern's `find`, `findResult`, or `findInto`, of a program planned for
-  capture searches; a set program has no capture plan and keeps no pool
+- **Where:** `CaptureWorkspacePool`, `Prog.borrowBitStateWorkspace`,
+  `Prog.borrowNfaWorkspace`, `BitState.PooledWorkspace`,
+  `CompiledPattern.runSubmatchEngine`
+- **Applies when:** A BitState or capture NFA search without a matcher, such
+  as a compiled pattern's `find`, `findResult`, or `findInto`, of a program
+  planned for capture searches; a set program has no capture plan and keeps no
+  pool
 - **What it does:** The program keeps eight slots of NFA workspaces. A search
   takes one by clearing its slot, or builds one when every slot is empty, and
   gives it back to an empty slot whether or not it matched, so the next search
@@ -1734,7 +1736,20 @@ work skipped for boolean and group-zero calls is in
   in Rust syntax, whose Unicode `\w` gives one rule 137,973 instructions and a
   first-match DFA that cannot initialize, allocated 1.4 GB over a pass of the
   browser tests, about 3.7 MB for each search of that rule; with the pool it
-  allocates 8.4 MB.
+  allocates 8.4 MB. BitState workspaces have eight slots of their own and
+  share the byte limit, two thirds of the pattern's memory budget, and neither
+  engine's workspaces are evicted for the other's. A pooled BitState workspace
+  keeps the bitmap and job stack it grew, and a capture array of exactly the
+  search's width beside a two-slot array for boolean and group-zero searches,
+  so a narrower search tracks no slots it does not report. With only NFA
+  workspaces pooled, BitState made up 59% of a pass's allocation for the
+  simplified browser rules in Rust syntax, about 2.3 KB a search; with both
+  engines pooled, a pass allocates about 2 MB for those rules and about 3 MB for
+  the published ones. Together with the find before
+  capturing a start-anchored candidate
+  ([Prefilter tree walked from the matched atoms](#prefilter-tree-walked-from-the-matched-atoms)),
+  uap-core browser parses take 0.50 to 0.64 of their earlier time on the AWS
+  benchmark hosts.
 
 ## Counting
 

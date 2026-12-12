@@ -78,6 +78,50 @@ public class TestCaptureWorkspacePool
     }
 
     @Test
+    public void testSharedPatternCapturesOnBitStateFromManyThreads()
+            throws Exception
+    {
+        // A word run split in two is not one-pass, so findResult captures on BitState over the span
+        // the DFAs find, with a workspace from the program's pool.
+        Re2 pattern = Re2.compile(Slices.utf8Slice("(\\w+)(\\w*)@(\\w+)"));
+        assertCapturesFromManyThreads(pattern, List.of(
+                Slices.utf8Slice("mail alice@example"),
+                Slices.utf8Slice("x@y and " + "z".repeat(500) + "@w"),
+                Slices.utf8Slice(" ".repeat(1_000) + "bob@host"),
+                Slices.utf8Slice("no at sign " + "word ".repeat(300))));
+        CaptureWorkspacePool pool = pattern.forwardProgramForDiagnostics().captureWorkspacePoolForDiagnostics();
+        assertThat(pool.pooledBitStateWorkspaceCountForDiagnostics()).isPositive();
+        assertThat(pool.pooledNfaWorkspaceCountForDiagnostics()).isZero();
+    }
+
+    @Test
+    public void testEnginesShareThePoolByteLimit()
+    {
+        Prog program = compileProg("(a+)(b)?");
+        Slice input = Slices.utf8Slice("aaab");
+        BitState.PooledWorkspace bitState = new BitState.PooledWorkspace();
+        assertThat(BitState.search(program, input, 0, input.length(), true, Prog.MatchKind.FULL_MATCH, new int[6], bitState)).isTrue();
+        Nfa.Workspace nfa = new Nfa.Workspace();
+        assertThat(Nfa.search(program, input, 0, input.length(), true, Prog.MatchKind.FULL_MATCH, new int[6], nfa)).isTrue();
+
+        // One workspace of each engine fits, but not both.
+        CaptureWorkspacePool pool = new CaptureWorkspacePool(bitState.estimatedRetainedSize() + nfa.estimatedRetainedSize() - 1);
+        long emptySize = pool.estimatedRetainedSize();
+        pool.giveBackBitStateWorkspace(bitState);
+        assertThat(pool.estimatedRetainedSize()).isEqualTo(emptySize + bitState.estimatedRetainedSize());
+        pool.giveBackNfaWorkspace(nfa);
+        assertThat(pool.pooledNfaWorkspaceCountForDiagnostics()).isZero();
+        assertThat(pool.estimatedRetainedSize()).isEqualTo(emptySize + bitState.estimatedRetainedSize());
+
+        // Once a search takes the BitState workspace, the NFA's fits.
+        assertThat(pool.borrowBitStateWorkspace()).isSameAs(bitState);
+        assertThat(pool.estimatedRetainedSize()).isEqualTo(emptySize);
+        pool.giveBackNfaWorkspace(nfa);
+        assertThat(pool.estimatedRetainedSize()).isEqualTo(emptySize + nfa.estimatedRetainedSize());
+        assertThat(pool.borrowNfaWorkspace()).isSameAs(nfa);
+    }
+
+    @Test
     public void testPooledNfaWorkspaceStaysWithinAllowance()
             throws ReflectiveOperationException
     {

@@ -598,8 +598,9 @@ final class Prog
     private final AtomicLongArray failedDfaBudgets = new AtomicLongArray(Dfa.DfaInstance.Kind.values().length);
     // Immutable flattened instruction tables for NFA no-submatch fast path.
     private final AtomicReference<NoSubmatchTables> noSubmatchNfaTables = new AtomicReference<>();
-    // The NFA workspaces searches without a workspace of their own borrow, built by the first
-    // such search of a program with a capture allowance; see getOrCreateCaptureWorkspacePool.
+    // The BitState and NFA workspaces searches without a workspace of their own borrow, built by
+    // the first such search of a program with a capture allowance; see
+    // getOrCreateCaptureWorkspacePool.
     private final AtomicReference<CaptureWorkspacePool> captureWorkspacePool = new AtomicReference<>();
     // Whether the greedy ALT_MATCH words carry their greedy bit, after which the capture engines
     // read the words; see getOrCreateCaptureInstructionWords.
@@ -910,9 +911,9 @@ final class Prog
 
     /// The heap bytes this program retains now, plus the native memory of its live DFA pointer
     /// tables: its instruction words and tables, its OnePass tables, prefix scan, start literal
-    /// search and position automaton, each DFA and NFA table it has built so far, and the NFA
-    /// workspaces its pool holds. Unlike [Compiler#estimatedProgramMemory], which bounds the
-    /// memory a compile may use, this sizes the arrays the program keeps. Each DFA and the pool
+    /// search and position automaton, each DFA and NFA table it has built so far, and the BitState
+    /// and NFA workspaces its pool holds. Unlike [Compiler#estimatedProgramMemory], which bounds
+    /// the memory a compile may use, this sizes the arrays the program keeps. Each DFA and the pool
     /// are read without locking; see [Dfa.DfaInstance#estimatedRetainedSize()] and
     /// [CaptureWorkspacePool#estimatedRetainedSize()].
     long estimatedRetainedSize()
@@ -2886,6 +2887,27 @@ final class Prog
     void setCaptureSearchAllowance(long captureSearchAllowance)
     {
         this.captureSearchAllowance = captureSearchAllowance;
+    }
+
+    /// Returns a BitState workspace for a search that has none of its own, which the search owns
+    /// until it gives it back with [#giveBackBitStateWorkspace]: one an earlier search gave back,
+    /// or a new one. Returns `null` for a program never planned, whose search then allocates its
+    /// own working memory. Concurrent searches share the pool without locking; see
+    /// [CaptureWorkspacePool].
+    BitState.PooledWorkspace borrowBitStateWorkspace()
+    {
+        CaptureWorkspacePool pool = getOrCreateCaptureWorkspacePool();
+        return pool == null ? null : pool.borrowBitStateWorkspace();
+    }
+
+    /// Gives back a workspace [#borrowBitStateWorkspace] returned, after a search that completed.
+    /// A `null` workspace, which an unplanned program's borrow returns and a search with a
+    /// workspace of its own passes, is ignored.
+    void giveBackBitStateWorkspace(BitState.PooledWorkspace workspace)
+    {
+        if (workspace != null) {
+            captureWorkspacePool.get().giveBackBitStateWorkspace(workspace);
+        }
     }
 
     /// Returns an NFA workspace for a search that has none of its own, which the search owns
