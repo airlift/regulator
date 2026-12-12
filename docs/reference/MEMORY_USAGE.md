@@ -13,10 +13,13 @@ covers the compiled program, its lazily built DFA caches, and the specialized
 matchers that compilation plans for it. Parsing is not charged, and a compiled
 pattern does not keep its parse tree. Each capture search in progress may also
 hold working memory beside the budget, and a `RegexpMatcher` keeps that memory
-for later finds (see [Compiled patterns](REGULATOR_API.md#compiled-patterns)).
-SQL `LIKE` patterns have no budget. Simple patterns retain only what they use.
-The budget is a planning budget, not an exact heap limit, and it excludes the
-pattern bytes, caller input, result objects, and output.
+for later finds. A search without a matcher, such as `findResult`, gives its NFA
+working memory back to a pool the pattern keeps, of at most the forward share,
+two thirds of the budget, for the next such search (see
+[Compiled patterns](REGULATOR_API.md#compiled-patterns)). SQL `LIKE` patterns
+have no budget. Simple patterns retain only what they use. The budget is a
+planning budget, not an exact heap limit, and it excludes the pattern bytes,
+caller input, result objects, and output.
 
 The default budgets of comparable engines:
 
@@ -40,18 +43,18 @@ cached, takes a larger budget from `setMaxMemory`.
 
 ## Measuring what a pattern holds
 
-To learn what a pattern holds, read its `retainedSizeInBytes()`: an estimate
-of the heap bytes it retains now, plus the native memory of its live DFA
-pointer tables, its DFA caches included. It changes as searches build DFA
-states and caches reset, and the caches grow within the budget, which
-`maxMemoryBytes()` returns. A pattern shared by many threads counts once; each
-thread's `RegexpMatcher` reports its own working memory from its own
-`retainedSizeInBytes()`, which leaves out the pattern. One exception: the
-match start set a dense all-match operation's matcher holds is charged to the
-pattern's DFA budget and reported by the pattern while the operation runs.
-See
-[Retained memory](REGULATOR_API.md#retained-memory) for what the estimate
-leaves out.
+To learn what a pattern holds, read its `retainedSizeInBytes()`: an estimate of
+the heap bytes it retains now, plus the native memory of its live DFA pointer
+tables, its DFA caches included. It changes as searches build DFA states and
+caches reset, and the caches grow within the budget, which `maxMemoryBytes()`
+returns. A pattern shared by many threads counts once, with the NFA workspaces
+its pool keeps for searches without a matcher; each thread's `RegexpMatcher`
+reports its own working memory from its own `retainedSizeInBytes()`, which
+leaves out the pattern. One exception: the match start set a dense all-match
+operation's matcher holds is charged to the pattern's DFA budget and reported by
+the pattern while the operation runs. See
+[Retained memory](REGULATOR_API.md#retained-memory) for what the estimate leaves
+out.
 
 ## When the budget runs out
 
@@ -94,7 +97,7 @@ is right for all of them.
 
 | Engine | Shared by every thread | Held by each search or thread |
 |---|---|---|
-| Regulator | The program, planned matchers, and one DFA cache for each direction and match kind | Capture-search working memory, which a `RegexpMatcher` keeps between finds, and a dense all-match operation's match start set, which the pattern's budget charges while it is held |
+| Regulator | The program, planned matchers, one DFA cache for each direction and match kind, and a pool of NFA workspaces for searches without a matcher | Capture-search working memory, which a `RegexpMatcher` keeps between finds or an NFA search without one borrows from the pool, and a dense all-match operation's match start set, which the pattern's budget charges while it is held |
 | RE2 | The program, its one-pass table, and one DFA cache for each direction and match kind | NFA and backtracker working memory |
 | Rust `regex` crate | The compiled NFAs and other read-only parts | Lazy DFA caches and every engine's scratch, taken from a pool |
 | JDK `java.util.regex` and PCRE2 | The compiled pattern | A `Matcher`, or a PCRE2 match data block and JIT stack; no lazily built cache |
@@ -124,6 +127,10 @@ reads, both engines finish that search without the DFA. The costs:
   budget by up to one old copy for each search in flight.
 - Regulator's capture searches each take their own allowance from the
   budget, so their working memory, unlike the DFA cache, grows with threads.
+  Searches without a matcher give their NFA working memory back to the
+  pattern's pool of eight workspaces, which keeps at most one allowance of
+  them. When no idle workspace is in the pool, a search allocates its own, as
+  the crate's searches do when they find a pool stack locked.
 
 Measured with `BenchmarkSharedPatternThreads` on 16-vCPU Graviton and Intel
 hosts, against the same pattern compiled once for each thread:

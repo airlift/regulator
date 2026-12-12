@@ -426,13 +426,13 @@ public sealed class TrinoRegexp
     /// Returns an estimate of the heap bytes this pattern retains now, plus the native memory of
     /// its live DFA pointer tables, as Trino's and Airlift's `getRetainedSizeInBytes` estimates:
     /// the pattern bytes, the inputs of its compile, its programs and planned matchers, the DFA
-    /// caches its searches have built so far, and its cached replacement, each counted once however
-    /// many routes share it. It reads the DFAs without locking, while other threads search. Rarely,
-    /// when concurrent growth or resets replace a DFA's tables throughout a read, the read reports
-    /// that DFA's whole state budget in place of what its cache holds: a conservative over-report,
-    /// not a leak. It counts what [Re2#retainedSizeInBytes()] counts and leaves out what that
-    /// leaves out, including the metaspace of a class [Options#setGenerateBytecode(boolean)]
-    /// generates.
+    /// caches its searches have built so far, its cached replacement, each counted once however
+    /// many routes share it, and the NFA workspaces its pool keeps. It reads the DFAs without
+    /// locking, while other threads search. Rarely, when concurrent growth or resets replace a
+    /// DFA's tables throughout a read, the read reports that DFA's whole state budget in place of
+    /// what its cache holds: a conservative over-report, not a leak. It counts what
+    /// [Re2#retainedSizeInBytes()] counts and leaves out what that leaves out, including the
+    /// metaspace of a class [Options#setGenerateBytecode(boolean)] generates.
     public long retainedSizeInBytes()
     {
         long size = RetainedSizeSupport.instanceSize(getClass()) +

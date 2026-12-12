@@ -134,24 +134,26 @@ final class Nfa
 
         byte[] bytes = context.byteArray();
         int submatchCount = (submatch == null) ? 0 : (submatch.length / 2);
-        if (submatchCount == 0) {
-            NoSubmatchNfaImpl nfa = new NoSubmatchNfaImpl(
-                    bytes,
-                    prog,
-                    prog.start(),
-                    textBegin,
-                    textEnd,
-                    ctxBegin,
-                    ctxEnd,
-                    anchored,
-                    longest,
-                    endMatch,
-                    null,
-                    carriageReturnBeforeContext);
-            return nfa.search();
-        }
-
         try {
+            if (submatchCount == 0) {
+                // A boolean search with a workspace keeps its queues in the workspace's group-zero
+                // queues, as searchGroupZero does.
+                NoSubmatchNfaImpl nfa = new NoSubmatchNfaImpl(
+                        bytes,
+                        prog,
+                        prog.start(),
+                        textBegin,
+                        textEnd,
+                        ctxBegin,
+                        ctxEnd,
+                        anchored,
+                        longest,
+                        endMatch,
+                        workspace,
+                        carriageReturnBeforeContext);
+                return nfa.search();
+            }
+
             // Pairs past the program's capture slots belong to groups the simplifier removed, which
             // no instruction writes. The search tracks only the program's slots, and a match
             // reports the other pairs unset.
@@ -575,10 +577,12 @@ final class Nfa
     /// `allowance` bytes, and stores the plan in `prog`. A search that fits keeps the ordinary
     /// single pass. A wider one runs bounded passes; see [#searchInBoundedPasses].
     /// `groupZeroProgram`, when not null, is the other program whose group-zero queues a
-    /// matcher's workspace may cache. Throws [RegexpCompileMemoryLimitException], reporting the
-    /// least allowance with a plan, when no plan fits.
+    /// workspace may cache. The allowance also bounds the retained size of the pooled
+    /// workspaces; see [CaptureWorkspacePool]. Throws [RegexpCompileMemoryLimitException],
+    /// reporting the least allowance with a plan, when no plan fits.
     static void planCaptureSearches(Prog prog, long allowance, Prog groupZeroProgram)
     {
+        prog.setCaptureSearchAllowance(allowance);
         int slotCount = prog.captureSlotCount();
         long threadSlots = threadSlotBytes(prog, slotCount);
         long singlePass = threadSlots + singlePassBytes(prog, groupZeroProgram, false);
@@ -633,11 +637,11 @@ final class Nfa
 
     // The ordinary pass, apart from the threads' slots: thread tables that grow by doubling from
     // INITIAL_THREAD_CAPACITY, with the outgrown tables live during the last copy, and the
-    // workspace's cached group-zero queues for whichever program it last ran. A matcher's
-    // workspace keeps the tables the search started with until the search ends, so once the
-    // tables double twice those are live beside both; they are at most a quarter of the final
-    // length, which a stateless search, holding no starting tables, overcounts. The plan counts
-    // the memory live at a search's peak, not every array the search allocates on the way.
+    // workspace's cached group-zero queues for whichever program it last ran. A reused workspace
+    // keeps the tables the search started with until the search ends, so once the tables double
+    // twice those are live beside both; they are at most a quarter of the final length, which a
+    // search with a new workspace, holding no starting tables, overcounts. The plan counts the
+    // memory live at a search's peak, not every array the search allocates on the way.
     private static long singlePassBytes(Prog prog, Prog groupZeroProgram, boolean rewritesInstructionWords)
     {
         long threads = captureThreadBound(prog);
@@ -1549,6 +1553,9 @@ final class Nfa
                 return;
             }
 
+            // Release the tables this search cannot use before building its own, so the search
+            // never holds both.
+            releaseCaptures();
             int programSize = program.size();
             CaptureThreadQueue firstQueue = new CaptureThreadQueue(programSize);
             CaptureThreadQueue secondQueue = new CaptureThreadQueue(programSize);
@@ -1572,8 +1579,6 @@ final class Nfa
             this.threadNext = threadNext;
             this.threadCaptures = threadCaptures;
             this.match = match;
-            this.threadCount = 0;
-            this.freeList = 0;
         }
 
         /// The queues, stacks, and thread arena this workspace holds now, each live thread with
@@ -1614,6 +1619,12 @@ final class Nfa
                 return;
             }
 
+            // A capture search wider than one pass's slots ran bounded passes, whose plan leaves no
+            // room for group-zero queues beside its tables, so those tables go first.
+            if (this.program != null && captureSlotCount > this.program.singlePassCaptureSlots()) {
+                releaseCaptures();
+            }
+            releaseGroupZero();
             int programSize = program.size();
             NfaThreadQueue firstQueue = new NfaThreadQueue(programSize);
             NfaThreadQueue secondQueue = new NfaThreadQueue(programSize);
@@ -1623,7 +1634,6 @@ final class Nfa
             firstGroupZeroQueue = firstQueue;
             secondGroupZeroQueue = secondQueue;
             groupZeroAddInstructionIdStack = addInstructionIdStack;
-            groupZeroWorkspaceReuseCount = 0;
         }
 
         int groupZeroWorkspaceReuseCountForDiagnostics()
@@ -1655,7 +1665,7 @@ final class Nfa
             return passInstructionWords;
         }
 
-        private void invalidate()
+        private void releaseCaptures()
         {
             program = null;
             captureSlotCount = 0;
@@ -1669,6 +1679,11 @@ final class Nfa
             match = null;
             threadCount = 0;
             freeList = 0;
+        }
+
+        private void invalidate()
+        {
+            releaseCaptures();
             releaseGroupZero();
             passInstructionWords = null;
         }
