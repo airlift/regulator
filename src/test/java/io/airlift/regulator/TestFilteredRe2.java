@@ -393,6 +393,27 @@ public class TestFilteredRe2
         assertOneCallMatches(filtered, Slices.wrappedBuffer(new byte[] {(byte) 0xDE, (byte) 0xAD, 'q', (byte) 0xBE, (byte) 0xEF}));
     }
 
+    @Test
+    public void testFirstMatchChecksAnchoredCandidatesBeforeCapturing()
+    {
+        // Start-anchored rules with groups, as uap-core writes them, capture without the DFA, so
+        // each runs a boolean find first. The first passes the atom filter but does not match, so
+        // only the second captures, and the later unanchored rule is never searched.
+        List<String> calls = new ArrayList<>();
+        FilteredPatterns<Re2> anchoredFirst = recordingCollection(calls, "^.*?Googlebot/(\\d+)", "^.*?Firefox/(\\d+)", "Firefox/(\\d+)");
+        FilteredRe2.PatternMatch first = anchoredFirst.firstMatchResult(utf8("Mozilla/5.0 Googlebot/x Firefox/42"), FilteredRe2.PatternMatch::new);
+        assertThat(first.patternId()).isOne();
+        assertThat(groupOffsets(first.result())).containsExactly(0, 34, 32, 34);
+        assertThat(calls).containsExactly("find 0", "find 1", "findResult 1");
+
+        // An unanchored candidate, whose capture search starts on the DFA, only captures.
+        calls.clear();
+        FilteredPatterns<Re2> unanchoredFirst = recordingCollection(calls, "Googlebot/(\\d+)", "^.*?Firefox/(\\d+)");
+        first = unanchoredFirst.firstMatchResult(utf8("Mozilla/5.0 Googlebot/x Firefox/42"), FilteredRe2.PatternMatch::new);
+        assertThat(first.patternId()).isOne();
+        assertThat(calls).containsExactly("findResult 0", "find 1", "findResult 1");
+    }
+
     // RE2 can name a surrogate in a literal or a class, which has no canonical fold, so it gives no
     // atom and places no constraint on the prefilter; the runs beside it still give atoms.
     @Test
@@ -1308,6 +1329,55 @@ public class TestFilteredRe2
     private static Slice encode(String value, boolean latin1)
     {
         return latin1 ? Slices.wrappedBuffer(value.getBytes(StandardCharsets.ISO_8859_1)) : utf8(value);
+    }
+
+    // A UTF-8 RE2 collection whose verifier records each search it runs, with the pattern's ID.
+    private static FilteredPatterns<Re2> recordingCollection(List<String> calls, String... patterns)
+    {
+        FilteredPatterns.Verifier<Re2> verifier = FilteredPatterns.compiledPatternVerifier(Re2::byteFrequencies);
+        List<Re2> compiled = new ArrayList<>();
+        FilteredPatterns.Builder<Re2> builder = new FilteredPatterns.Builder<>("FilteredRe2", new FilteredPatterns.Verifier<>()
+        {
+            @Override
+            public boolean find(Re2 pattern, Slice text)
+            {
+                calls.add("find " + compiled.indexOf(pattern));
+                return verifier.find(pattern, text);
+            }
+
+            @Override
+            public MatchResult findResult(Re2 pattern, Slice text)
+            {
+                calls.add("findResult " + compiled.indexOf(pattern));
+                return verifier.findResult(pattern, text);
+            }
+
+            @Override
+            public boolean findResultSkipsDfa(Re2 pattern)
+            {
+                return verifier.findResultSkipsDfa(pattern);
+            }
+
+            @Override
+            public long retainedSizeInBytes(Re2 pattern)
+            {
+                return verifier.retainedSizeInBytes(pattern);
+            }
+
+            @Override
+            public ByteFrequencies byteFrequencies(Re2 pattern)
+            {
+                return verifier.byteFrequencies(pattern);
+            }
+        }, 3);
+        for (String pattern : patterns) {
+            Slice source = utf8(pattern);
+            Re2 re2 = Re2.compile(source);
+            compiled.add(re2);
+            ParseResult parsed = RegexpParser.parse(source, Re2.Options.defaults().parseFlags());
+            builder.add(re2, Prefilter.fromParsed(parsed, Compiler.Dialect.RE2, AtomCanonicalization.RE2_UTF8, Re2.Options.DEFAULT_MAX_MEMORY));
+        }
+        return builder.build(AtomCanonicalization.RE2_UTF8);
     }
 
     private static FilteredRe2 buildFiltered(int minimumAtomLength, Re2.Options options, String... patterns)

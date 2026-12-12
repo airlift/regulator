@@ -43,10 +43,10 @@ import static io.airlift.regulator.TestingUapCoreParsers.parseAll;
 
 /// The uap-core rules parsed through the Trino regex language, as [TestingUapCoreParsers]
 /// describes, in two systems: a [FilteredTrinoRegexp] of each section, and a first-match loop
-/// over each rule compiled as a [TrinoRegexp], a control that shows what the prefilter saves. Its
-/// comparator is a Joni first-match loop, run outside Maven over the same rules and texts, which
-/// its verifier checks against these systems' parses. Every system reads `ruleSet`, the rules as
-/// written or simplified.
+/// over each rule compiled as a [TrinoRegexp], a direct-capture baseline that shows what the
+/// filtered collection saves. Its comparator is a Joni first-match loop, run outside Maven over
+/// the same rules and texts, which its verifier checks against these systems' parses. Every
+/// system reads `ruleSet`, the rules as written or simplified.
 ///
 /// Each system has five rows. `browserParse`, `osParse`, and `osParseUa` make one pass over
 /// uap-core's browser test user agents with the browser rules, its OS test user agents with the

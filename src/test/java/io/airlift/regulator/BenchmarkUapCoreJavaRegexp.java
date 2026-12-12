@@ -44,9 +44,10 @@ import static io.airlift.regulator.TestingUapCoreParsers.parseAll;
 
 /// The uap-core rules parsed through the Java regex language, as [TestingUapCoreParsers]
 /// describes, in three systems: a [FilteredJavaRegexp] of each section; a first-match loop over
-/// each rule compiled as a [JavaRegexp], a control that shows what the prefilter saves; and the
-/// same loop over JDK [java.util.regex.Pattern]s, the way uap-java runs the rules. The JDK has no
-/// prefilter. Every system reads `ruleSet`, the rules as written or simplified.
+/// each rule compiled as a [JavaRegexp], a direct-capture baseline that shows what the filtered
+/// collection saves; and the same loop over JDK [java.util.regex.Pattern]s, the way uap-java runs
+/// the rules. The JDK has no prefilter. Every system reads `ruleSet`, the rules as written or
+/// simplified.
 ///
 /// Each system has five rows. `browserParse`, `osParse`, and `osParseUa` make one pass over
 /// uap-core's browser test user agents with the browser rules, its OS test user agents with the

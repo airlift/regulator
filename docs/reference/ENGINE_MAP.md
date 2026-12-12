@@ -625,9 +625,15 @@ up from the matched atoms
 ([Prefilter tree walked from the matched atoms](OPTIMIZATION_CATALOG.md#prefilter-tree-walked-from-the-matched-atoms)).
 The walk's scratch follows the entries the matched atoms reach, and its result
 follows the candidates it returns. Each candidate pattern, in ascending ID
-order, then runs its own compiled pattern's `find`, or `findResult` for
-`firstMatchResult`, with its language's matching rules; a Trino pattern runs
-`contains`, or the first find of a matcher retaining every group.
+order, then runs its own compiled pattern's `find` with its language's matching
+rules, or `findResult` for `firstMatchResult`; a Trino pattern runs `contains`,
+or the first find of a matcher retaining every group. For a candidate with
+capturing groups that qualifies for an anchored capture search
+(`FilteredPatterns.Verifier.findResultSkipsDfa`), `firstMatchResult` first runs
+`find` (`contains` in Trino). A miss rules the candidate out; a match runs a
+second search for the captures, which can skip the DFA when the text fits
+OnePass or BitState. That `find` takes the pattern's boolean route, which is
+usually the DFA, so it backtracks only where that route does.
 
 ## The ordinary engine
 
