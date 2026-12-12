@@ -176,6 +176,15 @@ public class TestFilteredRe2
         byte[] invalid = {'A', (byte) 0x80, 'Z', (byte) 0xC3, '(', (byte) 0xCE, (byte) 0x94, (byte) 0xF0, (byte) 0x9F, '!', (byte) 0xFF};
         byte[] canonicalInvalid = {'a', (byte) 0x80, 'z', (byte) 0xC3, '(', (byte) 0xCE, (byte) 0xB4, (byte) 0xF0, (byte) 0x9F, '!', (byte) 0xFF};
         assertThat(filteredRe2.canonicalizeText(Slices.wrappedBuffer(invalid))).isEqualTo(Slices.wrappedBuffer(canonicalInvalid));
+
+        // Slices cut from the middle of a larger buffer fold from their own start, in ASCII UTF-8
+        // and in Latin-1, which lowercases only ASCII letters.
+        assertThat(filteredRe2.canonicalizeText(utf8("XYabCDz").slice(2, 3))).isEqualTo(utf8("abc"));
+        builder = FilteredRe2.builder();
+        builder.add(Slices.wrappedBuffer(new byte[] {'a', 'b', 'c'}), Re2.Options.latin1());
+        FilteredRe2 latin1 = builder.build();
+        Slice latin1Text = Slices.wrappedBuffer(new byte[] {'X', 'A', (byte) 0xC9, 'z', 'Q'}, 1, 3);
+        assertThat(latin1.canonicalizeText(latin1Text)).isEqualTo(Slices.wrappedBuffer(new byte[] {'a', (byte) 0xC9, 'z'}));
     }
 
     @Test
