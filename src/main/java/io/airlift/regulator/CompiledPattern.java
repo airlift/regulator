@@ -1699,10 +1699,11 @@ abstract sealed class CompiledPattern
     /// its live DFA pointer tables, as Trino's and Airlift's `getRetainedSizeInBytes` estimates:
     /// the pattern bytes, the inputs of its compile, its programs and planned matchers, the DFA
     /// caches its searches have built so far, each counted once however many routes share it, and
-    /// the NFA workspaces its pool keeps. It reads the DFAs without locking, while other threads
-    /// search; [#maxMemoryBytes()] bounds what the caches can grow to. Rarely, when concurrent
-    /// growth or resets replace a DFA's tables throughout a read, the read reports that DFA's whole
-    /// state budget in place of what its cache holds: a conservative over-report, not a leak.
+    /// the BitState and NFA workspaces its pool keeps. It reads the DFAs without locking, while
+    /// other threads search; [#maxMemoryBytes()] bounds what the caches can grow to. Rarely, when
+    /// concurrent growth or resets replace a DFA's tables throughout a read, the read reports that
+    /// DFA's whole state budget in place of what its cache holds: a conservative over-report, not a
+    /// leak.
     ///
     /// The estimate leaves out static tables every pattern shares, such as the Unicode data; the
     /// matchers a caller creates, which report their own size, except for the match start set an
@@ -5538,7 +5539,9 @@ abstract sealed class CompiledPattern
         // searches the rest of the text, so it keeps upstream's smaller window.
         int bitStateMaxSize = submatchAnchored ? prog.anchoredBitStateTextMaxSize() : prog.unanchoredBitStateTextMaxSize();
         if (canBitState && end - start <= bitStateMaxSize) {
-            return BitState.search(
+            BitState.Workspace ownWorkspace = bitStateWorkspace(workspaces);
+            BitState.PooledWorkspace borrowedWorkspace = ownWorkspace == null ? prog.borrowBitStateWorkspace() : null;
+            boolean matched = BitState.search(
                     prog,
                     context,
                     start,
@@ -5546,7 +5549,9 @@ abstract sealed class CompiledPattern
                     submatchAnchored,
                     matchKind,
                     groupOffsets,
-                    bitStateWorkspace(workspaces));
+                    ownWorkspace != null ? ownWorkspace : borrowedWorkspace);
+            prog.giveBackBitStateWorkspace(borrowedWorkspace);
+            return matched;
         }
         boolean groupZeroOnly = groupOffsets == null || groupOffsets.length == 2;
         if (groupZeroOnly && prog.positionNfa() != null) {
@@ -5636,7 +5641,10 @@ abstract sealed class CompiledPattern
         int bitStateMaxSize = anchored ? prog.anchoredBitStateTextMaxSize() : prog.unanchoredBitStateTextMaxSize();
         if (prog.canBitState() && windowEnd - windowStart <= bitStateMaxSize &&
                 prog.listCount() * (windowEnd - windowStart + 1L) <= POSITION_NFA_WINDOW_BIT_STATE_MAXIMUM_BYTES * Byte.SIZE) {
-            matched = BitState.search(prog, context, windowStart, windowEnd, anchored, matchKind, groupOffsets, bitStateWorkspace(workspaces));
+            BitState.Workspace ownWorkspace = bitStateWorkspace(workspaces);
+            BitState.PooledWorkspace borrowedWorkspace = ownWorkspace == null ? prog.borrowBitStateWorkspace() : null;
+            matched = BitState.search(prog, context, windowStart, windowEnd, anchored, matchKind, groupOffsets, ownWorkspace != null ? ownWorkspace : borrowedWorkspace);
+            prog.giveBackBitStateWorkspace(borrowedWorkspace);
         }
         else {
             Nfa.Workspace ownWorkspace = nfaWorkspace(workspaces);

@@ -124,13 +124,13 @@ once, beside what the compiled pattern retains, plus a copy of at most 64
 capture slots when a caller buffer is longer than the pattern's groups. A
 `RegexpMatcher` keeps the workspace of each capture engine it has used, so one
 that has run both BitState and the NFA can retain up to about twice that share.
-A search without a matcher, such as `find` or `findResult`, borrows its NFA
-workspace from a pool the pattern keeps and gives it back afterward; the pool
-keeps at most eight workspaces, of at most that share together, and the
-pattern's `retainedSizeInBytes()` counts them. The budget does not include the
-compiled pattern's copy of its pattern bytes, caller-owned input, result
-objects, matcher capture buffers, replacement output, or collections returned
-by aggregate APIs.
+A search without a matcher, such as `find` or `findResult`, borrows its BitState
+or NFA workspace from a pool the pattern keeps and gives it back afterward; the
+pool keeps at most eight workspaces for each engine, of at most that share
+together, and the pattern's `retainedSizeInBytes()` counts them. The budget does
+not include the compiled pattern's copy of its pattern bytes, caller-owned
+input, result objects, matcher capture buffers, replacement output, or
+collections returned by aggregate APIs.
 
 Invalid syntax throws `RegexpParseException`. Compilation resource failures
 throw `RegexpCompileException`; `RegexpCompileMemoryLimitException` identifies a
@@ -180,15 +180,15 @@ on the Java heap without a warning or initialization failure.
 native memory of its live DFA pointer tables, as Trino's and Airlift's
 `getRetainedSizeInBytes` do; a DFA's pointer table is native only when native
 access is enabled. Every compiled pattern, `TrinoRegexp`, `Re2Set`, filtered
-collection, and `TrinoLikePattern` provides it. It counts the pattern bytes,
-the inputs of the compile, the programs and planned matchers, the DFA caches
-searches have built so far, each counted once however many routes share it,
-and, for a compiled pattern, the NFA workspaces its pool keeps for searches
-without a matcher, at most the forward share beside the budget. It reads the
-caches and the pool without a lock while other threads search, and the caches
-grow within the budget. Rarely, when concurrent growth or resets replace a DFA's
-tables throughout a read, the read reports that DFA's whole state budget in place
-of what its cache holds: a conservative over-report, not a leak.
+collection, and `TrinoLikePattern` provides it. It counts the pattern bytes, the
+inputs of the compile, the programs and planned matchers, the DFA caches
+searches have built so far, each counted once however many routes share it, and,
+for a compiled pattern, the BitState and NFA workspaces its pool keeps for
+searches without a matcher, at most the forward share beside the budget. It
+reads the caches and the pool without a lock while other threads search, and the
+caches grow within the budget. Rarely, when concurrent growth or resets replace
+a DFA's tables throughout a read, the read reports that DFA's whole state budget
+in place of what its cache holds: a conservative over-report, not a leak.
 
 `maxMemoryBytes()` returns that budget: the value passed to `setMaxMemory`, or
 the default, and the `maxMemoryBytes()` a `RegexpCompileMemoryLimitException` or

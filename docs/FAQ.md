@@ -148,9 +148,9 @@ are shared too: threads warming a cold cache take turns, and a thread whose text
 keeps resetting the cache slows every other thread on that pattern.
 Capture-search working memory belongs to each search in progress: a
 `RegexpMatcher` keeps it between finds, and a search without a matcher borrows
-it from the NFA workspaces the pattern's pool keeps and gives it back, so that
-memory grows with the searches running at once. The Rust crate makes the
-opposite choice and gives each search its own cache.
+it from the BitState and NFA workspaces the pattern's pool keeps and gives it
+back, so that memory grows with the searches running at once. The Rust crate
+makes the opposite choice and gives each search its own cache.
 [How threads share a pattern's memory](reference/MEMORY_USAGE.md#how-threads-share-a-patterns-memory)
 compares the designs and gives measurements.
 
@@ -173,10 +173,10 @@ and Rust byte mode's byte escapes are supported. See
 
 Compiled patterns are immutable and safe to share across threads; they do not
 need to be closed. Matchers such as `RegexpMatcher` hold mutable state and
-reusable workspaces, so give each thread its own. Lazily built DFA caches
-belong to the compiled pattern, as do the NFA workspaces its pool keeps for
-searches without a matcher; searches read the caches and borrow from the pool
-without a lock. See
+reusable workspaces, so give each thread its own. Lazily built DFA caches belong
+to the compiled pattern, as do the BitState and NFA workspaces its pool keeps
+for searches without a matcher; searches read the caches and borrow from the
+pool without a lock. See
 [Compiled patterns](reference/REGULATOR_API.md#compiled-patterns) and
 [Shared DFA Concurrency](../REGULATOR_DECISIONS.md#shared-dfa-concurrency).
 
