@@ -5292,10 +5292,15 @@ atom list. Callers scan `canonicalizeText(input)` and pass primitive atom IDs
 from the external scanner; mixed UTF-8 and Latin-1 patterns are rejected by the
 builder. Upstream's `FilteredRE2` leaves the atom search to its caller by
 design. A filtered collection also builds one, an `Re2Set` of the quoted atoms,
-so `matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call
-and the first match is found once. An atom search whose many-match DFA exceeds
-its budget keeps its program alone, within the same budget, searched with the
-NFA, which finds the same atoms. Its work at each text byte grows with the atom
+so `matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call.
+For a candidate with capturing groups that qualifies for an anchored capture
+search, `firstMatchResult` first runs the pattern's boolean `find`. A miss rules
+the candidate out; a match runs a second search for the captures, which can skip
+the DFA when the text fits OnePass or BitState. That `find` usually runs on the
+DFA, but it backtracks itself where the DFA cannot answer, such as for an
+assertion the DFA does not support or a DFA out of memory. An atom search whose
+many-match DFA exceeds its budget keeps its program alone, within the same
+budget, searched with the NFA, which finds the same atoms. Its work at each text byte grows with the atom
 count, and each search allocates working memory sized to the atom program, where
 the DFA takes one cached step per byte. An atom search whose program alone
 exceeds the budget is left out, so the collection still builds as it did before

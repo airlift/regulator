@@ -45,8 +45,9 @@ import static io.airlift.regulator.TestingUapCoreResult.MAX_GROUP;
 /// A parse writes its result into [TestingUapCoreResult] storage that one thread reuses for every
 /// parse, as the native and Joni comparators do, and a pass folds each result from there. A
 /// filtered collection finds the winner with one `firstMatchResult` call, its atom search
-/// selecting the candidate rules; a loop tries every rule in turn, each rule doing what a filtered
-/// collection does with a candidate.
+/// selecting the candidate rules; a loop is a direct-capture baseline, running every rule's
+/// capture search in turn without the prefilter or the collection's find before capturing a
+/// start-anchored candidate.
 public final class TestingUapCoreParsers
 {
     private TestingUapCoreParsers() {}
@@ -415,7 +416,8 @@ public final class TestingUapCoreParsers
     }
 
     /// A section's rules each compiled as a [JavaRegexp] with default options and tried in turn
-    /// with [JavaRegexp#findResult(Slice)], the call [FilteredJavaRegexp] makes on a candidate.
+    /// with [JavaRegexp#findResult(Slice)], the capture search [FilteredJavaRegexp] runs on a
+    /// candidate.
     static final class JavaRegexpLoopParser
             implements SectionParser<Slice>
     {
@@ -451,8 +453,8 @@ public final class TestingUapCoreParsers
     }
 
     /// A section's rules each compiled as a [TrinoRegexp] with default options and tried in turn
-    /// with the first find of a new matcher retaining every group, as [FilteredTrinoRegexp] verifies
-    /// a candidate.
+    /// with the first find of a new matcher retaining every group, the capture search
+    /// [FilteredTrinoRegexp] runs on a candidate.
     static final class TrinoRegexpLoopParser
             implements SectionParser<Slice>
     {

@@ -75,6 +75,15 @@ public final class FilteredTrinoRegexp
             return new MatchResult(text, groups, pattern.namedCapturingGroups());
         }
 
+        // A matcher retaining groups beyond group zero runs its engine's find, which takes the
+        // anchored submatch route where the engine has it. The group check comes first because a
+        // literal-alternation or literal-set pattern, which has no groups, has no engine.
+        @Override
+        public boolean findResultSkipsDfa(TrinoRegexp pattern)
+        {
+            return pattern.capturingGroupCount() > 0 && pattern.re2().hasAnchoredSubmatchRoute();
+        }
+
         @Override
         public long retainedSizeInBytes(TrinoRegexp pattern)
         {
@@ -200,9 +209,12 @@ public final class FilteredTrinoRegexp
     /// pattern matches, searching the atoms itself.
     ///
     /// The atom search reads a [canonical copy][#canonicalizeText(Slice)] of `text`, and the
-    /// candidates the prefilter accepts are searched in `text` itself, each once; the first match a
-    /// [TrinoRegexp#matcher(Slice)] of the winner finds, with every capturing group, is the
-    /// returned match.
+    /// candidates the prefilter accepts are searched in `text` itself with a
+    /// [TrinoRegexp#matcher(Slice)], and the first match, with every capturing group, is
+    /// returned. For a candidate with capturing groups that qualifies for an anchored capture
+    /// search, this first runs [TrinoRegexp#contains(Slice)]. A miss rules the candidate out; a
+    /// match runs a second search for the captures, which can skip the DFA when the text fits
+    /// OnePass or BitState.
     ///
     /// @throws IllegalStateException if even the atom search's program exceeded its budget or the
     ///         compiler's instruction limit, so the collection has none

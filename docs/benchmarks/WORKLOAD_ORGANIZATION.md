@@ -200,8 +200,10 @@ loop over the rules.
   compiles it, as Trino runs a regexp.
 
 Java and Trino regex also measure a Regulator first-match loop over the same
-rules, a control that shows what the prefilter saves; it compares with the same
-comparator measurement. Each comparator's parse of every text must equal
+rules, a direct-capture baseline that shows what the filtered collection saves:
+each rule runs its capture search in turn, without the prefilter or the
+collection's find before capturing a start-anchored candidate. It compares with
+the same comparator measurement. Each comparator's parse of every text must equal
 Regulator's byte for byte before its own timings are collected, and the gate
 tests check Regulator's parses against uap-core's expected fields.
 

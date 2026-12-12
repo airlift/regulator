@@ -166,8 +166,11 @@ public final class FilteredRustRegexp
     /// pattern matches, searching the atoms itself.
     ///
     /// The atom search reads a [canonical copy][#canonicalizeText(Slice)] of `text`, and the
-    /// candidates the prefilter accepts are searched in `text` itself, each once; the winner's
-    /// [RustRegexp#findResult(Slice)] is the returned match.
+    /// candidates the prefilter accepts are searched in `text` itself with
+    /// [RustRegexp#findResult(Slice)], and the first match is returned. For a candidate with capturing
+    /// groups that qualifies for an anchored capture search, this first runs [RustRegexp#find(Slice)].
+    /// A miss rules the candidate out; a match runs a second search for the captures, which can
+    /// skip the DFA when the text fits OnePass or BitState.
     ///
     /// @throws IllegalStateException if even the atom search's program exceeded its budget or the
     ///         compiler's instruction limit, so the collection has none

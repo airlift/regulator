@@ -49,8 +49,14 @@ final class FilteredPatterns<P>
         /// Returns whether `pattern` matches anywhere in `text`.
         boolean find(P pattern, Slice text);
 
-        /// Returns the first match of `pattern` in `text`, or `null` when it does not match.
+        /// Returns the first match of `pattern` in `text`, or `null` when it does not match, which
+        /// is exactly when [#find] returns false.
         MatchResult findResult(P pattern, Slice text);
+
+        /// Returns whether [#findResult] of `pattern` can skip the DFA and extract captures with
+        /// OnePass or BitState from the text start, so that a text it does not match can cost it
+        /// more than [#find], which the DFA usually answers.
+        boolean findResultSkipsDfa(P pattern);
 
         /// Returns the retained size of `pattern`, including its byte distribution.
         long retainedSizeInBytes(P pattern);
@@ -141,6 +147,12 @@ final class FilteredPatterns<P>
             public MatchResult findResult(P pattern, Slice text)
             {
                 return pattern.findResult(text);
+            }
+
+            @Override
+            public boolean findResultSkipsDfa(P pattern)
+            {
+                return pattern.capturingGroupCount() > 0 && pattern.hasAnchoredSubmatchRoute();
             }
 
             @Override
@@ -265,11 +277,17 @@ final class FilteredPatterns<P>
 
     /// Returns the first pattern in ID order that matches `text`, with its match, as `factory`
     /// creates it, or `null` when no pattern matches, searching the atoms itself. Each candidate
-    /// is searched once, and the winner's [Verifier#findResult] is the match.
+    /// runs [Verifier#findResult]. A candidate whose capture search can skip the DFA, as
+    /// [Verifier#findResultSkipsDfa] reports, runs [Verifier#find] first: a miss rules the
+    /// candidate out, and a match runs the capture search.
     <M> M firstMatchResult(Slice text, PatternMatchFactory<M> factory)
     {
         for (int patternId : potentialPatternIds(matchedAtomIds(text))) {
-            MatchResult result = verifier.findResult(patterns.get(patternId), text);
+            P pattern = patterns.get(patternId);
+            if (verifier.findResultSkipsDfa(pattern) && !verifier.find(pattern, text)) {
+                continue;
+            }
+            MatchResult result = verifier.findResult(pattern, text);
             if (result != null) {
                 return factory.create(patternId, result);
             }

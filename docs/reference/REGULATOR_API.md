@@ -810,10 +810,13 @@ or the NFA tables of an atom search without its DFA. `matchingPatternIds(input)`
 and `firstMatchResult(input)` canonicalize a copy of the input, run the atom
 search on it, and verify the candidates. `matchingPatternIds` returns every
 matching pattern's ID, ascending. `firstMatchResult` searches candidates in ID
-order, each once, and returns the first pattern that matches with its
-`MatchResult`, or `null`. Like `Re2Set`'s operations, neither fails because
-the atom-search budget runs out once the collection has built its atom search,
-with its DFA or without. That budget does not cover the canonical copy of the
+order and returns the first pattern that matches with its `MatchResult`, or
+`null`. For a candidate with capturing groups that qualifies for an anchored
+capture search, `firstMatchResult` first runs `find` (`contains` in Trino). A
+miss rules the candidate out; a match runs a second search for the captures,
+which can skip the DFA when the text fits OnePass or BitState. Like `Re2Set`'s
+operations, neither fails because the atom-search budget runs out once the
+collection has built its atom search, with its DFA or without. That budget does not cover the canonical copy of the
 input, which a collection with atoms makes on every call, so the copy must fit
 in the heap and in one Java array; a collection without atoms makes no copy.
 

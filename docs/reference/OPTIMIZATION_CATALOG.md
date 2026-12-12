@@ -311,12 +311,25 @@ answer, or reject the input before any engine runs.
   Regulator: repeated children merged and an operator with one distinct child
   replaced by that child, the tree packed into flat arrays at build, and
   per-call scratch sized to the part of the tree a call visits ([#291]); base
-  RE2 [O-RE2-018].
+  RE2 [O-RE2-018]. The find before a first match's capture search is Adapted
+  from RE2's `FilteredRE2::FirstMatch`, which tests each candidate with a
+  boolean `PartialMatch` and leaves captures to its caller
+  ([filtered_re2.cc][re2-filtered-first-match]), as the `regex-filtered`
+  crate's `Regexes::matching` does with `is_match`
+  ([lib.rs][regex-filtered-matching]) and the regex crate recommends for
+  `RegexSet` ([string.rs][regex-set-captures]); Hyperscan reports no captures,
+  and no other source was found. Regulator: the find runs only for a candidate
+  whose capture search can skip the DFA, so a candidate on any other route,
+  even the winner, runs one search.
 - **Where:** `PrefilterTree.regexpMatches`, `PrefilterTree.Builder.build`,
-  `PrefilterTree.EntrySet`, `PrefilterTree.AndCounts`
+  `PrefilterTree.EntrySet`, `PrefilterTree.AndCounts`,
+  `FilteredPatterns.firstMatchResult`,
+  `FilteredPatterns.Verifier.findResultSkipsDfa`
 - **Applies when:** Every filtered collection's candidate selection with at
   least one matched atom; a collection whose prefilters are all single atoms
-  skips the AND and OR walk and collects the matched atoms' patterns directly
+  skips the AND and OR walk and collects the matched atoms' patterns directly.
+  The find before capturing applies to a `firstMatchResult` candidate with
+  capturing groups that qualifies for an anchored capture search
 - **What it does:** The build numbers atoms, ORs, and ANDs in three ranges and
   packs each entry's parents and patterns into flat arrays, merging repeated
   children and replacing an operator with one distinct child by that child. A
@@ -334,7 +347,12 @@ answer, or reject the input before any engine runs.
   `BenchmarkPatternCollections.firstMatchingPatternId` with 128 patterns and a
   `sourceLength` of 1024 takes 0.69 and 0.81. A browser call allocates about
   430 bytes, down from 35,777, and the browser rules' tree retains 14,496
-  bytes, down from 543,608 ([#292]).
+  bytes, down from 543,608 ([#292]). `firstMatchResult` then searches the
+  candidates in ID order. A candidate whose capture search can skip the DFA,
+  running OnePass or BitState from the text start, runs its boolean `find`
+  first, which the DFA usually answers, so a candidate that does not match
+  runs no capture search. A pass over the browser tests skips 281 of its 3,246
+  capture searches, at the cost of a second search for 566 winners.
 
 ## Literal and prefix search
 
@@ -2958,6 +2976,7 @@ change is described.
 [re2-compile]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/compile.cc
 [re2-dfa]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/dfa.cc
 [re2-dfa-2019]: https://github.com/google/re2/blob/2019-12-01/re2/dfa.cc#L1287-L1293
+[re2-filtered-first-match]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/filtered_re2.cc#L98-L110
 [re2-nfa]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/nfa.cc
 [re2-onepass]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/onepass.cc
 [re2-parse]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/parse.cc
@@ -2967,6 +2986,8 @@ change is described.
 [re2-re2]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/re2.cc
 [re2-set]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/set.cc
 [re2-simplify]: https://github.com/google/re2/blob/972a15cedd008d846f1a39b2e88ce48d7f166cbd/re2/simplify.cc
+[regex-filtered-matching]: https://docs.rs/regex-filtered/0.2.1/src/regex_filtered/lib.rs.html#299-307
+[regex-set-captures]: https://github.com/rust-lang/regex/blob/1.13.1/src/regexset/string.rs#L39-L43
 [resharp]: https://github.com/ieviev/resharp
 [resharp-0.8.0]: https://crates.io/crates/resharp/0.8.0
 [roaring-2016]: https://doi.org/10.1002/spe.2325
