@@ -116,25 +116,46 @@ enum AtomCanonicalization
     Slice canonicalizeText(Slice text)
     {
         requireNonNull(text, "text is null");
-        DynamicSliceOutput output = new DynamicSliceOutput(text.length());
         byte[] bytes = text.byteArray();
-        int index = text.byteArrayOffset();
-        int end = index + text.length();
+        int start = text.byteArrayOffset();
+        int length = text.length();
 
+        // Latin-1 text folds one byte to one byte, so it folds into an array of the text's length.
         if (caseFolding == null) {
-            for (; index < end; index++) {
-                output.writeByte(canonicalizeLatin1Byte(bytes[index] & 0xFF));
+            byte[] folded = new byte[length];
+            for (int position = 0; position < length; position++) {
+                folded[position] = (byte) canonicalizeLatin1Byte(bytes[start + position] & 0xFF);
             }
-            return output.slice();
+            return Slices.wrappedBuffer(folded);
         }
 
         // ASCII folds to ASCII, and no ASCII code point has a multi-character fold, so an ASCII
-        // byte is replaced without decoding. Any other byte that decodes alone is invalid and
-        // preserved; every longer decode is a valid scalar value, which looks up its
-        // multi-character fold, under a rule that has them, or indexes the simple-fold table
-        // directly.
+        // byte is replaced without decoding. The text is scanned first, so text that is not all
+        // ASCII allocates only the output below.
         byte[] asciiSimpleFolds = caseFolding.asciiSimpleFolds();
+        int asciiLength = 0;
+        while (asciiLength < length && bytes[start + asciiLength] >= 0) {
+            asciiLength++;
+        }
+        if (asciiLength == length) {
+            byte[] folded = new byte[length];
+            for (int position = 0; position < length; position++) {
+                folded[position] = asciiSimpleFolds[bytes[start + position]];
+            }
+            return Slices.wrappedBuffer(folded);
+        }
+
+        // From the first byte that is not ASCII, a fold can change the length. A non-ASCII byte that
+        // decodes alone is invalid and preserved; every longer decode is a valid scalar value,
+        // which looks up its multi-character fold, under a rule that has them, or indexes the
+        // simple-fold table directly.
+        DynamicSliceOutput output = new DynamicSliceOutput(length);
+        for (int position = 0; position < asciiLength; position++) {
+            output.writeByte(asciiSimpleFolds[bytes[start + position]]);
+        }
         CodePointTable simpleFolds = caseFolding.simpleFoldTable();
+        int index = start + asciiLength;
+        int end = start + length;
         while (index < end) {
             byte value = bytes[index];
             if (value >= 0) {
