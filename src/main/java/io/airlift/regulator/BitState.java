@@ -415,6 +415,10 @@ final class BitState
         private final Workspace workspace;
 
         private Job[] jobs;
+        // The capacity a fresh stack would have at this point. A stack kept from an earlier search
+        // grows on the fresh schedule and allocates only past its kept length, so push takes the
+        // grow branch as often as on a fresh stack and C2 keeps the grow call in the search loop.
+        private int jobLimit;
         private int jobCount;
 
         private BitStateImpl(
@@ -448,17 +452,19 @@ final class BitState
             int visitedBitCount = prog.listCount() * ((textEnd - textBegin) + 1);
             int visitedWordCount = (visitedBitCount + VISITED_BITS - 1) / VISITED_BITS;
             int captureSlotCount = Math.max(2, 2 * this.submatchCount);
+            int initialJobCapacity = initialJobCapacity(prog, textEnd - textBegin);
             if (workspace == null) {
                 this.visited = new long[visitedWordCount];
                 this.cap = new int[captureSlotCount];
                 Arrays.fill(this.cap, -1);
-                this.jobs = createJobs(initialJobCapacity(prog, textEnd - textBegin));
+                this.jobs = createJobs(initialJobCapacity);
             }
             else {
                 this.visited = workspace.prepareVisited(visitedWordCount);
                 this.cap = workspace.prepareCaptures(captureSlotCount);
-                this.jobs = workspace.prepareJobs(initialJobCapacity(prog, textEnd - textBegin));
+                this.jobs = workspace.prepareJobs(initialJobCapacity);
             }
+            this.jobLimit = Math.min(jobs.length, initialJobCapacity);
             this.jobCount = 0;
         }
 
@@ -523,7 +529,7 @@ final class BitState
 
         private void push(int id, int position)
         {
-            if (jobCount >= jobs.length) {
+            if (jobCount >= jobLimit) {
                 growStack();
             }
 
@@ -545,8 +551,12 @@ final class BitState
 
         private void growStack()
         {
+            jobLimit = nextJobCapacity(prog, textEnd - textBegin, jobLimit);
             int oldLength = jobs.length;
-            jobs = Arrays.copyOf(jobs, nextJobCapacity(prog, textEnd - textBegin, oldLength));
+            if (jobLimit <= oldLength) {
+                return;
+            }
+            jobs = Arrays.copyOf(jobs, jobLimit);
             for (int i = oldLength; i < jobs.length; i++) {
                 jobs[i] = new Job();
             }
