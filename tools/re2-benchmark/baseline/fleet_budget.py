@@ -2,8 +2,9 @@
 
 A reservation holds a host's hours and cost until the stop time its controller
 reserved for it. That time covers only the work the host was issued: the
-controller extends the reservation before issuing more, and the host stops by
-then on its own.
+controller extends the reservation before issuing more, or renews it while a
+lease progresses. The controller reserves each extension before telling the
+host its later stop time. The host enforces the latest stop time it has read.
 Never expire a reservation just because its controller disappeared. The caller
 must prove resource cleanup before releasing it, including during recovery.
 """
@@ -285,8 +286,8 @@ class FleetBudget:
 
     def stop_spending(self, reason):
         """Stop the fleet's spending, as the controller's settings change: no launch or extension is admitted until
-        the stop is cleared, while every host keeps the reservation it holds, so running leases finish. The first
-        reason stands. Returns whether the stop was recorded."""
+        the stop is cleared, while every host keeps the reservation it holds, so a running lease finishes only if it
+        needs no renewal. The first reason stands. Returns whether the stop was recorded."""
         stop = {"by": "controller", "at": round(time.time()), "reason": reason}
         return self.settings.controller_change(f"spending stop: {reason}", lambda settings: settings.update(
             spending_stop=settings["spending_stop"] or stop))

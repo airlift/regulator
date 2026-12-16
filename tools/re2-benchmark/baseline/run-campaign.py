@@ -47,12 +47,12 @@ from campaign_io import (UnsafeCampaignError, append_ledger, check_output, fsync
                          write_ledger)
 from cloud import CloudError
 from unit_dispatch import (
-    UNIT_COMPLETION_FIELDS, UNIT_UPLOADS, completion_key, extract_unit_result,
+    UNIT_COMPLETION_FIELDS, UNIT_UPLOADS, completion_key, extract_unit_result, final_worker_states,
     get_unit_worker_result, group_identity, heartbeat_key, heartbeat_sequence, interruption_key, lease_key,
     list_unit_worker_results, marker_seconds, marker_time, measured_group_seconds, persist_accepted_unit,
-    persist_semantic_rejection, persist_unit_upload, read_accepted_units, read_semantic_rejections, read_unit_attempts,
-    read_unit_receipt, read_unit_uploads, recovered_keys, result_key, retain_unit_attempt, shows_worker_start,
-    unit_attempt_directory, unit_logical_identity, unit_upload_row, write_leases,
+    persist_semantic_rejection, persist_unit_upload, put_stop_by, read_accepted_units, read_semantic_rejections,
+    read_unit_attempts, read_unit_receipt, read_unit_uploads, recovered_keys, result_key, retain_unit_attempt,
+    shows_worker_start, stop_by_key, unit_attempt_directory, unit_logical_identity, unit_upload_row, write_leases,
     write_unit_attempt, write_unresolved_units)
 from unit_session import PROTOCOL_REJECTION_STATUS, SEMANTIC_FAILURE_STATUS
 
@@ -118,10 +118,12 @@ SPOT_SHORTAGE_WAIT_SECONDS = 15 * 60
 # 2.4 to 2.9 minutes from boot to their first unit. A pool launches a worker only for work its workers
 # would start later than this.
 UNIT_WORKER_BOOT_SECONDS = 5 * 60
-# A unit worker's host powers off at its stop time, which only a lease extends, and the controller covers each stop
-# time and the host's teardown in the fleet budget before it issues the lease. So a host whose controller died stops
-# within its reservation, and a reservation holds only the work its host was issued: the leases it holds, each run
-# for its timeout, after its boot allowance before its first lease, then its idle stop and wind-down.
+# A unit worker's host powers off at its stop time, which is the end of its reservation in the fleet budget before
+# its teardown: the leases it holds, each run for its timeout, after its boot allowance before its first lease, then
+# its idle stop and wind-down. The controller extends the reservation before it issues a lease, and renews it while
+# a lease progresses, publishing the new stop time where the host reads it. A host stops at its reservation's end
+# unless a renewal reaches it, so the fleet's ceilings hold whether its controller runs, pauses, or has exited, and
+# a reservation holds only the work its host was issued.
 # The boot allowance runs from admission to the latest start of the worker's first lease; a worker that has not
 # reported by then is stopped, and the leases it was launched with are released.
 UNIT_WORKER_BOOT_ALLOWANCE_SECONDS = 20 * 60
@@ -138,6 +140,27 @@ TERMINATION_LEAK_SECONDS = 15 * 60
 # A running host whose lease outran its lease timeout from its latest progress (a heartbeat, a group upload, or its
 # adoption) has stalled, and loses that lease.
 STALLED = "stalled"
+# A running group's worker measures its output this often, heartbeating when it grew, and reads its host's stop-by
+# object as often.
+UNIT_WORKER_PROGRESS_SECONDS = 5 * 60
+# While a lease progresses, the controller renews its host's reservation once it would end within this long after the
+# host's idle stop and wind-down, were the lease to finish now, so the host, which reads its stop-by object every
+# progress interval, reads the renewal before it is due.
+UNIT_WORKER_RENEWAL_LEAD_SECONDS = 10 * 60
+# A lease is renewed only until it has run this many of its lease timeouts, six times its estimate or the unit
+# budget, since the controller first saw it run, so a group that writes output forever ends at its host's stop time
+# well within the fleet's ceilings, while a loaded host's group at four to five times its estimate finishes.
+UNIT_WORKER_RENEWAL_TIMEOUTS = 3
+# A host its stop-time watcher powered off, at the end of its reservation with no renewal: its archived user data log
+# names the stop time with a failed exit, or, with no archive, this controller saw EC2 list it live and first found it
+# ended at or after the stop time this controller infers it had applied. Neither holds with evidence of a Spot
+# reclaim, of the host's own stop, or of the controller's. It loses the lease it was running, which spends an attempt,
+# as a stalled host's does.
+STOP_TIME = "stop-time"
+# The line the user data's stop-time watcher logs as it powers the host off.
+STOP_TIME_LINE = "Host reached its stop time; shutting down"
+# The state reason EC2 gives an instance it terminated to reclaim Spot capacity.
+SPOT_TERMINATION = "Server.SpotInstanceTermination"
 # An idle host claims its next lease as its own stop before it stops; a lease the controller writes after the claim
 # never runs, so its item is requeued without spending an attempt.
 SELF_STOP_CLAIMED = "host claimed the lease as its idle stop"
@@ -751,9 +774,15 @@ def unit_worker_timeout(longest_unit_seconds):
 
 
 def lease_timeout(estimated_seconds):
-    """The time a host's stop time allots a lease of groups estimated at this many seconds: the unit cost's timeout
-    factor times the estimate, or times the unit budget when that is longer."""
+    """How long a host's stop time allots a lease of groups estimated at this many seconds, and how long the groups it
+    has left may go without progress before its host has stalled: the unit cost's timeout factor times the estimate,
+    or times the unit budget when that is longer."""
     return unit_cost.TIMEOUT_FACTOR * max(work_units.UNIT_SECONDS, math.ceil(estimated_seconds))
+
+
+def exited_detail(classification):
+    """The detail of a lease lost as its worker exited, by the classification of that exit."""
+    return f"worker exited: classification={classification}"
 
 
 def longest_units(items):
@@ -1912,9 +1941,11 @@ def worker_user_data(arguments, job, metadata):
         "BASELINE_REGION": metadata["aws_region"],
         "UNIT_WORKER_BUCKET": bucket,
         "UNIT_WORKER_LEASE_PREFIX": f"{metadata['input_prefix']}/leases",
+        "UNIT_WORKER_STOP_BY_KEY": stop_by_key(metadata),
         "UNIT_WORKER_RESULT_PREFIX": metadata["result_prefix"],
         "UNIT_WORKER_LIFETIME_SECONDS": UNIT_WORKER_LIFETIME_SECONDS,
         "UNIT_WORKER_IDLE_SECONDS": UNIT_WORKER_IDLE_SECONDS,
+        "UNIT_WORKER_PROGRESS_SECONDS": UNIT_WORKER_PROGRESS_SECONDS,
     }
     shebang, body = WORKER_USER_DATA.read_text().split("\n", 1)
     return "".join([shebang, "\n", *(f"export {name}={shlex.quote(str(value))}\n" for name, value in settings.items()),
@@ -2312,19 +2343,22 @@ def read_attempts(path):
 def recover_budget_reservations(budget, arguments, result_root, jobs, attempts_path, live):
     """Release the reservations of host epochs no live worker holds: each was settled once its cleanup was proven,
     or never reached its launch, which its starting record precedes. A reservation with no attempt record at all
-    gets one."""
+    gets one. Returns the live workers' reservations."""
     by_identity = {job.logical_identity: job for job in jobs}
     recorded = {(row["platform"], row["shard_id"], int(row["replica"]), int(row["host_epoch"]))
                 for row in read_attempts(attempts_path)}
+    kept = []
     for item in budget.reservations(result_root):
         if item["campaign_id"] != arguments.campaign_id or item["logical_identity"] not in by_identity:
             raise UnsafeCampaignError("shared fleet reservation identifies a different controller")
         if item["host_epoch"] in live:
+            kept.append(item)
             continue
         job = replace(by_identity[item["logical_identity"]], host_epoch=item["host_epoch"], attempt=item["attempt"])
         if (job.platform.name, job.shard, job.replica, job.host_epoch) not in recorded:
             write_attempt(attempts_path, job, "retryable-infrastructure", "controller stopped before launch")
         budget.release(arguments.campaign_id, job.host_epoch, cleanup_verified=True)
+    return kept
 
 
 CAMPAIGN_STATE_FIELDS = ("schema_version", "campaign_id", "phase", "started_at_epoch_seconds", "heap_size")
@@ -2501,6 +2535,10 @@ class UnitWorker:
     settled: set = field(default_factory=set)
     abandoned: set = field(default_factory=set)
     unsent: set = field(default_factory=set)
+    # The sequence the host claimed as its idle stop, or 0, and the work leases whose heartbeats named their units,
+    # which shows the host ran them; a heartbeat naming none is the host's stop, or a notice between leases.
+    claimed: int = 0
+    named: set = field(default_factory=set)
     units: set = field(default_factory=set)
     started: bool = False
     stopping: bool = False
@@ -2517,24 +2555,38 @@ class UnitWorker:
     running_since: float = 0.0
     # When, in epoch seconds, this controller adopted the worker from an earlier one's ledgers, if it did.
     adopted_at: float = 0.0
-    # The host's stop time, the latest of its admission's and its work leases', and each work lease's, in epoch
-    # seconds.
+    # The host's stop time, the latest of its admission's, its work leases', its renewals', and after a restart its
+    # recovered reservation's end, and each work lease's, in epoch seconds.
     stop_by: int = 0
     lease_stop_by: dict = field(default_factory=dict)
+    # The stop time the controller is to publish to the host's stop-by object, which a renewal, a later lease, or a
+    # restart's recovered reservation raised to or past what the leases the host read gave it, and the latest one
+    # the controller published there, which the host reads while a group runs and once each group's result lands.
+    renewed: int = 0
+    published: int = 0
+    # Whether this controller saw EC2 list the host's instance live, and when, in epoch seconds, it first found it
+    # ended.
+    seen_live: bool = False
+    ended_at: float = 0.0
     # A launch that failed, as its classification and detail: AWS refused it, no subnet offered its type, its first
-    # leases were not all written, or it was never attempted; whether its host never reported by its boot deadline;
-    # the instance as its cleanup last saw it; when the controller first stopped it, asking EC2 to terminate it or
-    # finding it shutting down, in epoch seconds, which starts its leak clock; whether it leaked; and whether its
-    # prefix was found a leftover.
+    # leases were not all written, or it was never attempted; whether its host never reported by its boot deadline; the
+    # instance as its cleanup last saw it, and whether EC2 ever reported it reclaimed for Spot; when the controller
+    # first stopped it, asking EC2 to terminate it or finding it shutting down, in epoch seconds, which starts its leak
+    # clock; whether it leaked; and whether its prefix was found a leftover.
     launch_failure: tuple = None
     missed_boot: bool = False
     instance: cloud.Instance = None
+    reclaimed: bool = False
     terminate_requested: float = 0.0
     leaked: bool = False
     leftover: bool = False
     # The group it runs, as its lease, the group, and when the group started, in epoch seconds, as the controller places
-    # it at the worker's latest progress (a heartbeat, a group upload, or the controller's adoption of its lease).
+    # it at the worker's latest progress (a heartbeat, a group upload, or the controller's adoption of its lease) when
+    # it first sees the group run; the group's later heartbeats leave that start in place.
     group: tuple = None
+    # The lease it runs and when it started, in epoch seconds, as the controller places it at the worker's latest
+    # progress when it first sees the lease run, from which its renewals are capped.
+    lease_seen: tuple = None
     # Each work lease's steps so far, each by its name, in epoch seconds, for its trace: when it was leased, the host
     # started its first group, finished its latest, and uploaded it, and the controller accepted it.
     steps: dict = field(default_factory=dict)
@@ -2556,6 +2608,10 @@ class UnitWorker:
     def outstanding(self):
         done = self.settled | self.abandoned
         return sorted(sequence for sequence in self.leases if sequence not in done)
+
+    def first_outstanding_work_lease(self):
+        """The earliest outstanding lease that is not a stop lease, or None."""
+        return next((sequence for sequence in self.outstanding() if self.leases[sequence] is not None), None)
 
     def open(self):
         return not (self.stopping or self.lost or self.gone)
@@ -2794,8 +2850,8 @@ class UnitDispatcher:
                 stop_by=job.stop_by, terminate_requested=terminating.get(job.host_epoch, 0.0), adopted_at=time.time())
             if job.host_epoch in aborted:
                 self.terminated.add(job.host_epoch)
-        recover_budget_reservations(self.budget, self.arguments, self.result_root, self.planned, self.attempts_path,
-                                    set(workers))
+        reservations = recover_budget_reservations(self.budget, self.arguments, self.result_root, self.planned,
+                                                   self.attempts_path, set(workers))
         for groups in recover_accepted_units(self.validation, self.result_root, self.accepted_path).values():
             for receipt in groups.values():
                 self.accept(receipt)
@@ -2837,7 +2893,7 @@ class UnitDispatcher:
                 # more, nor any lease of the sequence it claimed or after it.
                 worker.lost = worker.lost or row["outcome"] == "lost"
                 if row["outcome"] == "claimed":
-                    worker.stopping = True
+                    worker.stopping, worker.claimed = True, sequence
                     worker.unsent = {unsent for unsent in worker.unsent if unsent < sequence}
         for lease, (identity, seen) in outcomes.items():
             if identity is not None and seen & COUNTED_UNIT_OUTCOMES:
@@ -2871,6 +2927,13 @@ class UnitDispatcher:
             # A started worker's running lease counts from its adoption, as one whose start is seen now would.
             if worker.started:
                 worker.running_since = time.monotonic()
+        # A live worker's stop time is its reservation's end, before its teardown, which a renewal may have taken past
+        # what its leases gave it. It is published again, though the host may have it, since the publication may never
+        # have landed.
+        for item in reservations:
+            worker, reserved = workers[item["host_epoch"]], item["reserved_until"] - UNIT_WORKER_TEARDOWN_SECONDS
+            if reserved >= worker.stop_by:
+                worker.stop_by = worker.renewed = reserved
         # A restart reaches no milestone the phase had reached.
         self.reached = self.milestones()
 
@@ -3115,11 +3178,18 @@ class UnitDispatcher:
         beats = {heartbeat_sequence(key) for key in keys} - {None}
         if any(beat > sequence for beat in beats):
             return True
-        if sequence not in beats:
-            return False
-        path = self.result_root / "unit-results" / worker.host_session / f"heartbeat-{sequence}.json"
-        fetch(heartbeat_key(sequence), path)
-        return json.loads(path.read_text()).get("unit_id") is not None
+        return sequence in beats and self.heartbeat_names_unit(worker, sequence, fetch)
+
+    def heartbeat_names_unit(self, worker, sequence, fetch):
+        """Whether the lease's latest heartbeat names a unit, which it does once the host ran the lease."""
+        if sequence not in worker.named:
+            path = self.result_root / "unit-results" / worker.host_session / f"heartbeat-{sequence}.json"
+            fetch(heartbeat_key(sequence), path)
+            heartbeat = json.loads(path.read_text())
+            if not isinstance(heartbeat, dict) or heartbeat.get("unit_id") is None:
+                return False
+            worker.named.add(sequence)
+        return True
 
     def interruption_names_unit(self, worker, sequence, fetch):
         """Whether the lease's interruption bundle names a unit; a notice between units names none."""
@@ -3127,16 +3197,16 @@ class UnitDispatcher:
         fetch(interruption_key(sequence), path)
         try:
             with tarfile.open(path, "r:gz") as bundle:
-                notice = json.load(bundle.extractfile("interruption.json"))
+                return json.load(bundle.extractfile("interruption.json")).get("unit_id") is not None
         except (OSError, KeyError, AttributeError, ValueError, tarfile.TarError):
             # An unreadable bundle is charged, as an interruption of the leased unit.
             return True
-        return notice.get("unit_id") is not None
 
     def reconcile(self, worker, keys, fetch, classification=None):
         """Settle the worker's leases from its uploads; classification is that of an exited worker, whose leases are
         settled from its last uploads at once, as is a lease its interruption ended, whose completions are judged
-        before its interruption."""
+        before its interruption. Returns the sequences of the leases it lost."""
+        lost = []
         for sequence in sorted(worker.leases):
             if sequence in worker.settled or worker.leases[sequence] is None:
                 continue
@@ -3155,7 +3225,9 @@ class UnitDispatcher:
                     # Status 43, or a reclaim that left no interruption record.
                     self.interrupt(worker, sequence)
                 else:
-                    self.abandon(worker, sequence, "lost", f"worker exited: classification={classification}")
+                    self.abandon(worker, sequence, "lost", exited_detail(classification))
+                    lost.append(sequence)
+        return lost
 
     def poll(self):
         """Follow every worker: list each live one's uploads and process them, and clean up each ended one, which
@@ -3179,6 +3251,8 @@ class UnitDispatcher:
         live, ended = [], []
         for worker in self.workers.values():
             if self.ended(worker):
+                if not worker.gone:
+                    worker.ended_at = time.time()
                 worker.gone = True
                 ended.append(worker)
             else:
@@ -3221,31 +3295,69 @@ class UnitDispatcher:
                     if worker.leases[sequence] is not None:
                         self.abandon(worker, sequence, "released", BOOT_DEADLINE_MISSED)
                 return
-            current = next((sequence for sequence in worker.outstanding() if worker.leases[sequence] is not None),
-                           None)
+            current = worker.first_outstanding_work_lease()
             if worker.lost or current is None:
                 return
             # A running worker has stalled once its lease's unfinished groups outrun their lease timeout from its
             # latest progress, the latest of:
-            # - its heartbeat, which it sends as a lease starts and as each of its groups completes;
+            # - its heartbeat, which it sends as a lease starts, while a group's output grows, and as each of its
+            #   groups completes, each replacing the lease's last; the heartbeat a host stops with between leases
+            #   names no unit, and is no progress;
             # - the upload of a group S3 lists complete or this controller saw finish, since a heartbeat may be lost;
             # - this controller's adoption of the lease, once it shows progress, since an accepted group's uploads
             #   are gone.
             # A lease with no progress, or none left to run, is not judged. A stalled worker is told to stop and
-            # terminated, and its cleanup still recovers a completion that lands.
-            seconds = dict(self.items[worker.leases[current]].groups)
-            finished = worker.finished.get(current, {})
-            groups = worker.lease_groups[current]
-            progress_keys = (heartbeat_key(current), *(completion_key(current, group) for group in groups))
-            listed = [objects[key] for key in progress_keys if key in objects]
-            unfinished = [group for group in groups
-                          if group not in finished and completion_key(current, group) not in objects]
-            if not (listed or finished) or not unfinished:
+            # terminated, and its cleanup still recovers a completion that lands. One that is not stalled has its
+            # reservation, and so its host's stop time, renewed, up to its renewal cap.
+            states = {}
+
+            def lease_state(sequence):
+                """The lease's listed progress times, its finished groups, and its groups still to run."""
+                if sequence not in states:
+                    groups = worker.lease_groups[sequence]
+                    finished = worker.finished.get(sequence, {})
+                    progress_keys = [completion_key(sequence, group) for group in groups]
+                    if heartbeat_key(sequence) in objects and self.heartbeat_names_unit(worker, sequence, fetch):
+                        progress_keys.append(heartbeat_key(sequence))
+                    states[sequence] = ([objects[key] for key in progress_keys if key in objects], finished,
+                                        [group for group in groups
+                                         if group not in finished and completion_key(sequence, group) not in objects])
+                return states[sequence]
+
+            def shows_progress(sequence):
+                listed, finished, _ = lease_state(sequence)
+                return bool(listed or finished)
+
+            if not shows_progress(current):
                 return
+            # The host runs its leases in order, so a later lease that settled or shows its own progress, or the
+            # host's claim of its idle stop, shows the host has moved on: this lease's groups await acceptance, or a
+            # failed group ended it and the rest never run. Only the latest such lease is renewed, while it runs and
+            # progresses, and none is judged stalled while a lease before it is open.
+            moved = [sequence for sequence in worker.leases
+                     if sequence > current and worker.leases[sequence] is not None and (
+                         sequence == worker.claimed or (sequence not in worker.abandoned and (
+                             sequence in worker.settled or shows_progress(sequence))))]
+            if moved:
+                current = max(moved)
+                if current not in worker.outstanding():
+                    return
+            listed, finished, unfinished = lease_state(current)
+            if not unfinished:
+                return
+            seconds = dict(self.items[worker.leases[current]].groups)
             progress = max(*listed, worker.steps.get(current, {}).get("uploaded", 0), worker.adopted_at)
-            # The controller places the start of the group it runs at its latest progress.
-            worker.group = (current, unfinished[0], progress)
-            if listed_at - progress <= lease_timeout(sum(map(seconds.get, unfinished))):
+            # The controller places the start of the group it runs at its latest progress as it first sees the group
+            # run, which the group's own heartbeats then leave in place.
+            if worker.group is None or worker.group[:2] != (current, unfinished[0]):
+                worker.group = (current, unfinished[0], progress)
+            if worker.lease_seen is None or worker.lease_seen[0] != current:
+                worker.lease_seen = (current, progress)
+            timeout = lease_timeout(sum(map(seconds.get, unfinished)))
+            if listed_at - progress <= timeout:
+                self.renew(worker, current, timeout, listed_at)
+                return
+            if moved:
                 return
             if not worker.stopping:
                 self.issue(worker, None)
@@ -3257,6 +3369,26 @@ class UnitDispatcher:
         except (CloudError, OSError, ValueError):
             # S3 may be unavailable for a moment; the next poll, or cleanup's recovered uploads, retries.
             return
+
+    def renew(self, worker, current, timeout, listed_at):
+        """Renew the reservation of a worker whose running lease, current, progresses, as of listed_at, once the
+        reservation would end within the renewal lead after the worker's idle stop and wind-down, counted from
+        listed_at: to the lease's unfinished groups for timeout from listed_at, each later lease for its lease timeout,
+        then the idle stop and wind-down. The renewed end becomes the host's stop time, which the loop publishes; one
+        the budget refuses, or a lease that has run past its renewal cap, leaves the host to stop at its current one. A
+        later lease raises the host's reserved stop time before the host reads it, so that stop time is published too,
+        but never for a lease past its cap."""
+        if listed_at - worker.lease_seen[1] >= UNIT_WORKER_RENEWAL_TIMEOUTS * lease_timeout(
+                self.lease_estimate(worker, current)):
+            return
+        after = UNIT_WORKER_IDLE_SECONDS + UNIT_WORKER_WIND_DOWN_SECONDS
+        if listed_at + after + UNIT_WORKER_RENEWAL_LEAD_SECONDS >= worker.stop_by:
+            later = [seconds for sequence, seconds in self.lease_estimates(worker) if sequence > current]
+            stop_by = math.ceil(listed_at) + timeout + sum(map(lease_timeout, later)) + after
+            if stop_by > worker.stop_by and self.extend(worker, stop_by):
+                worker.stop_by = stop_by
+        if worker.stop_by > worker.renewed and worker.stop_by > self.applied_stop_by(worker):
+            worker.renewed = worker.stop_by
 
     def note_start(self, worker, keys):
         """Record that the worker started once its uploads, keys, show worker evidence, even where its heartbeats
@@ -3288,7 +3420,8 @@ class UnitDispatcher:
 
     def ended(self, worker):
         """Whether the worker's host is gone or going: its launch failed, it never reported by its boot deadline,
-        its instance is past running, or EC2 still lists none once its boot allowance is over."""
+        its instance is past running, or EC2 still lists none once its boot allowance is over. A host EC2 lists live
+        is recorded as seen live, and one past running as its instance."""
         if worker.launch_failure or worker.missed_boot:
             return True
         try:
@@ -3297,7 +3430,11 @@ class UnitDispatcher:
             return False
         if instance is None:
             return time.time() >= worker.job.boot_by
-        return instance.state not in ("pending", "running")
+        if instance.state in ("pending", "running"):
+            worker.seen_live = True
+            return False
+        self.observe(worker, instance)
+        return True
 
     def stop_host(self, worker):
         """Ask EC2 to terminate the worker's instance until it lists it shutting down or terminated.
@@ -3334,7 +3471,8 @@ class UnitDispatcher:
 
     def leak(self, worker):
         """Stop the fleet's spending, once, for the worker's instance, which EC2 has not terminated; its reservation
-        stays until its cleanup is proven, and other hosts' running leases finish."""
+        stays until its cleanup is proven, and other hosts keep theirs, so a running lease finishes only if it needs
+        no renewal."""
         if worker.leaked:
             return
         reason = f"instance {worker.instance_id} of {worker.host_session} did not terminate"
@@ -3375,21 +3513,31 @@ class UnitDispatcher:
         if instance is not None and instance.state != "terminated":
             self.stop_host(worker)
             return False
-        worker.instance = instance
+        self.observe(worker, instance)
         return True
+
+    @staticmethod
+    def observe(worker, instance):
+        """Record the worker's instance as EC2 lists it past running, or no longer lists it, keeping any Spot reclaim
+        it reported."""
+        worker.instance = instance or worker.instance
+        worker.reclaimed |= instance is not None and instance.state_reason == SPOT_TERMINATION
 
     def host_exit(self, worker):
         """How the worker's host ended, as its status, classification, and detail: its launch's refusal; the
-        controller's termination; the exit status its host archive reports; a Spot reclaim; or no host found."""
+        controller's termination; the exit status its host archive reports; a Spot reclaim; its stop time; or no host
+        found. Evidence of a Spot reclaim, of the host's own stop, or of the controller's rules out its stop time,
+        though an interruption record only its archive holds is not read."""
         if worker.launch_failure:
             return 1, *worker.launch_failure
-        archive = worker.directory / "recovered-uploads" / "objects" / "host.tar.gz"
+        objects = worker.directory / "recovered-uploads" / "objects"
+        results = worker.directory / worker.job.platform.architecture / "re2-results"
+        archive = objects / "host.tar.gz"
         status = None
         if archive.is_file():
             try:
                 extract_unit_result(archive, worker.directory / worker.job.platform.architecture)
-                status = int((worker.directory / worker.job.platform.architecture / "re2-results" /
-                              "exit-status").read_text())
+                status = int((results / "exit-status").read_text())
             except (OSError, ValueError, tarfile.TarError):
                 status = None
         if worker.job.host_epoch in self.terminated:
@@ -3399,16 +3547,48 @@ class UnitDispatcher:
         if status == UNIT_WORKER_INTERRUPTED_STATUS:
             # The worker saw a Spot interruption notice and uploaded what it had.
             return status, "retryable-spot", "spot-interruption-notice"
+
+        def stop_time(status, stop_by):
+            return status, STOP_TIME, f"reached its stop time {stop_by}"
+
         if status is not None:
+            log = results / "user-data.log"
+            if log.is_file() and STOP_TIME_LINE in log.read_text(errors="replace"):
+                if worker.reclaimed:
+                    return status, "retryable-spot", SPOT_TERMINATION
+                states = final_worker_states(objects)
+                if "interrupted" in states:
+                    return status, "retryable-spot", "spot-interruption-notice"
+                if not ("stopped" in states or worker.missed_boot):
+                    return stop_time(status, self.applied_stop_by(worker))
             return status, "benchmark-failure", f"remote-exit-status:{status}"
-        if worker.instance is not None and worker.instance.state_reason == "Server.SpotInstanceTermination":
-            return 1, "retryable-spot", worker.instance.state_reason
+        if worker.reclaimed:
+            return 1, "retryable-spot", SPOT_TERMINATION
         if worker.missed_boot:
             return 1, "retryable-infrastructure", BOOT_DEADLINE_MISSED
         if not worker.instance_id:
             return 1, "retryable-infrastructure", LAUNCH_NOT_FOUND
+        # A host this controller, or an earlier one, asked EC2 to terminate before it found the host ended was
+        # stopped by the controller.
+        asked = 0 < worker.terminate_requested < worker.ended_at
+        if not asked and worker.seen_live:
+            stop_by = self.applied_stop_by(worker)
+            if worker.ended_at >= stop_by and not final_worker_states(objects):
+                return stop_time(1, stop_by)
         reason = worker.instance.state_reason if worker.instance else "absent"
         return 1, "retryable-infrastructure", f"instance-terminated-without-results:state_reason={reason}"
+
+    @staticmethod
+    def applied_stop_by(worker):
+        """The stop time this controller infers the worker's host had applied: the latest of its admission's, those of
+        the leases it read, each once the one before it was done, up to the first work lease still outstanding, and of
+        any later lease that shows the host ran it, and the latest stop time this controller published to its stop-by
+        object, which the host reads well before it is due."""
+        current = worker.first_outstanding_work_lease()
+        return max([worker.job.stop_by, worker.published, *(
+            stop_by for sequence, stop_by in worker.lease_stop_by.items()
+            if current is None or sequence <= current or sequence in worker.named or sequence in worker.settled or
+            worker.finished.get(sequence))])
 
     def check_frozen_inputs(self):
         """Refuse to start or settle a worker once the frozen inputs changed, hashing them at most once a loop."""
@@ -3440,7 +3620,17 @@ class UnitDispatcher:
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(objects / key, path)
 
-        self.reconcile(worker, keys, fetch, classification if status != 0 else "none")
+        lost = self.reconcile(worker, keys, fetch, classification if status != 0 else "none")
+        if classification == STOP_TIME:
+            if not lost:
+                outcome = "it lost no lease"
+            elif len(lost) == 1:
+                outcome = f"it lost lease {lost[0]}, which spends an attempt"
+            else:
+                outcome = f"it lost leases {', '.join(map(str, lost))}, each of which spends an attempt"
+            self.telemetry.count("regulator_stop_time_hosts", phase=self.key)
+            self.telemetry.event(STOP_TIME, f"stop time: {worker.host_session} {detail}; {outcome}",
+                                 phase=self.key, session=worker.host_session)
         for key in [key for key in self.accepting if key[0] == worker.job.host_epoch]:
             del self.accepting[key]
         # The attempt's record reports how long its host took from boot to its first unit.
@@ -3541,14 +3731,20 @@ class UnitDispatcher:
         """The host stop time a further lease of the item needs, never earlier than the host's current one: the
         timeouts of that lease and each lease the worker still holds, run one after another from now, or from the
         end of its boot allowance when that is later, then its idle stop and wind-down."""
-        timeouts = [lease_timeout(self.remaining_seconds(item))]
-        for sequence in worker.outstanding():
-            identity = worker.leases[sequence]
-            if identity is not None:
-                seconds = dict(self.items[identity].groups)
-                timeouts.append(lease_timeout(sum(seconds[group] for group in worker.lease_groups[sequence])))
+        timeouts = [lease_timeout(self.remaining_seconds(item)),
+                    *(lease_timeout(seconds) for _, seconds in self.lease_estimates(worker))]
         start = max(math.ceil(time.time()), worker.job.boot_by)
         return max(worker.stop_by, start + sum(timeouts) + UNIT_WORKER_IDLE_SECONDS + UNIT_WORKER_WIND_DOWN_SECONDS)
+
+    def lease_estimate(self, worker, sequence):
+        """The estimated seconds of the groups the worker's work lease, sequence, holds."""
+        seconds = dict(self.items[worker.leases[sequence]].groups)
+        return sum(seconds[group] for group in worker.lease_groups[sequence])
+
+    def lease_estimates(self, worker):
+        """Each work lease the worker holds, as its sequence and its groups' estimated seconds."""
+        return [(sequence, self.lease_estimate(worker, sequence)) for sequence in worker.outstanding()
+                if worker.leases[sequence] is not None]
 
     def extend(self, worker, stop_by):
         """Whether the fleet budget covers the host until stop_by and its teardown, extending its reservation."""
@@ -3584,8 +3780,8 @@ class UnitDispatcher:
 
     def send(self, workers):
         """Write the workers' unsent leases, each worker's in order and the workers on the request threads, but none
-        that was abandoned, whose item may already run elsewhere, and none to a host that has ended. A lease that
-        could not be written is retried each loop."""
+        that was abandoned, whose item may already run elsewhere, and none to a host that has ended, then each renewed
+        stop time not yet published. A lease or stop time that could not be written is retried each loop."""
         pending = [(worker, [(sequence, self.lease_document(worker, sequence))
                              for sequence in sorted(worker.unsent - worker.abandoned)])
                    for worker in workers if not worker.gone]
@@ -3593,6 +3789,18 @@ class UnitDispatcher:
         for (worker, _), written in zip(pending, self.concurrently(
                 lambda entry: write_leases(self.arguments, *entry), pending)):
             self.sent(worker, written)
+        renewed = [worker for worker in workers if not worker.gone and worker.renewed > worker.published]
+        for worker, published in zip(renewed, self.concurrently(self.publish, renewed)):
+            worker.published = max(worker.published, published)
+
+    def publish(self, worker):
+        """Publish the worker's renewed stop time in its stop-by object; returns it, or 0 when S3 did not take it."""
+        stop_by = worker.renewed
+        try:
+            put_stop_by(self.arguments, worker, stop_by)
+        except CloudError:
+            return 0
+        return stop_by
 
     def sent(self, worker, written):
         """Apply the leases written for a worker. One the host claimed first as its idle stop is `claimed`, and those
@@ -3600,7 +3808,7 @@ class UnitDispatcher:
         for sequence, held in written:
             worker.unsent.discard(sequence)
             if not held:
-                worker.stopping = True
+                worker.stopping, worker.claimed = True, sequence
                 worker.unsent.clear()
                 for later in worker.outstanding():
                     if later >= sequence and worker.leases[later] is not None:
@@ -3803,12 +4011,7 @@ class UnitDispatcher:
         """When the worker is projected to take new work: once it boots, and once the leases it holds have run
         their groups' estimates, the running one counted from when it began."""
         start = worker.running_since if worker.started else max(now, worker.launched_at + UNIT_WORKER_BOOT_SECONDS)
-        held = []
-        for sequence in worker.outstanding():
-            identity = worker.leases[sequence]
-            if identity is not None:
-                seconds = dict(self.items[identity].groups)
-                held.append(sum(seconds[group] for group in worker.lease_groups[sequence]))
+        held = [seconds for _, seconds in self.lease_estimates(worker)]
         if not held:
             return max(now, start)
         return max(now, start + held[0]) + sum(held[1:])
@@ -4093,9 +4296,10 @@ class UnitDispatcher:
         booted. Report each booting worker that started to the boot window, and hold no launch refusal, since the
         phase is not launching. Stop-lease every open worker once the campaign is stopping. Prove each ended
         worker's cleanup and release its reservation, release each reservation an admission left that launched
-        nothing, and go on stopping the hosts asked to terminate. The phase's other hosts finish the leases they
-        hold and stop themselves once their idle time runs out. Once the phase is resumed, its next dispatch
-        settles each worker from its ledgers and recovered uploads, as a restart does."""
+        nothing, and go on stopping the hosts asked to terminate. The sweep renews no reservation, so the phase's
+        other hosts finish the leases they hold only within their reservations, a lease that needs a renewal ending
+        at its host's stop time, and stop themselves once their idle time runs out. Once the phase is resumed, its
+        next dispatch settles each worker from its ledgers and recovered uploads, as a restart does."""
         self.observed = observed
         live, ended = self.partition()
         booting = [worker for worker in live if not worker.started]
@@ -5107,10 +5311,10 @@ def phase_unresolved(root, live):
             for identity, detail in sorted(ledger_unresolved(root, items, accepted).items())]
 
 
-def held_items(root):
-    """The items of a phase's leases that unit-attempts.tsv records as leased and not yet settled or given up."""
+def held_items(attempts):
+    """The items of a phase's leases that its unit attempt rows record as leased and not yet settled or given up."""
     leases = {}
-    for row in read_unit_attempts(root / "unit-attempts.tsv"):
+    for row in attempts:
         lease = leases.setdefault((row["host_epoch"], row["sequence"]), [row, False])
         lease[1] |= row["outcome"] in SETTLED_UNIT_OUTCOMES | {"lost", "released", "claimed"}
     return {f"{row['platform']}/{row['unit_id']}/replica-{row['replica']}" for row, ended in leases.values()
@@ -5184,11 +5388,21 @@ def phase_status(label, root, now, fleets, controller, settings, zone=None, camp
     groups_accepted = sum(map(len, phase.accepted.values()))
     done = {item.identity for item in phase.items if len(phase.accepted.get(item.identity, ())) == len(item.groups)}
     queued = ""
+    attempts = read_unit_attempts(root / "unit-attempts.tsv")
     if live:
-        held = held_items(root)
+        held = held_items(attempts)
         queued = f", {sum(item.identity not in done | phase.unresolved | held for item in phase.items)} queued"
     line("units", f"{len(done)}/{len(phase.items)} accepted ({groups_accepted}/{groups} groups), "
                   f"{len(phase.unresolved)} unresolved{queued}")
+    # Lost leases by cause: a stall, the host's stop time, or any other end of a host that ran them.
+    lost = Counter(row["detail"] for row in attempts if row["outcome"] == "lost")
+    if lost:
+        causes = ((lost.pop(STALLED, 0), "stalled"),
+                  (lost.pop(exited_detail(STOP_TIME), 0), "at their host's stop time"),
+                  (sum(lost.values()), "otherwise"))
+        total = sum(count for count, _ in causes)
+        line("lost", f"{total} lease{'' if total == 1 else 's'}: " +
+             ", ".join(f"{count} {cause}" for count, cause in causes if count))
     if fleet and live:
         # Each live host holds a reservation until its cleanup is proven; one not yet reporting has booted nothing.
         def counts(hosts):

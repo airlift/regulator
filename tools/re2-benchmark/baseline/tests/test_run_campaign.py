@@ -73,6 +73,10 @@ def campaign_settings(root, platform_regions=None, purchase=None, buckets=None, 
     return settings
 
 
+# The line the user data's stop-time watcher logs as it powers its host off.
+WATCHER_LINE = re.search(r'echo "([^"]*)" >&2\n *shutdown -h now', RUN_CAMPAIGN.WORKER_USER_DATA.read_text())[1]
+
+
 def synthetic_units(seconds, **counts):
     """counts[shard] units of each shard, numbered from 1, each one group estimated at seconds."""
     return {f"{shard}-{index}": {"unit_id": f"{shard}-{index}", "shard_id": shard, "unit_index": str(index),
@@ -998,6 +1002,14 @@ class TestRunCampaign(unittest.TestCase):
                     unit_dispatch.write_unit_attempt(primary / "unit-attempts.tsv", worker, 1,
                                                      items[f"r8i/{unit}/replica-1"], outcome,
                                                      "artifact gate: bad" if outcome == "rejected" else "-")
+            # Before u1 was accepted, six hosts lost their leases of it, so many for each cause that the counts tell
+            # the causes apart: three stalled, two at their stop time, and one as it failed.
+            stalled, stop_time = RUN_CAMPAIGN.STALLED, f"worker exited: classification={RUN_CAMPAIGN.STOP_TIME}"
+            for epoch, detail in ((3, stalled), (4, stop_time), (5, "worker exited: classification=benchmark-failure"),
+                                  (6, stalled), (7, stop_time), (8, stalled)):
+                worker.job = replace(worker.job, host_epoch=epoch)
+                unit_dispatch.write_unit_attempt(primary / "unit-attempts.tsv", worker, 1, items["r8i/u1/replica-1"],
+                                                 "lost", detail)
             # A restarted controller reads the units unresolved so far from the ledgers, not those its predecessor
             # left when it ended.
             write_tsv(primary / "unresolved-units.tsv", ("platform", "unit_id", "replica", "detail"),
@@ -1081,6 +1093,7 @@ class TestRunCampaign(unittest.TestCase):
             "  build             complete",
             f"  primary           paused as process {os.getpid()}: bad AMI",
             "    units     1/4 accepted (3/6 groups), 1 unresolved, 1 queued",
+            "    lost      6 leases: 3 stalled, 2 at their host's stop time, 1 otherwise",
             "    hosts     3 live, 1 not yet reporting",
             "              r8i.2xlarge us-east-2 spot: 2 live, 1 not yet reporting",
             "              r8i.2xlarge us-west-2 on-demand: 1 live",
@@ -1328,10 +1341,13 @@ class TestRunCampaign(unittest.TestCase):
             self.assertTrue(allowed("s3:GetObject", bucket, uri.removeprefix("s3://bucket/")), uri)
             self.assertFalse(allowed("s3:PutObject", bucket, uri.removeprefix("s3://bucket/")), uri)
         # The worker reads and claims its leases, lists them to tell one not yet written from one it cannot read,
-        # and writes its results and host archive.
+        # reads the renewals of its stop time, which only the controller writes, and writes its results and host
+        # archive.
         self.assertTrue(allowed("s3:GetObject", bucket, f"{leases}/1.json"))
         self.assertTrue(allowed("s3:PutObject", bucket, f"{leases}/2.json"))
         self.assertTrue(allowed("s3:ListBucket", bucket, prefix=f"{leases}/"))
+        self.assertTrue(allowed("s3:GetObject", bucket, settings["UNIT_WORKER_STOP_BY_KEY"]))
+        self.assertFalse(allowed("s3:PutObject", bucket, settings["UNIT_WORKER_STOP_BY_KEY"]))
         for key in (f"{results}/heartbeat/1.json", settings["HOST_ARCHIVE_URI"].removeprefix("s3://bucket/")):
             self.assertTrue(allowed("s3:PutObject", bucket, key), key)
         self.assertFalse(allowed("s3:ListBucket", bucket, prefix=f"{results}/"))
@@ -2705,17 +2721,21 @@ class FakeUnitHost:
     data names, claims it as its own stop, as the worker does, stopping if the claim wins and running the controller's
     lease otherwise. A lease runs its groups in order, each for the time the fleet gives it, uploading each group's
     result and marker as it finishes, and a failed group ends the lease; a host ends at most one lease each time it
-    acts, and takes its next lease the time after. As the worker does, it heartbeats only as a lease starts, as each
-    group completes, and as it stops or is interrupted.
+    acts, and takes its next lease the time after. As the worker does, it heartbeats as a lease starts, as each group
+    completes, and as it stops or is interrupted; a lease scripted to "progress" also heartbeats at the progress
+    interval its user data names while a group runs, as a worker whose group keeps writing output does. At that
+    interval while a group runs, counted from the group's start, and once each group's marker and heartbeat land, as
+    the worker does, the host reads its stop-by object, where the controller publishes a renewal of its reservation.
 
     A host whose boot the fleet fails exits before its first heartbeat. As the user data's watcher does, a host powers
-    off at its stop time, the latest of the one it was launched with and those of the work leases it read, whatever it
-    is doing, and as the worker does, it takes no lease once the lifetime its user data names has passed since it
-    booted, stopping instead. A host whose boot the fleet slows stays pending until it is terminated, one the fleet
-    leaves unlisted is launched without RunInstances's answer and is missing from EC2's listing while it stays unlisted,
-    and one whose cleanup the fleet slows keeps shutting down once terminated until every other host has exited. Every
-    host that booted uploads its host archive as it exits, as the user data's exit trap does, even one that failed
-    during bootstrap, and its instance then terminates, or while the fleet leaks it, keeps shutting down.
+    off at its stop time, the latest of the one it was launched with, those of the work leases it read, and the renewals
+    it read, or once the fleet's watcher lag has passed since, whatever it is doing, and as the worker does, it takes no
+    lease once the lifetime its user data names has passed since it booted, stopping instead. A host whose boot the
+    fleet slows stays pending until it is terminated, one the fleet leaves unlisted is launched without RunInstances's
+    answer and is missing from EC2's listing while it stays unlisted, and one whose cleanup the fleet slows keeps
+    shutting down once terminated until every other host has exited. Every host that booted uploads its host archive as
+    it exits, as the user data's exit trap does, even one that failed during bootstrap, and its instance then
+    terminates, or while the fleet leaks it, keeps shutting down.
 
     A script names what a lease does instead of completing: "interrupt" uploads an interruption bundle and exits as a
     Spot interruption, with the worker's status 43, "interrupt-progress" does so once the lease's first group finished,
@@ -2728,6 +2748,10 @@ class FakeUnitHost:
     "silent-crash" runs the lease's first group and then fails, its heartbeats also lost; with "silent-groups" the lease
     completes with only the heartbeat that started it landing, and with "silent-stall" it runs its first group and
     stalls, none of its heartbeats landing.
+
+    "hang" runs the lease as "progress" does, but its first group never finishes, so its heartbeats and stop-by reads
+    go on until the host powers off at its stop time or is terminated; with "hang-unarchived" its host archive is also
+    lost as its stop time powers it off.
 
     "stall" stops the host once its lease starts; once the controller terminates its instance, the lease's completion
     lands late, after another host completed the same replica, or never, once no other host runs, and with
@@ -2751,6 +2775,9 @@ class FakeUnitHost:
         "interrupt-semantic": RUN_CAMPAIGN.SEMANTIC_FAILURE_STATUS,
         "protocol-rejection": RUN_CAMPAIGN.PROTOCOL_REJECTION_STATUS, "fail": 1, "capacity-rejected": 1,
     }
+    # The scripts whose groups never finish, and those whose groups keep writing output, heartbeating as they run.
+    HANGING = ("hang", "hang-unarchived")
+    PROGRESSING = ("progress", *HANGING)
 
     def __init__(self, fleet, number, region, spec):
         settings = user_data_settings(spec.user_data)
@@ -2761,16 +2788,19 @@ class FakeUnitHost:
         self.market = spec.market
         self.platform = settings["RE2_CAMPAIGN_PLATFORM"]
         self.epoch = settings["RE2_CAMPAIGN_HOST_EPOCH"]
+        self.campaign_id = settings["RE2_CAMPAIGN_ID"]
         self.stop_by = int(settings["HOST_STOP_BY"])
         self.architecture = settings["RE2_ENGINEERING_ARCHITECTURE"]
         self.session = settings["RE2_CAMPAIGN_HOST_SESSION"]
         self.bucket = settings["UNIT_WORKER_BUCKET"]
         self.lease_prefix = settings["UNIT_WORKER_LEASE_PREFIX"] + "/"
+        self.stop_by_key = settings["UNIT_WORKER_STOP_BY_KEY"]
         self.result_prefix = settings["UNIT_WORKER_RESULT_PREFIX"] + "/"
         self.prefix = self.result_prefix.removesuffix("results/")
         self.release_version = settings["REGULATOR_RELEASE_VERSION"]
         self.idle_seconds = int(settings["UNIT_WORKER_IDLE_SECONDS"])
         self.lifetime_seconds = int(settings["UNIT_WORKER_LIFETIME_SECONDS"])
+        self.progress_seconds = int(settings["UNIT_WORKER_PROGRESS_SECONDS"])
         self.power_off_at = self.stop_by
         self.zone = next(zone for subnet, zone in fleet.region_network(region).subnets if subnet == spec.subnet)
         self.launched_at = fleet.clock
@@ -2783,6 +2813,9 @@ class FakeUnitHost:
         self.idle_since = None
         self.booted_at = None
         self.running = None
+        # When it last heartbeat, and when it last read its stop-by object.
+        self.beat_at = None
+        self.read_at = None
         # The sequence it last found no lease for.
         self.absent = None
         self.booted = False
@@ -2801,9 +2834,10 @@ class FakeUnitHost:
             self.fleet.set_state(self, "terminated", self.shutdown_reason)
         if self.interrupted and self.status is None:
             return self.exit(RUN_CAMPAIGN.UNIT_WORKER_INTERRUPTED_STATUS)
-        if self.status is None and not self.stopping and self.fleet.time() >= self.power_off_at:
+        if (self.status is None and not self.stopping and
+                self.fleet.time() >= self.power_off_at + self.fleet.watcher_lag_seconds):
             self.fleet.log.append(("power-off", self.session))
-            return self.exit(143)
+            return self.exit(143, stop_time=True)
         if self.stopping and self.status is None and not self.stalled:
             if all(host is self or host.status is not None for host in self.fleet.hosts):
                 self.exit(143)
@@ -2853,6 +2887,7 @@ class FakeUnitHost:
         self.power_off_at = max(self.power_off_at, lease["stop_by"])
         behavior = self.script.get(self.sequence)
         self.heartbeat(lease["unit_id"])
+        self.read_at = self.fleet.clock
         if behavior in ("interrupt", "silent-interrupt"):
             return self.interrupt(lease["unit_id"])
         if behavior == "silent-crash":
@@ -2883,10 +2918,23 @@ class FakeUnitHost:
         if not running_on:
             self.exit(RUN_CAMPAIGN.UNIT_WORKER_INTERRUPTED_STATUS)
 
-    def heartbeat(self, unit_id):
+    def heartbeat(self, unit_id, state="running"):
+        self.beat_at = self.fleet.clock
         if {"silent-interrupt", "silent-crash", "silent-stall"} & set(self.script.values()):
             return
-        self.put(f"heartbeat/{self.sequence}.json", json.dumps({"sequence": self.sequence, "unit_id": unit_id}).encode())
+        self.put(f"heartbeat/{self.sequence}.json",
+                 json.dumps({"sequence": self.sequence, "state": state, "unit_id": unit_id}).encode())
+
+    def read_renewal(self):
+        """Move the host's power-off to the stop time its stop-by object names, if the object is one the worker reads,
+        for this host and campaign, and its stop time is later."""
+        self.read_at = self.fleet.clock
+        body = self.fleet.objects.get((self.bucket, self.stop_by_key))
+        renewal = None if body is None else json.loads(body[0])
+        if (renewal is not None and renewal.get("schema_version") == 1 and renewal.get("host_session") == self.session
+                and renewal.get("campaign_id") == self.campaign_id and renewal["stop_by"] > self.power_off_at):
+            self.fleet.log.append(("renewal", self.session, renewal["stop_by"]))
+            self.power_off_at = renewal["stop_by"]
 
     def next_lease(self):
         """The host's next lease as S3 holds it, or None."""
@@ -2905,7 +2953,7 @@ class FakeUnitHost:
 
     def stop(self):
         """Stop as the worker does, at a stop lease or once idle: a final heartbeat, then exit."""
-        self.heartbeat(None)
+        self.heartbeat(None, "stopped")
         self.exit(0)
 
     @property
@@ -2929,7 +2977,8 @@ class FakeUnitHost:
     def run(self, lease):
         behavior = self.script.get(self.sequence, self.fleet.unit_scripts.get(lease["unit_id"]))
         groups = list(lease["groups"])
-        self.running = (lease, behavior, groups, self.fleet.clock + self.fleet.group_seconds(self, lease, groups[0]))
+        seconds = math.inf if behavior in self.HANGING else self.fleet.group_seconds(self, lease, groups[0])
+        self.running = (lease, behavior, groups, self.fleet.clock + seconds)
         self.advance()
 
     def advance(self):
@@ -2941,6 +2990,10 @@ class FakeUnitHost:
                 break
             finishes += self.fleet.group_seconds(self, lease, groups[0])
         else:
+            if behavior in self.PROGRESSING and self.fleet.clock - self.beat_at >= self.progress_seconds:
+                self.heartbeat(lease["unit_id"])
+            if self.fleet.clock - self.read_at >= self.progress_seconds:
+                self.read_renewal()
             self.running = (lease, behavior, groups, finishes)
             return
         self.running = None
@@ -3000,13 +3053,17 @@ class FakeUnitHost:
         self.put(f"{prefix}/completion.json", json.dumps(marker).encode())
         if behavior != "silent-groups":
             self.heartbeat(lease["unit_id"])
+        self.read_renewal()
         return status
 
-    def exit(self, status):
+    def exit(self, status, stop_time=False):
         """Exit as the user data's trap does: upload the host archive, with the startup timeline of a host that
-        began a unit, then power off, which terminates the instance."""
-        if self.booted:
+        began a unit, and the stop-time watcher's line once it powered the host off, then power off, which terminates
+        the instance."""
+        if self.booted and not (stop_time and self.running and self.running[1] == "hang-unarchived"):
             results = {"re2-results/exit-status": f"{status}\n"}
+            if stop_time:
+                results["re2-results/user-data.log"] = f"{WATCHER_LINE}\n"
             if status == 0 and self.leases:
                 results["re2-results/startup-timeline.tsv"] = (
                     "step\tstarted\tfinished\nboot\t1000.000\t1000.000\npackages\t1010.000\t1100.000\n"
@@ -3042,19 +3099,20 @@ class FakeUnitFleet(FakeCloud):
     """AWS with the unit worker hosts the controller launches, which exchange their leases and uploads with the
     controller through its S3.
 
-    A host's setup takes the seconds setup_seconds gives it, none by default, so it boots the first time it acts. A
-    timed fleet's hosts measure each group for pace times its estimate; otherwise a lease takes no time. Given synthetic units,
-    which own no rows to measure, a host uploads only each group's receipt, and the campaign accepts the receipt
-    alone. The fleet records each controller loop's seconds and calls by operation, from one sleep between polls to the
-    next, with the most keys one of its listings returned and the age of the oldest completion marker S3 holds at its
-    end.
+    A host's setup takes the seconds setup_seconds gives it, none by default, so it boots the first time it acts, and
+    its watcher powers it off watcher_lag_seconds after its stop time, none by default. A timed fleet's hosts measure
+    each group for pace times its estimate; otherwise a lease takes no time. Given synthetic units, which own no rows to
+    measure, a host uploads only each group's receipt, and the campaign accepts the receipt alone. The fleet records
+    each controller loop's seconds and calls by operation, from one sleep between polls to the next, with the most keys
+    one of its listings returned and the age of the oldest completion marker S3 holds at its end.
     """
 
     def __init__(self, scratch, scripts=None, abort_after=None, full=None, failed_boot=lambda host: False,
                  unit_scripts=None, stuck_prefix=lambda host: False, unlisted=lambda host: False,
                  slow_boot=lambda host: False, slow_cleanup=lambda host: False, setup_seconds=lambda host: 0,
-                 timed=False, pace=1, units=None, leaked=lambda host: False):
+                 timed=False, pace=1, units=None, leaked=lambda host: False, watcher_lag_seconds=0):
         super().__init__()
+        self.watcher_lag_seconds = watcher_lag_seconds
         self.scratch = scratch
         self.setup_seconds = setup_seconds
         self.timed = timed
@@ -3075,8 +3133,8 @@ class FakeUnitFleet(FakeCloud):
         self.abort = SystemExit
         # Each platform's first launches in each market that find no capacity.
         self.full = dict(full or {})
-        # The shared fleet's reservations a restart recovers.
-        self.reservations = []
+        # The shared fleet's reservations, which the stub budget admits and holds until their release, by host epoch.
+        self.reservations = {}
         # Every lease the controller wrote, by bucket and key.
         self.written_leases = {}
         # Every launch the controller asked for, in order, with the controller loop that asked, and whether AWS
@@ -3141,6 +3199,9 @@ class FakeUnitFleet(FakeCloud):
         if written and lease:
             self.written_leases[bucket, key] = body
             self.log.append(("lease", lease[1], int(lease[2]), json.loads(body).get("unit_id")))
+        elif written and key.endswith("/input/stop-by.json"):
+            renewal = json.loads(body)
+            self.log.append(("stop-by", renewal["host_session"], renewal["stop_by"]))
         return written
 
     def list(self, region, bucket, prefix):
@@ -3271,7 +3332,8 @@ class TestUnitWorkers(unittest.TestCase):
         directory results names, and its telemetry going where telemetry sends it, or nowhere. With shared, its budget is the campaign's own, as its controller keeps it for every
         phase, which sees EC2 hold none of its hosts, so only its host limit and its boot window pace launches. Unless
         given one, the stub budget admits every extension of a host's reservation if extend, logging each, and
-        refuses every one otherwise, and keeps its boot window at its largest."""
+        refuses every one otherwise, and keeps its boot window at its largest; it holds the reservations it admitted
+        in the fleet's until they are released, listing each to its owner, so a restarted controller recovers them."""
         shared_budgets = vars(self).setdefault("shared_budgets", {})
         if shared and root in shared_budgets:
             settings = shared_budgets[root].settings
@@ -3281,15 +3343,27 @@ class TestUnitWorkers(unittest.TestCase):
             budget = self.shared_budget(root, settings)
         elif budget is None:
             budget = Mock()
-            budget.reserve.side_effect = lambda campaign, job, *_, **__: (
-                on_demand or job.market == "spot", "fleet On-Demand quota")
+
+            def reserve(campaign, job, owner, *_, until, **__):
+                admitted = on_demand or job.market == "spot"
+                if admitted:
+                    fleet.reservations[job.host_epoch] = {
+                        "campaign_id": campaign, "logical_identity": job.logical_identity, "owner": owner,
+                        "host_epoch": job.host_epoch, "attempt": job.attempt, "reserved_until": until}
+                return admitted, "fleet On-Demand quota"
 
             def extend_reservation(campaign, epoch, *, until):
                 fleet.log.append(("extend", epoch, until, extend))
+                if extend:
+                    reservation = fleet.reservations[epoch]
+                    reservation["reserved_until"] = max(reservation["reserved_until"], until)
                 return extend, "fleet spending or machine-hour ceiling"
 
+            budget.reserve.side_effect = reserve
             budget.extend.side_effect = extend_reservation
-            budget.reservations.return_value = fleet.reservations or []
+            budget.release.side_effect = lambda campaign, epoch, **_: fleet.reservations.pop(epoch, None)
+            budget.reservations.side_effect = lambda owner: [
+                item for item in fleet.reservations.values() if item["owner"] == owner]
             budget.report_boots.return_value = BOOT_WINDOW_MAX
         self.budget = budget
         arguments = SimpleNamespace(
@@ -3490,30 +3564,86 @@ class TestUnitWorkers(unittest.TestCase):
                                   if path.suffix != ".json"])
 
     def test_leases_wait_for_the_budget_to_cover_their_hosts_stop_times(self):
-        # A host powers off at the stop time it was launched with or a lease sent it, so whatever becomes of its
-        # controller, it stops within what the fleet budget covers: its reservation, as each admitted extension left
-        # it, less its teardown.
+        # A host powers off at the stop time it was launched with, or a lease or a renewal sent it, so whatever
+        # becomes of its controller, it stops within what the fleet budget covers: its reservation, as each admitted
+        # extension left it, less its teardown. Leases slowed to 2.5 times their estimates, still writing output,
+        # are renewed while they progress, each renewal's stop time an extension the budget admitted.
         teardown = RUN_CAMPAIGN.UNIT_WORKER_TEARDOWN_SECONDS
-        for extend in (True, False):
-            with self.subTest(extend=extend), tempfile.TemporaryDirectory() as temporary:
-                fleet = FakeUnitFleet(Path(temporary) / "hosts")
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1, extend=extend)
+        for pace, extend in ((1, True), (1, False), (2.5, True)):
+            with self.subTest(pace=pace, extend=extend), tempfile.TemporaryDirectory() as temporary:
+                units = synthetic_units(900, slow=4)
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units, timed=True, pace=pace,
+                                      unit_scripts=dict.fromkeys(units, "progress"))
+                self.run_phase(Path(temporary), fleet, "smoke", ["slow"], 2, 1, extend=extend)
                 hosts = {host.session: host for host in fleet.hosts}
                 covered = {int(host.epoch): host.stop_by + teardown for host in fleet.hosts}
                 self.assertLessEqual(covered.items(), {
                     (call.args[1].host_epoch, call.kwargs["until"]) for call in self.budget.reserve.call_args_list})
+                admitted = set()
                 for entry in fleet.log:
                     if entry[0] == "extend" and entry[3]:
                         covered[entry[1]] = max(covered[entry[1]], entry[2])
+                        admitted.add(entry[1:3])
                     elif entry[0] == "lease" and entry[3] is not None:
                         host = hosts[entry[1]]
                         self.assertLessEqual(host.leases[entry[2]]["stop_by"] + teardown, covered[int(host.epoch)])
+                    elif entry[0] == "stop-by":
+                        self.assertIn((int(hosts[entry[1]].epoch), entry[2] + teardown), admitted)
+                # A lease ahead raises the host's stop time before the host reads it, so that is published too.
+                self.assertEqual(extend, any(entry[0] == "stop-by" for entry in fleet.log))
+                if pace > 1:
+                    # A renewal reserves past every lease its host was written.
+                    epochs = {int(host.epoch): host for host in fleet.hosts}
+                    self.assertTrue(any(until > max(lease.get("stop_by", 0) for lease in epochs[epoch].leases.values())
+                                        + teardown for epoch, until in admitted))
+                self.assertEqual({0}, {host.status for host in fleet.hosts})
                 for host in fleet.hosts:
                     # A lease ahead needs an extension; once refused, the next lease waits for the one before it,
                     # whose own stop time still covers it.
                     lease_ahead = (fleet.log.index(("lease", host.session, 2, host.leases[2]["unit_id"])) <
                                    fleet.log.index(("complete", host.session, 1)))
                     self.assertEqual(extend, lease_ahead)
+
+    def test_running_hosts_stay_within_the_fleet_ceilings(self):
+        # Two Spot hosts at $0.10 an hour each run two 15-minute units back to back, slowed to 4.9 times their
+        # estimates while their output grows, through the campaign's own fleet budget. The controller renews each
+        # progressing lease's reservation, so with room enough every unit is accepted, past the time the leases
+        # first reserved. Under ceilings of 4.01 hours and $0.401 the budget refuses a renewal, and each host's
+        # stop-time watcher powers it off at the end of its reservation, at the host's first check at least 15 seconds
+        # past it: the hosts' hours and cost stay within the ceilings.
+        purchases = dict.fromkeys(("r8i", "r9g"), "spot")
+        rates = dict.fromkeys(("r8i.large", "r9g.large"), {"spot": 0.08, "total": 0.10})
+        for hours in (6.01, 4.01):
+            with self.subTest(hours=hours), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(RUN_CAMPAIGN.telemetry.Telemetry, "count", autospec=True) as count, \
+                    contextlib.redirect_stdout(io.StringIO()) as log:
+                root = Path(temporary)
+                units = synthetic_units(900, slow=2)
+                settings = campaign_settings(root, purchase=purchases, max_hosts=2, max_hosts_per_platform=1,
+                                             max_machine_hours=hours, max_usd=hours / 10, hourly_rates=rates)
+                budget = self.shared_budget(root, settings)
+                fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, pace=4.9,
+                                      setup_seconds=lambda host: 67, unit_scripts=dict.fromkeys(units, "progress"),
+                                      watcher_lag_seconds=15)
+                failed, dispatchers = self.run_campaign(root, fleet, [("smoke", "smoke", ["slow"], ())], 2, 1,
+                                                        purchases=purchases, deadline=3 * 60 * 60)
+                state = json.loads(budget.state_path.read_text())
+                self.assertEqual({}, state["reservations"])
+                self.assertLessEqual(state["machine_hours"], hours)
+                self.assertLessEqual(state["cost_usd"], hours / 10)
+                ledger = self.unit_attempts(dispatchers["smoke"].result_root)
+                ended = [(row["unit_id"], row["outcome"], row["detail"]) for row in ledger
+                         if row["outcome"] in ("released", "lost")]
+                stops = [entry.args[1] for entry in count.call_args_list].count("regulator_stop_time_hosts")
+                reported = log.getvalue().count("; it lost lease 2, which spends an attempt")
+                self.assertEqual([0, 0], [host.terminations for host in fleet.hosts])
+                if hours > 6:
+                    self.assertEqual(([], [], 0, 0), (failed, ended, stops, reported))
+                    self.assertGreater(state["machine_hours"], 4.01)
+                else:
+                    self.assertEqual([("slow-2", "lost", f"worker exited: classification={RUN_CAMPAIGN.STOP_TIME}")]
+                                     * 2, ended)
+                    self.assertEqual((2, 2), (stops, reported))
 
     def test_next_phase_requires_the_phase_marked_complete_after_verified_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -4478,6 +4608,360 @@ class TestUnitWorkers(unittest.TestCase):
                 if case.startswith("restart"):
                     self.assertGreaterEqual(projected[0], 900)
 
+    def test_slow_hosts_whose_groups_keep_heartbeating_keep_their_leases(self):
+        # Loaded hosts run each trino-operations group, two to a lease, for 4.3 or 4.9 times its estimate, so a lease
+        # runs past its lease timeout and the stop time its leases gave its host. Groups that keep heartbeating as
+        # their output grows all complete and are accepted, their hosts kept running by the renewals of their
+        # reservations they read, within the renewal cap. One host per platform runs each lease with the next one
+        # written ahead, whose later stop time it learns from its stop-by object. A silent one on the one slow host
+        # is judged stalled, and its replica goes to another host.
+        units = RUN_CAMPAIGN.work_units.load(SCRIPT.parent)
+        progressing = {unit_id: "progress" for unit_id, unit in units.items() if unit["shard_id"] == "trino-operations"}
+        follow = RUN_CAMPAIGN.UnitDispatcher.follow
+        for pace, hosts, slow, unit_scripts, lost in ((4.9, 2, lambda host: True, progressing, []),
+                                                      (4.3, 1, lambda host: True, progressing, []),
+                                                      (4.9, 2, lambda host: host.number == 1, {}, ["stalled"])):
+            starts = {}
+
+            def record(dispatcher, worker, objects, listed_at, starts=starts):
+                # Each start the controller places a worker's running group at, by host epoch, lease, and group.
+                follow(dispatcher, worker, objects, listed_at)
+                if worker.group:
+                    sequence, group, started = worker.group
+                    starts.setdefault((worker.job.host_epoch, sequence, group), set()).add(started)
+
+            with self.subTest(pace=pace, hosts=hosts, progressing=bool(unit_scripts)), \
+                    tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(RUN_CAMPAIGN.UnitDispatcher, "follow", autospec=True, side_effect=record):
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", timed=True, unit_scripts=unit_scripts)
+                group_seconds = fleet.group_seconds
+                fleet.group_seconds = lambda host, lease, group: (
+                    group_seconds(host, lease, group) * (pace if slow(host) else 1))
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-operations"], 2 * hosts, hosts)
+                self.assertEqual(lost, [row["detail"] for row in self.ledger if row["outcome"] == "lost"])
+                self.assertEqual(len(lost), fleet.hosts[0].terminations)
+                if lost:
+                    continue
+                self.assertEqual({host.session for host in fleet.hosts},
+                                 {entry[1] for entry in fleet.log if entry[0] == "renewal"})
+                self.assertNotIn("power-off", {entry[0] for entry in fleet.log})
+                # Each group's start stays where the controller first saw it run, whatever heartbeats follow, and
+                # moves on with the lease's next group.
+                self.assertEqual({1}, {len(seen) for seen in starts.values()})
+                leases = {}
+                for (epoch, sequence, group), seen in starts.items():
+                    leases.setdefault((epoch, sequence), set()).update(seen)
+                self.assertEqual({2}, {len(seen) for seen in leases.values()})
+                # Every lease a host completed had its groups' starts placed.
+                epochs = {host.session: int(host.epoch) for host in fleet.hosts}
+                self.assertEqual({(epochs[entry[1]], entry[2]) for entry in fleet.log if entry[0] == "complete"},
+                                 set(leases))
+
+    def test_group_that_progresses_forever_is_renewed_only_to_its_cap(self):
+        # The first host's unit, estimated at 2,250 seconds, runs its 30-minute first group, then a second that keeps
+        # writing output and never finishes. The controller renews its host's reservation 35 minutes before its stop
+        # time, its idle stop and wind-down and the renewal lead, only until the lease has run three lease timeouts,
+        # six times its estimate, 13,500 seconds from the lease's start rather than its group's. So its host
+        # powers off at the stop time the last renewal gave it and the lease is lost to the stop time. Its replica
+        # goes to another host.
+        units = {f"slow-{index}": {"unit_id": f"slow-{index}", "shard_id": "slow", "unit_index": str(index),
+                                   "estimated_seconds": "2250", "groups": [{"group_id": "1", "estimated_seconds": 1800},
+                                                                           {"group_id": "2", "estimated_seconds": 450}]}
+                 for index in (1, 2)}
+        renew, renewed = RUN_CAMPAIGN.UnitDispatcher.renew, {}
+
+        def record(dispatcher, worker, current, timeout, listed_at):
+            # The listing time of the poll that renewed each stop time.
+            stop_by = worker.stop_by
+            renew(dispatcher, worker, current, timeout, listed_at)
+            if worker.stop_by != stop_by:
+                renewed[worker.host_session, worker.stop_by] = listed_at
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(RUN_CAMPAIGN.UnitDispatcher, "renew", autospec=True, side_effect=record):
+            fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units, timed=True,
+                                  unit_scripts=dict.fromkeys(units, "progress"))
+            group_seconds = fleet.group_seconds
+            fleet.group_seconds = lambda host, lease, group: (
+                group_seconds(host, lease, group) * (1000 if host.number == 1 and group == "2" else 1))
+            result_root = self.run_phase(Path(temporary), fleet, "smoke", ["slow"], 2, 1)
+            host = fleet.hosts[0]
+            self.assertEqual([(host.session, f"worker exited: classification={RUN_CAMPAIGN.STOP_TIME}")],
+                             [(row["host_session"], row["detail"]) for row in self.ledger if row["outcome"] == "lost"])
+            # The stop times published to the host: the lease ahead's, then the one renewal due before the lease
+            # reached its cap, made at the first poll within 35 minutes of that first, for the running group's
+            # 30-minute lease timeout from that poll, the lease ahead's 75 minutes, and the 25-minute idle stop and
+            # wind-down. The host powers off at the last, on one of its next checks.
+            published = [entry[2] for entry in fleet.log if entry[:2] == ("stop-by", host.session)]
+            self.assertEqual(2, len(published))
+            self.assertEqual(host.leases[2]["stop_by"], published[0])
+            renewed_at = renewed[host.session, published[1]]
+            self.assertEqual(math.ceil(renewed_at) + (30 + 75 + 25) * 60, published[1])
+            self.assertLessEqual(published[0] - 35 * 60, renewed_at)
+            self.assertLess(renewed_at, published[0] - 35 * 60 + 2 * RUN_CAMPAIGN.UNIT_POLL_SECONDS)
+            self.assertLessEqual(published[-1], host.ended_at)
+            self.assertLessEqual(host.ended_at - published[-1], 2 * RUN_CAMPAIGN.UNIT_POLL_SECONDS)
+            # Its stop-time end reports the renewal it stopped at, past any its leases gave it.
+            self.assertEqual([f"reached its stop time {host.power_off_at}"],
+                             [row["detail"].split("; ")[0] for row in RUN_CAMPAIGN.read_attempts(
+                                 result_root / "job-attempts.tsv") if row["outcome"] == RUN_CAMPAIGN.STOP_TIME])
+            self.assertGreater(host.power_off_at, max(lease.get("stop_by", 0) for lease in host.leases.values()))
+
+    def test_lease_behind_one_awaiting_acceptance(self):
+        # One host per platform runs 15-minute units while their output grows, and S3 refuses the first host's first
+        # result for a while, so the host runs its next lease while the first awaits acceptance. Each row names what
+        # the next lease does, the outcome of each of the first host's leases, and how many stop times the controller
+        # publishes to it, the first of them always the next lease's own, written ahead.
+        def units_with(slow, **groups):
+            units = synthetic_units(900, slow=slow)
+            for unit_id, unit_groups in groups.items():
+                units[unit_id].update(groups=unit_groups, estimated_seconds=str(sum(
+                    group["estimated_seconds"] for group in unit_groups)))
+            return units
+
+        two_groups = [{"group_id": "1", "estimated_seconds": 300}, {"group_id": "2", "estimated_seconds": 600}]
+        long_first = [{"group_id": "1", "estimated_seconds": 1500}, {"group_id": "2", "estimated_seconds": 300}]
+        failed = ("failed", "unit failed with status 1")
+        accepted = ("accepted", "-")
+        renew = RUN_CAMPAIGN.UnitDispatcher.renew
+        for name, units, pace, scripts, evidence, outcomes, publications in (
+                # The first lease finished every group; the next is renewed as it progresses, and kept.
+                ("first lease finished", units_with(4), 4.3, {}, {"refused": 2400}, {"1": accepted, "2": accepted},
+                 8),
+                # A failed first group ended the first lease, its second group unrun; behind two such leases, the
+                # latest is renewed, past its own stop time.
+                ("three leases", units_with(3, **{"slow-1": two_groups}), 4.3, {1: {1: "fail"}}, {"refused": 9000},
+                 {"1": failed, "2": accepted, "3": accepted}, 3),
+                # The next lease fails too: it is never renewed, yet shows the host moved on, though the host's
+                # instance runs on after it stops.
+                ("failed successor", units_with(2, **{"slow-1": long_first, "slow-2": long_first}), 2,
+                 {1: {1: "fail", 2: "fail"}}, {"refused": 9000, "lingers": 3000}, {"1": failed, "2": failed}, 1),
+                # The host stops, its stop heartbeat naming no unit, while the controller cannot write its third
+                # lease: that heartbeat shows no progress of the third lease, which is released.
+                ("stopped successor", units_with(3), 7, {1: {3: "claim"}}, {"unwritten": 13000, "lingers": 150},
+                 {"1": accepted, "2": accepted, "3": ("released", "worker stopped before the lease started")}, 4),
+                # A failed group ends the next lease, and the host claims its idle stop while the controller's write
+                # of the third lease fails: the claim shows the host moved on.
+                ("claimed after a failed group", units_with(3, **{"slow-2": two_groups}), 3.5,
+                 {1: {2: "fail"}}, {"held": 2, "refused": 6000, "unwritten": 5200, "lingers": 2400},
+                 {"1": accepted, "2": failed, "3": ("claimed", RUN_CAMPAIGN.SELF_STOP_CLAIMED)}, 2),
+                # Spot interrupts the next lease before any group finished: it settles, so the host moved on.
+                ("interrupted successor", units_with(2, **{"slow-1": two_groups}), 1, {1: {1: "fail", 2: "stall"}},
+                 {"refused": 4000, "notice": 2125},
+                 {"1": failed, "2": ("interrupted", "spot-interruption-notice")}, 1),
+                # The next lease stalls: it costs the first nothing, and is judged and lost once the first is
+                # accepted.
+                ("stalled successor", units_with(2), 1, {1: {2: "stall"}}, {"refused": 3000},
+                 {"1": accepted, "2": ("lost", RUN_CAMPAIGN.STALLED)}, 1),
+                # The next lease hangs while still writing output: it is renewed only to its cap, though the lease
+                # behind it, written once the first is accepted, reserves more.
+                ("hung successor", units_with(3), 1, {1: {2: "hang"}}, {"refused": 6500},
+                 {"1": accepted, "2": ("lost", f"worker exited: classification={RUN_CAMPAIGN.STOP_TIME}")}, 3),
+                # The next lease heartbeated, or finished a group with none of its heartbeats landing, so the host
+                # read its stop time: one that vanishes before it, though no publication landed, is lost to its
+                # infrastructure, not its stop time.
+                ("vanished successor", units_with(2), 1, {1: {2: "stall"}},
+                 {"refused": 4300, "unpublished": True, "vanishes": 4800},
+                 {"1": accepted, "2": ("lost", "worker exited: classification=retryable-infrastructure")}, 0),
+                ("vanished after a group", units_with(2, **{"slow-2": two_groups}), 1,
+                 {1: {1: "silent-groups", 2: "silent-stall"}},
+                 {"refused": 4300, "unpublished": True, "vanishes": 4800},
+                 {"1": accepted, "2": ("lost", "worker exited: classification=retryable-infrastructure")}, 0)):
+            tick, stop = FakeUnitHost.tick, FakeUnitHost.stop
+            renewed = {}
+
+            def record(dispatcher, worker, current, timeout, listed_at, renewed=renewed):
+                # The listing time of the poll that renewed each stop time.
+                stop_by = worker.stop_by
+                renew(dispatcher, worker, current, timeout, listed_at)
+                if worker.stop_by != stop_by:
+                    renewed[worker.host_session, worker.stop_by] = listed_at
+
+            def act(host, evidence=evidence):
+                # EC2 loses the first host's instance, with its archive, while its next lease runs, or gives it a Spot
+                # notice two minutes before reclaiming it, or the first host's instance runs on for a while after the
+                # host stopped, as its archive uploads.
+                if host.number == 1 and host.status is None:
+                    if host.sequence == 2 and host.fleet.clock >= evidence.get("notice", math.inf):
+                        if not host.interrupted:
+                            host.interrupt(host.leases[2]["unit_id"], running_on=True)
+                        if host.fleet.clock < evidence["notice"] + 120:
+                            return None
+                    if host.fleet.clock >= evidence.get("vanishes", math.inf):
+                        host.booted = False
+                        return host.exit(1)
+                    if hasattr(host, "stopped_at"):
+                        return host.exit(0) if host.fleet.clock >= host.stopped_at + evidence["lingers"] else None
+                return tick(host)
+
+            def linger(host, evidence=evidence):
+                if host.number == 1 and "lingers" in evidence:
+                    host.heartbeat(None, "stopped")
+                    host.stopped_at = host.fleet.clock
+                    return None
+                return stop(host)
+
+            with self.subTest(lease=name), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(FakeUnitHost, "tick", act), patch.object(FakeUnitHost, "stop", linger), \
+                    patch.object(RUN_CAMPAIGN.UnitDispatcher, "renew", autospec=True, side_effect=record):
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units, timed=True, pace=pace, scripts=scripts,
+                                      unit_scripts=dict.fromkeys(units, "progress"))
+                get, put, fetched = fleet.get, fleet.put, []
+
+                def fetch(region, bucket, key, path, fleet=fleet, fetched=fetched, evidence=evidence):
+                    # S3 refuses the first host's first result, or its second lease's, for a while.
+                    held = evidence.get("held", 1)
+                    if fleet.hosts[0].session in key and key.endswith(f"/units/{held}/groups/1/result.tar.gz"):
+                        fetched.append(fleet.clock)
+                        if fleet.clock - fetched[0] < evidence.get("refused", 0):
+                            raise cloud.CloudError("SlowDown")
+                    return get(region, bucket, key, path)
+
+                def write(region, bucket, key, body, fleet=fleet, evidence=evidence, **options):
+                    # S3 refuses the first host's third lease for a while, or every publication of its stop time.
+                    first = fleet.hosts[0] if fleet.hosts else None
+                    if first and (key == first.lease_prefix + "3.json" and fleet.clock < evidence.get("unwritten", 0) or
+                                  key == first.stop_by_key and evidence.get("unpublished")):
+                        raise cloud.CloudError("SlowDown")
+                    return put(region, bucket, key, body, **options)
+
+                fleet.get, fleet.put = fetch, write
+                self.run_phase(Path(temporary), fleet, "smoke", ["slow"], 2, 1)
+                if "refused" in evidence:
+                    self.assertGreater(fetched[-1] - fetched[0], evidence["refused"])
+                host = fleet.hosts[0]
+                self.assertEqual(sorted(outcomes.items()), sorted(
+                    (row["sequence"], (row["outcome"], row["detail"])) for row in self.ledger
+                    if row["host_session"] == host.session and row["sequence"] in outcomes
+                    and row["outcome"] != "leased"))
+                self.assertEqual([], [row["detail"] for row in self.ledger
+                                      if row["outcome"] == "lost" and row["host_session"] != host.session])
+                published = [entry[2] for entry in fleet.log if entry[:2] == ("stop-by", host.session)]
+                self.assertEqual(publications, len(published))
+                if published:
+                    self.assertEqual(host.leases[2]["stop_by"], published[0])
+                if name in ("three leases", "hung successor"):
+                    # Each renewal gives the running lease's 15-minute unit its 30-minute lease timeout from the
+                    # poll that renewed it, then the 25-minute idle stop and wind-down.
+                    renewals = [(stop_by, renewed[host.session, stop_by]) for stop_by in published
+                                if (host.session, stop_by) in renewed]
+                    self.assertTrue(renewals)
+                    self.assertEqual([math.ceil(listed_at) + (30 + 25) * 60 for _, listed_at in renewals],
+                                     [stop_by for stop_by, _ in renewals])
+                if name == "three leases":
+                    self.assertGreater(published[-1], host.leases[3]["stop_by"])
+                if name == "hung successor":
+                    # The lease behind the hung one was written once the first was accepted, past the hung lease's
+                    # renewal cap, so its stop time never reached the host.
+                    self.assertLess(published[-1], host.leases[3]["stop_by"])
+                    self.assertLess(host.power_off_at, host.leases[3]["stop_by"])
+
+    def test_host_its_stop_time_powers_off_loses_its_lease_to_the_stop_time(self):
+        # The first host's group hangs while its output still grows, so it is never judged stalled, until its watcher
+        # powers it off at its stop time, the end of its reservation, which the budget refuses to renew. Its lease is
+        # lost to the stop time, not as a benchmark failure or an infrastructure loss, and spends an attempt: proven by
+        # the watcher's line in its host archive with a failed exit, or, once that archive is lost, by its ending at the
+        # stop time it had applied once EC2 listed it live. Its replica goes to another host. Evidence of a Spot
+        # reclaim or notice, of the host's own stop, or of the controller's stop rules the stop time out, and a host
+        # whose every EC2 lookup failed was never observed live by EC2.
+        spot = RUN_CAMPAIGN.SPOT_TERMINATION
+        notice = "spot-interruption-notice"
+        unarchived = "instance-terminated-without-results:state_reason=Client.InstanceInitiatedShutdown"
+        stop_time = (RUN_CAMPAIGN.STOP_TIME, "reached its stop time {}")
+        lost = ("lost", f"worker exited: classification={RUN_CAMPAIGN.STOP_TIME}")
+        host_exit = FakeUnitHost.exit
+        for script, evidence, ended, lease in (
+                ("hang", {}, stop_time, lost),
+                ("hang-unarchived", {}, stop_time, lost),
+                ("hang", {"status": 0}, ("stopped", None), None),
+                ("hang", {"status": 43}, ("retryable-spot", notice), ("interrupted", notice)),
+                ("hang", {"interrupted": True}, ("retryable-spot", notice), ("interrupted", notice)),
+                ("hang", {"reclaimed": "once"}, ("retryable-spot", spot), ("interrupted", notice)),
+                ("hang", {"stopped": True}, ("benchmark-failure", None),
+                 ("lost", "worker exited: classification=benchmark-failure")),
+                ("hang-unarchived", {"reclaimed": True}, ("retryable-spot", spot), ("interrupted", notice)),
+                ("hang", {"notice": True}, ("retryable-spot", notice), ("interrupted", notice)),
+                ("hang-unarchived", {"notice": True}, ("retryable-infrastructure", unarchived),
+                 ("interrupted", notice)),
+                ("hang-unarchived", {"stopped": True}, ("retryable-infrastructure", unarchived),
+                 ("lost", "worker exited: classification=retryable-infrastructure")),
+                ("hang-unarchived", {"unwatched": True}, ("retryable-infrastructure", unarchived),
+                 ("lost", "worker exited: classification=retryable-infrastructure")),
+                ("stall", {"watcher": True}, ("controller-abort", "terminated by the controller"),
+                 ("lost", RUN_CAMPAIGN.STALLED))):
+
+            def end(host, status, stop_time=False, evidence=evidence):
+                # As the first host ends: its exit status, a Spot interruption record, a final stopped or interrupted
+                # heartbeat for its lease that landed first, as the worker's is when its interruption record is not,
+                # and the watcher's line in its log, as evidence gives them.
+                if host.number == 1 and (stop_time or evidence.get("watcher")):
+                    unit_id = host.leases[host.sequence].get("unit_id")
+                    if evidence.get("notice"):
+                        host.interrupt(unit_id, running_on=True)
+                    for state in ("stopped", "interrupted"):
+                        if evidence.get(state):
+                            host.heartbeat(unit_id, state)
+                    return host_exit(host, evidence.get("status", status), stop_time=True)
+                return host_exit(host, status, stop_time)
+
+            set_state, instances = FakeUnitFleet.set_state, FakeUnitFleet.instances
+
+            def reclaim(fleet, host, state, reason="", evidence=evidence):
+                # EC2 gives the first host's end a Spot reclaim's reason.
+                if host.number == 1 and evidence.get("reclaimed") and state != "running":
+                    reason = spot
+                return set_state(fleet, host, state, reason)
+
+            first_lookups = []
+
+            def describe(fleet, region, evidence=evidence, first_lookups=first_lookups):
+                # Every EC2 lookup fails while the first host runs, or EC2 reports its Spot reclaim's reason only in
+                # its first lookup after the host ended, as its instance takes a minute to shut down.
+                if evidence.get("unwatched") and fleet.hosts and fleet.hosts[0].status is None:
+                    raise cloud.CloudError("RequestLimitExceeded")
+                listed = instances(fleet, region)
+                if evidence.get("reclaimed") == "once" and fleet.hosts and fleet.hosts[0].status is not None:
+                    first = fleet.hosts[0].instance_id
+                    listed = [replace(instance, state_reason="") if instance.id == first and first_lookups else instance
+                              for instance in listed]
+                    first_lookups.append(first)
+                return listed
+
+            with self.subTest(script=script, **evidence), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(FakeUnitHost, "exit", end), patch.object(FakeUnitFleet, "set_state", reclaim), \
+                    patch.object(FakeUnitFleet, "instances", describe), \
+                    patch.object(RUN_CAMPAIGN.telemetry.Telemetry, "count", autospec=True) as count, \
+                    patch.object(RUN_CAMPAIGN.telemetry.Telemetry, "event", autospec=True) as event, \
+                    self.dispatchers() as dispatchers:
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}}, leaked=lambda host: (
+                    evidence.get("reclaimed") == "once" and host.number == 1 and fleet.time() - host.ended_at < 60))
+                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-like"], 4, 2, extend=False)
+                host = fleet.hosts[0]
+                self.assertEqual(script != "stall", ("power-off", host.session) in fleet.log)
+                attempts = [row for row in RUN_CAMPAIGN.read_attempts(result_root / "job-attempts.tsv")
+                            if int(row["host_epoch"]) == int(host.epoch) and row["outcome"] not in (
+                                "starting", "started", "terminating")]
+                detail = ended[1] and ended[1].format(host.power_off_at)
+                self.assertEqual([(ended[0], detail)],
+                                 [(row["outcome"], detail and row["detail"].split("; ")[0]) for row in attempts])
+                if lease:
+                    self.assertEqual(lease, next((row["outcome"], row["detail"]) for row in self.ledger
+                                                 if row["host_session"] == host.session and
+                                                 row["outcome"] != "leased" and row["sequence"] == "1"))
+                self.assertEqual(script == "stall", bool(host.terminations))
+                # A stop-time end is counted and reported with the lease it lost, which spent the item's attempt.
+                counted = ended == stop_time
+                self.assertEqual(int(counted), [entry.args[1] for entry in count.call_args_list].count(
+                    "regulator_stop_time_hosts"))
+                self.assertEqual([f"stop time: {host.session} {detail}; it lost lease 1, which spends an attempt"]
+                                 if counted else [], [entry.args[2] for entry in event.call_args_list
+                                                       if entry.args[1] == RUN_CAMPAIGN.STOP_TIME])
+                if counted:
+                    identity = next(identity for identity, item in dispatchers[0][0].items.items()
+                                    if item.platform == host.platform and
+                                    item.unit_id == host.leases[1]["unit_id"])
+                    self.assertEqual(1, dispatchers[0][0].failures[identity])
+
     def test_termination_that_keeps_failing_leaks_from_its_first_request(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             # EC2 refuses to terminate the stalled host for half an hour, and the controller restarts ten minutes
@@ -4583,6 +5067,80 @@ class TestUnitWorkers(unittest.TestCase):
             # restarted controller extends its reservation from there.
             self.assertEqual({epoch: stop_by for epoch, (_, stop_by) in dispatchers[0][1].items()},
                              {epoch: stopped[epoch] for epoch in dispatchers[0][1]})
+
+    def test_restart_keeps_and_republishes_a_renewed_stop_time(self):
+        # Two hosts run 15-minute units slowed to 2.5 times their estimates while their output grows. The controller
+        # renews each host's reservation past every lease it wrote the host, and S3 takes the renewal's first
+        # publication, refuses it once, or refuses every one for the first host. A controller that stops just after
+        # the first such publication restarts, takes each host's stop time from its renewed reservation, and publishes
+        # it again at once, though S3 then refuses to list the first host's uploads until past the stop time that host
+        # applied; so does one that stops after the first publication of all, a later lease's stop time, which its
+        # reservation equals. One that runs on retries a refused publication each loop, a renewal's or that later
+        # lease's, until it finds the host ended, though its instance takes five minutes to shut down.
+        for refusals, restart, renewal in ((0, True, False), (0, True, True), (1, True, True), (1, False, False),
+                                           (1, False, True), (math.inf, False, True)):
+            with self.subTest(refusals=refusals, restart=restart, renewal=renewal), \
+                    tempfile.TemporaryDirectory() as temporary:
+                units = synthetic_units(900, slow=4)
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units, timed=True, pace=2.5,
+                                      unit_scripts=dict.fromkeys(units, "progress"),
+                                      leaked=lambda host: host.number == 1 and fleet.time() - host.ended_at < 300)
+                put = fleet.put
+                renewed, renewals, attempts, restart_due = {}, {}, [], [restart]
+
+                def publish(region, bucket, key, body, refusals=refusals, restart_due=restart_due, renewal=renewal,
+                            **options):
+                    document = json.loads(body) if key.endswith("/input/stop-by.json") else None
+                    if document:
+                        session = document["host_session"]
+                        attempts.append((session, fleet.time()))
+                        host = next(host for host in fleet.hosts if host.session == session)
+                        if not renewal or session in renewed or document["stop_by"] > max(
+                                lease.get("stop_by", 0) for lease in host.leases.values()):
+                            renewed.setdefault(session, document["stop_by"])
+                            if restart_due[0]:
+                                restart_due[0] = False
+                                fleet.abort_after = fleet.sleeps + 1
+                            tries = renewals.setdefault(session, [])
+                            tries.append(document["stop_by"])
+                            if len(tries) <= refusals and (refusals == 1 or session == fleet.hosts[0].session):
+                                raise cloud.CloudError("SlowDown")
+                    return put(region, bucket, key, body, **options)
+
+                fleet.put = publish
+                if restart:
+                    with self.assertRaisesRegex(SystemExit, "controller stopped"):
+                        self.run_phase(Path(temporary), fleet, "smoke", ["slow"], 2, 1)
+                    fleet.abort_after = None
+                    self.assertEqual(not refusals, all(("stop-by", *entry) in fleet.log for entry in renewed.items()))
+                    listing, unlisted = fleet.list, fleet.hosts[0].power_off_at + 2 * RUN_CAMPAIGN.UNIT_POLL_SECONDS
+
+                    def refuse(region, bucket, prefix, listing=listing, unlisted=unlisted):
+                        if prefix == fleet.hosts[0].result_prefix and fleet.time() < unlisted:
+                            raise cloud.CloudError("SlowDown")
+                        return listing(region, bucket, prefix)
+
+                    fleet.list = refuse
+                resumed_from = len(fleet.log)
+                epochs = {host.session: int(host.epoch) for host in fleet.hosts}
+                with self.dispatchers() as dispatchers:
+                    self.run_phase(Path(temporary), fleet, "smoke", ["slow"], 2, 1)
+                if restart:
+                    self.assertEqual(renewed, {session: dispatchers[0][1][epochs[session]][1] for session in renewed})
+                first = fleet.hosts[0]
+                published = {session: stop_by for session, stop_by in renewed.items()
+                             if refusals < math.inf or session != first.session}
+                for session, stop_by in published.items():
+                    # A restarted controller publishes the stop time it recovered before any other; one that ran on
+                    # publishes the refused renewal at a retry.
+                    landed = [entry[2] for entry in fleet.log[resumed_from:] if entry[:2] == ("stop-by", session)]
+                    if restart:
+                        self.assertEqual(stop_by, landed[0])
+                    else:
+                        self.assertIn(stop_by, landed)
+                self.assertEqual([], [row["detail"] for row in self.ledger if row["outcome"] == "lost"])
+                self.assertEqual([], [at for session, at in attempts
+                                      if session == first.session and at > first.ended_at])
 
     def test_resource_the_fleet_cannot_account_for_stops_spending_and_pauses_nothing(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
@@ -5021,15 +5579,19 @@ class TestUnitWorkers(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "controller stopped"):
                 self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1,
                                purchases={"r8i": "on-demand"}, on_demand=False)
-            waiting = self.budget.reserve.call_args_list[-1].args[1]
+            reserved = self.budget.reserve.call_args_list[-1]
+            waiting, owner = reserved.args[1:3]
             self.assertEqual(("r8i", "on-demand"), (waiting.platform.name, waiting.market))
             # The controller stopped after the reservation, before the launch.
-            fleet.reservations = [{"campaign_id": "campaign", "logical_identity": waiting.logical_identity,
-                                   "host_epoch": waiting.host_epoch, "attempt": waiting.attempt}]
+            fleet.reservations[waiting.host_epoch] = {
+                "campaign_id": "campaign", "logical_identity": waiting.logical_identity, "owner": owner,
+                "host_epoch": waiting.host_epoch, "attempt": waiting.attempt,
+                "reserved_until": reserved.kwargs["until"]}
             fleet.abort_after = None
             self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1,
                            purchases={"r8i": "on-demand"})
             self.budget.release.assert_any_call("campaign", waiting.host_epoch, cleanup_verified=True)
+            self.assertEqual({}, fleet.reservations)
             # The On-Demand platform's every host was On-Demand.
             self.assertEqual({"on-demand"}, {host.market for host in fleet.hosts if host.platform == "r8i"})
 

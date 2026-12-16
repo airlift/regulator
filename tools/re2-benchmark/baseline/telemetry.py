@@ -45,7 +45,9 @@ GAUGES = {
     "regulator_worker_group_estimated_seconds": "The estimated seconds of the group a worker runs",
     "regulator_worker_group_elapsed_seconds": ("The seconds since the start of the group a worker runs, as the "
                                                "controller places it at the worker's latest progress (a heartbeat, "
-                                               "a group upload, or the controller's adoption of its lease)"),
+                                               "a group upload, or the controller's adoption of its lease) as it "
+                                               "first sees the group run; the group's later heartbeats leave that "
+                                               "start in place"),
 }
 # The gauges whose series each stand for a condition, a launch refusal or a worker's or phase's state: a series an
 # earlier loop observed and the latest does not reads 0, so a panel's current value shows the condition cleared
@@ -56,6 +58,7 @@ COUNTERS = {
     "regulator_idle_stops": "Hosts that stopped themselves idle, by whether their pool had work queued",
     "regulator_interruptions": "Hosts a Spot reclaim ended",
     "regulator_stalled_hosts": "Hosts stopped for a lease that outran its timeout",
+    "regulator_stop_time_hosts": "Hosts their stop-time watcher powered off at the end of their reservation",
 }
 
 

@@ -6,11 +6,17 @@ set -euo pipefail
 # A lease names the unit's measured groups to run, in order; the worker uploads
 # each group's result as soon as the group finishes, so a Spot notice loses only
 # the group it interrupts. Each work lease names the host's new stop time, which
-# the worker records for the host's power-off. The worker heartbeats only as a
-# lease starts, as each of its groups completes, and as it stops or is
-# interrupted. The controller judges a running lease stalled from its latest
-# progress (a heartbeat, a group upload, or its adoption), and a silent host
-# otherwise by its instance's state.
+# the worker records for the host's power-off. The worker heartbeats as a lease
+# starts, as each of its groups completes, and as it stops or is interrupted.
+# While a group runs, the worker measures its output every PROGRESS_SECONDS and
+# heartbeats again when it grew since the previous heartbeat attempt. The
+# controller judges a running lease stalled from its latest progress (a
+# heartbeat, a group upload, or its adoption), so a group that keeps writing
+# output outlives its lease timeout. It judges whether a silent host still runs
+# by its instance's state in EC2. While a lease progresses, the controller may
+# renew the host's reservation and publish the later stop time in the host's
+# stop-by object, which the worker reads every PROGRESS_SECONDS, so the group
+# runs past the stop time its lease gave while renewals are granted.
 # aws/README.md "Unit workers" specifies the S3 keys, schemas, and stop rules.
 
 if [[ $# -ne 2 ]]; then
@@ -33,11 +39,18 @@ REGION=${BASELINE_REGION:?BASELINE_REGION is required}
 BUCKET=${UNIT_WORKER_BUCKET:?UNIT_WORKER_BUCKET is required}
 LEASE_PREFIX=${UNIT_WORKER_LEASE_PREFIX:?UNIT_WORKER_LEASE_PREFIX is required}
 RESULT_PREFIX=${UNIT_WORKER_RESULT_PREFIX:?UNIT_WORKER_RESULT_PREFIX is required}
-# The host powers off at the epoch second this file holds; only a work lease extends it.
+# The host powers off at the epoch second this file holds; only a work lease or
+# the controller's renewal, in the stop-by object at this key, extends it.
 STOP_BY_FILE=${UNIT_WORKER_STOP_BY_FILE:?UNIT_WORKER_STOP_BY_FILE is required}
+STOP_BY_KEY=${UNIT_WORKER_STOP_BY_KEY:?UNIT_WORKER_STOP_BY_KEY is required}
 LIFETIME_SECONDS=${UNIT_WORKER_LIFETIME_SECONDS:-21600}
 IDLE_SECONDS=${UNIT_WORKER_IDLE_SECONDS:-600}
 POLL_SECONDS=${UNIT_WORKER_POLL_SECONDS:-5}
+# A running group's output is measured this often, well within the shortest
+# lease timeout, and the group heartbeats when it has grown since its last; the
+# host's stop-by object is read as often. The controller sets the interval; the
+# default serves a worker run on its own.
+PROGRESS_SECONDS=${UNIT_WORKER_PROGRESS_SECONDS:-300}
 # The CLI gives up on a socket after its connect and read timeouts, but a
 # request whose socket stays alive can outlive them, so coreutils timeout ends
 # each S3 call after the two together.
@@ -62,7 +75,7 @@ if [[ ! ${HOST_SESSION} =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]]; then
     echo "RE2_CAMPAIGN_HOST_SESSION is not a unit attempt host session: ${HOST_SESSION}" >&2
     exit 1
 fi
-for value_name in LIFETIME_SECONDS IDLE_SECONDS UPLOAD_SECONDS; do
+for value_name in LIFETIME_SECONDS IDLE_SECONDS PROGRESS_SECONDS UPLOAD_SECONDS; do
     if [[ ! ${!value_name} =~ ^[1-9][0-9]*$ ]]; then
         echo "UNIT_WORKER_${value_name} must be a positive number of seconds: ${!value_name}" >&2
         exit 1
@@ -241,7 +254,8 @@ heartbeat()
         > "${file}"
     # A failed heartbeat is retried as an upload is, since the controller
     # judges a running lease stalled from its latest progress (a heartbeat, a
-    # group upload, or its adoption).
+    # group upload, or its adoption). Every heartbeat of a lease replaces its
+    # last, so the key's modification time is the lease's latest heartbeat.
     if ! put_verified "${file}" "${RESULT_PREFIX}/heartbeat/${sequence}.json" 0 replace; then
         echo "Heartbeat upload failed for lease ${sequence}" >&2
     fi
@@ -482,12 +496,53 @@ read_lease()
 
 extend_stop_by()
 {
-    # Moves the host's power-off to a lease's stop time, never earlier. The
-    # controller covered that time in the fleet budget before writing the lease.
+    # Moves the host's power-off to a lease's or renewal's stop time, never
+    # earlier. The controller covered that time in the fleet budget before it
+    # wrote the lease or renewal.
     if (($1 > $(<"${STOP_BY_FILE}"))); then
         printf '%s\n' "$1" > "${STOP_BY_FILE}.new"
         mv "${STOP_BY_FILE}.new" "${STOP_BY_FILE}"
     fi
+}
+
+read_renewal()
+{
+    # Moves the host's power-off to the latest stop time the controller published
+    # for this host, in its stop-by object. Before the first publication there
+    # is no object, which a host without list permission reads as denied; that
+    # read, one that fails, and an object that is not this host's leave the stop
+    # time as it is, so the host stops at the end of the reservation it knows.
+    local file="${UNIT_ROOT}/stop-by.json"
+    local fields
+    local renewal_schema renewal_host renewal_campaign renewal_stop_by
+    if ! aws_cli s3api get-object --bucket "${BUCKET}" --key "${STOP_BY_KEY}" "${file}"; then
+        if ! grep -Eq 'NoSuchKey|AccessDenied' "${S3_ERRORS}"; then
+            cat "${S3_ERRORS}" >&2
+        fi
+        return 0
+    fi
+    if ! fields=$(jq -r '[.schema_version, .host_session, .campaign_id, .stop_by] | map(tostring) | @tsv' \
+            "${file}" 2>/dev/null); then
+        echo "Could not read the stop-by fields" >&2
+        return 0
+    fi
+    IFS=$'\t' read -r renewal_schema renewal_host renewal_campaign renewal_stop_by <<<"${fields}"
+    if [[ "${renewal_schema}" != 1 || "${renewal_host}" != "${HOST_SESSION}" ||
+            "${renewal_campaign}" != "${CAMPAIGN_ID}" || ! ${renewal_stop_by} =~ ^[1-9][0-9]*$ ]]; then
+        echo "Ignoring invalid or mismatched stop-by object: schema ${renewal_schema}, host ${renewal_host}," \
+            "campaign ${renewal_campaign}, stop time ${renewal_stop_by}" >&2
+        return 0
+    fi
+    extend_stop_by "${renewal_stop_by}"
+}
+
+output_bytes()
+{
+    # The bytes of every file under a group's directory, its worker log and the
+    # measurements' own outputs alike. A file removed while it is counted is
+    # left out rather than failing the worker.
+    { find "$1" -type f -exec wc -c {} + 2>/dev/null || true; } |
+        awk '$2 != "total" {bytes += $1} END {print bytes + 0}'
 }
 
 elapsed_since()
@@ -515,6 +570,12 @@ run_group()
     local upload_attempts
     local completion
     local environment
+    # When the group's output was last measured, its size at the last heartbeat,
+    # and its size now.
+    local measured_at
+    local polled_at
+    local heartbeat_bytes
+    local bytes
     local unit_attempt="${HOST_SESSION}/${sequence}"
     local prefix="${RESULT_PREFIX}/units/${sequence}/groups/${group_id}"
 
@@ -523,6 +584,9 @@ run_group()
     # One digest of a group's environment files: the host, its JVM, and its engines.
     python3 "${UNIT_TOOL}" copy-environment --source "${HOST_DIR}" --target "${unit_directory}"
     environment=$(python3 "${UNIT_TOOL}" environment-sha256 --directory "${unit_directory}")
+    # The heartbeat before the group, as the lease started or its previous group
+    # completed, saw none of its output; its environment files are in place.
+    heartbeat_bytes=$(output_bytes "${unit_directory}")
 
     unit_started=$(timestamp)
     # The unit leads its own process group, so an interruption stops all of it.
@@ -536,8 +600,29 @@ run_group()
             "${RUN_UNIT}" "${unit_id}" "${PROTOCOL}" "${replica_id}" "${group_id}" "${unit_directory}"
     ) > "${unit_directory}/worker-unit.log" 2>&1 &
     unit_pid=$!
+    measured_at=$(now)
     while kill -0 "${unit_pid}" 2>/dev/null; do
         pause
+        # A group still writing output heartbeats, so a slow host's group is not
+        # judged stalled; a silent one is judged from its latest progress. The
+        # host's stop-by object is read as often. A group that has exited makes
+        # neither call, so its result is not held up; the stop-by object is read
+        # once its result has landed.
+        polled_at=$(now)
+        if ((polled_at - measured_at >= PROGRESS_SECONDS)); then
+            measured_at=${polled_at}
+            bytes=$(output_bytes "${unit_directory}")
+            if kill -0 "${unit_pid}" 2>/dev/null; then
+                if ((bytes > heartbeat_bytes)); then
+                    heartbeat
+                    heartbeat_bytes=${bytes}
+                fi
+                # The heartbeat's upload may have outlasted the group.
+                if kill -0 "${unit_pid}" 2>/dev/null; then
+                    read_renewal
+                fi
+            fi
+        fi
     done
     wait "${unit_pid}" || unit_status=$?
     unit_pid=
@@ -592,11 +677,16 @@ run_group()
     check_notices
     put_verified "${completion}" "${prefix}/completion.json" || stop upload-failure 1
     finished_groups+=("${group_id}")
-    heartbeat
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${sequence}" "${unit_id}" "${replica_id}" "${group_id}" \
         "${outcome}" "${unit_status}" "${unit_attempt}" "${environment}" >> "${LEDGER}"
     rm -rf "${unit_directory}" "${archive}" "${completion}"
+    # The group is finished, so a notice from here on names no running group.
     unit_directory=
+    group_id=
+    heartbeat
+    # A renewal published while the group ended, which its loop skipped, is read
+    # before more work starts.
+    read_renewal
     group_status=${unit_status}
 }
 

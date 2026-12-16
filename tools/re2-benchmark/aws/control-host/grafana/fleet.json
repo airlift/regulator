@@ -379,7 +379,7 @@
     {
       "type": "table",
       "title": "Worker groups",
-      "description": "Each running worker's group with its estimated seconds, and the seconds since its latest progress (a heartbeat, a group upload, or its adoption) over that estimate.",
+      "description": "Each running worker's group with its estimated seconds, and the seconds since the group started, as the controller first saw it run after the worker's latest progress (a heartbeat, a group upload, or its adoption), over that estimate. The group's later heartbeats leave that start in place. A group whose lease has no progress for its lease timeout, twice the larger of the combined estimate of the lease's unfinished groups and 15 minutes, measured from its latest progress, has stalled, so a silent last group estimated at 15 minutes or more is lost soon after 200%, unless an earlier lease of its host is still open; a loaded host's group that keeps writing output heartbeats and may run past 200% without stalling.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -596,7 +596,7 @@
     {
       "type": "logs",
       "title": "Events",
-      "description": "The controller's events: starts, completions, pauses, failures, settings changes, leaks, leftovers and milestones.",
+      "description": "The controller's events: starts, completions, pauses, failures, stop-time ends, settings changes, leaks, leftovers and milestones.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
