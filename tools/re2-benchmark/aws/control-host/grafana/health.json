@@ -625,7 +625,7 @@
     {
       "type": "timeseries",
       "title": "Interruptions and stalls",
-      "description": "Spot interruptions and hosts stopped for a stalled lease, in each 15 minutes.",
+      "description": "Spot interruptions, hosts stopped for a stalled lease, and hosts classified stop-time, which their stop-time watcher powered off at the end of their reservation, in each 15 minutes.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -648,6 +648,15 @@
           "expr": "sum by (phase) (increase(regulator_stalled_hosts_total[15m]))",
           "legendFormat": "{{phase}} stalled",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (phase) (increase(regulator_stop_time_hosts_total[15m]))",
+          "legendFormat": "{{phase}} stop time",
+          "refId": "C"
         }
       ],
       "fieldConfig": {

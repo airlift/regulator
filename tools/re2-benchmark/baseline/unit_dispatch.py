@@ -205,6 +205,21 @@ def shows_worker_start(keys):
     return any(re.fullmatch(WORKER_EVIDENCE_PATTERN, key) for key in keys)
 
 
+def final_worker_states(objects):
+    """The states a unit worker's uploads, recovered into objects, show it ended in: "stopped" once the worker stopped
+    itself, and "interrupted" once it saw a Spot interruption notice, by its final heartbeat or its interruption
+    record. A heartbeat that cannot be read shows neither."""
+    states = {"interrupted"} if any(objects.glob(interruption_key("*"))) else set()
+    for path in objects.glob(heartbeat_key("*")):
+        try:
+            state = json.loads(path.read_text()).get("state")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if state in ("stopped", "interrupted"):
+            states.add(state)
+    return states
+
+
 def heartbeat_key(sequence):
     return f"heartbeat/{sequence}.json"
 
@@ -230,6 +245,12 @@ def result_key(sequence, group):
 def lease_key(metadata, sequence):
     """A worker's lease's full key in its bucket."""
     return f"{metadata['input_prefix']}/leases/{sequence}.json"
+
+
+def stop_by_key(metadata):
+    """A worker's stop-by object's full key in its bucket: the latest stop time the controller published for its host,
+    which the host reads while a group runs and once each group's result lands."""
+    return f"{metadata['input_prefix']}/stop-by.json"
 
 
 def recovered_keys(objects):
@@ -287,6 +308,15 @@ def write_leases(arguments, worker, documents):
         if not held:
             break
     return written
+
+
+def put_stop_by(arguments, worker, stop_by):
+    """Write the worker's stop-by object, replacing its last, so its host's stop time becomes stop_by. Raises
+    CloudError."""
+    document = {"schema_version": 1, "campaign_id": arguments.campaign_id, "host_session": worker.host_session,
+                "stop_by": stop_by}
+    arguments.cloud.put(worker.metadata["aws_region"], worker.metadata["bucket"], stop_by_key(worker.metadata),
+                        (json.dumps(document, sort_keys=True) + "\n").encode())
 
 
 def extract_unit_result(archive, directory):

@@ -199,7 +199,7 @@ there means the controller's telemetry is not arriving, which you report.
 | Spending stop | no launch or extension is admitted | Ask Dain, with the stop's reason from `status`. |
 | Phases paused | a phase is paused | Read its reason from `status`, and who paused it from the phase's `by` in the settings; a pause spends none of the phase's deadline. Resume a phase the controller paused once its cause has cleared, once per cause; a phase paused twice for one cause, ask. A pause or a drain Dain made is his, and `control` refuses to resume it for you. |
 | Leftovers | an ended host's prefix is not yet empty | Report; the controller retries every loop. |
-| Interruptions and stalls | no threshold | Report a sudden rise. |
+| Interruptions and stalls | no threshold | Report a sudden rise, and each host that reached its stop time. The stop-time panel counts hosts, some of which may have lost no lease; `status` counts the leases lost to a stop time under `lost`. Stop-time hosts while no fault pauses their phase mean renewals did not reach them, for a reason the fleet budget section of `tools/re2-benchmark/aws/README.md` lists. |
 | Faults and leaks | no threshold | Report each new line. |
 
 `authorized` is in the campaign's settings, `/regulator/campaign/campaign-settings.json`

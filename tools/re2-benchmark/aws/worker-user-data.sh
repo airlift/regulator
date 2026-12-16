@@ -9,9 +9,10 @@ RESULT_DIR=/var/tmp/re2-results
 mkdir -p "${RESULT_DIR}"
 exec > >(tee /var/log/re2-engineering-user-data.log) 2>&1
 
-# The host powers off at its stop time, whatever it is doing, and only a lease moves the time later. The
-# controller covered each stop time in its budget, so the host stops within its reservation even when the
-# controller has died or a step hangs. Its instance terminates on shutdown.
+# The host powers off at its stop time, whatever it is doing, and only a lease or the controller's renewal moves the
+# time later. The controller covered each stop time in its budget, so the host stops within its reservation even when
+# the controller has died or a step hangs. The watcher's line in this log tells the controller the stop time ended
+# the host. Its instance terminates on shutdown.
 HOST_STOP_BY_FILE=/var/tmp/re2-stop-by
 printf '%s\n' "${HOST_STOP_BY}" > "${HOST_STOP_BY_FILE}"
 (

@@ -50,10 +50,11 @@ report never reached the coordinator, so nothing acted until morning.
 - **Share**: the hosts a phase may hold now, recomputed every loop or pinned.
 - **Settings**: what may change during a run. **Frozen inputs**: what decides
   measurement validity and cannot.
-- **Pause** (phase): no new launches or leases; running leases finish and the
-  workers idle-stop. A phase paused for a fault still reports its hosts' boots
-  to the boot window and still stop-leases them at a stop. A pause spends none
-  of the phase's deadline (see [Progress and finish](#progress-and-finish)).
+- **Pause** (phase): no new launches or leases. Running leases may continue
+  until their hosts' stop times, and the workers idle-stop. A phase paused for
+  a fault grants no renewals. It still reports its hosts' boots to the boot
+  window and still stop-leases them at a stop. A pause spends none of the
+  phase's deadline (see [Progress and finish](#progress-and-finish)).
   **Drain**: no new launches; queued work goes to live workers until they
   stop. **Stop** (campaign): stop-lease every worker, prove cleanup, exit.
   **Spending stop**: no launch anywhere until cleared.
@@ -219,13 +220,18 @@ worth the AMI state.
 Hosts keep the CLI (`run-unit-worker.sh`, `run-host.sh`); they poll at a low
 rate and setup time is host time.
 
-- **Heartbeats at group boundaries only.** The worker heartbeated every
-  30 s through the CLI, a full Python process, on a 2-vCPU host during
+- **Heartbeats at group boundaries and on progress.** The worker heartbeated
+  every 30 s through the CLI, a full Python process, on a 2-vCPU host during
   measurement with no CPU pinning. It now uploads a heartbeat when a lease
   starts, when each group completes, and when it stops, retrying a failed one
-  as it does any upload. Liveness between
-  boundaries comes from the per-region `DescribeInstances`. The Spot-notice
-  check stays: one IMDS request, milliseconds, no process start.
+  as it does any upload, and while a group runs, at most every 5 minutes, when
+  the bytes of the files under the group's directory have grown since its last
+  heartbeat, reading as often the latest stop time the controller published
+  for its host. A loaded host's group that keeps writing output is not judged
+  stalled; a silent one is judged stalled from its lease's latest progress.
+  Heartbeats and uploads show a lease's progress; the per-region
+  `DescribeInstances` shows whether its instance lives. The Spot-notice check
+  stays: one IMDS request, milliseconds, no process start.
 - **Self-stop claim.** Before an idle stop the worker writes its own next
   lease `{"stop": true, "by": "worker"}` with `--if-none-match '*'`. If it
   wins, a later controller put of that sequence fails and the controller
@@ -235,17 +241,18 @@ rate and setup time is host time.
   has nothing queued.
 - **Teardown without a controller.** A worker needs no controller to end: it
   stops at its idle stop, its lease stop time, or its 6-hour lifetime, powers
-  off, and the instance terminates on shutdown. If the controller and the
-  control host die for good, every host finishes the lease it runs and the one
-  of slack, waits out its idle stop, and terminates; a host whose groups hang
-  powers off at its stop time instead. Worst case for 200 hosts: a host
-  admitted just before the controller died, whose two 15-minute units hang,
-  lasts its 20-minute boot allowance, both leases at twice their estimate, 10
-  idle minutes and 15 minutes of wind-down, about 105 minutes; at the 29th's
-  mix (91 r8i.large and 16 r9g.large at $0.10, 76 r9g.2xlarge at $0.28, about
-  $32 an hour) that is about $56, and about $21 at the 40 minutes a typical
-  lease and slack take. What remains is S3 objects only, swept by the buckets'
-  session lifecycle rule after a day or by the next controller.
+  off, and the instance terminates on shutdown. If the controller stays down,
+  even a progressing host powers off at its last applied stop time; a host
+  that finishes the lease it runs and the one of slack then waits out its idle
+  stop, or less if its lifetime or stop time comes first, and terminates.
+  Worst case for 200 hosts: a host admitted just before the controller died,
+  whose two 15-minute units hang, lasts its 20-minute boot allowance, both
+  leases at twice their estimate, 10 idle minutes and 15 minutes of wind-down,
+  about 105 minutes; at the 29th's mix (91 r8i.large and 16 r9g.large at
+  $0.10, 76 r9g.2xlarge at $0.28, about $32 an hour) that is about $56, and
+  about $21 at the 40 minutes a typical lease and slack take. What remains is
+  S3 objects only, swept by the buckets' session lifecycle rule after a day or
+  by the next controller.
 
 ### The scheduler loop
 
@@ -254,9 +261,10 @@ One loop, target under 30 s, every action a round trip:
 1. **Poll.** One `ListObjectsV2` per live session on a thread pool (about
    50 ms each; 200 sessions in under a second). A group's objects are deleted
    from S3 once accepted and retained locally, so a session's prefix holds
-   only its heartbeats, the current lease's uploads and its leases, and the
-   listing never grows over hours. One `DescribeInstances` per region,
-   filtered by the campaign tag, gives every host's state.
+   only its heartbeats, the current lease's uploads, its leases, the uploads
+   of groups that were not accepted, until cleanup, and the stop-by object
+   beside them. One `DescribeInstances` per region, filtered by the campaign
+   tag, gives every host's state.
 2. **Lease.** Every live worker is topped up to one lease of slack before any
    launch. A worker whose session has not reported yet keeps the leases it
    was launched with.
@@ -299,12 +307,33 @@ One loop, target under 30 s, every action a round trip:
 
 **Lost and stalled hosts.** A host whose instance is no longer pending or
 running is lost at once: its started lease is requeued and its unstarted one
-released, as today. A running host whose lease has passed its timeout
-(twice its unfinished groups' estimate) since its latest progress (a
-heartbeat, a group upload, or its adoption) is stalled: it gets a stop lease
-and is terminated, and its lease is requeued. A group upload S3 lists counts
-before it is accepted, and a restarted controller's adoption counts only for
-a lease that shows progress. The heartbeat ages of 10 and 30 minutes go.
+released, as today. A running host whose lease has passed its timeout (twice
+the larger of its unfinished groups' combined estimate and 15 minutes) since
+its latest progress (a heartbeat, a group upload, or its adoption) is stalled:
+it gets a stop lease and is terminated, and its lease is requeued. A group
+upload S3 lists counts before it is accepted, and a restarted controller's
+adoption counts only for a lease that shows progress. The heartbeat ages of 10
+and 30 minutes go. A lease that shows progress, has unfinished groups, and is
+not stalled has its host's reservation renewed before it runs out, if the
+budget admits it, until it has run three lease timeouts (six times the larger
+of its estimate and 15 minutes) since this controller first saw it run; the
+last renewal runs past that, and a restarted controller counts again from its
+adoption. The host reads its new stop time from S3 while its group runs and
+once the group's result lands. A host's stop time is always its reservation's
+end, so a host whose renewal does not come, for the reasons the
+[fleet budget](../aws/README.md#shared-fleet-budget) lists, powers off within
+its reservation, and its lease is lost to its stop time. The host does not
+acknowledge the stop time it read, since only a progressing group heartbeats,
+so the controller judges a stop-time end against the latest stop time it
+published.
+
+**Which lease is renewed.** A host runs its leases in order, so a later lease
+that settled or shows its own progress, or the host's claim of its idle stop,
+shows the host has moved on from those before it: their groups await
+acceptance, or a failed group ended one early and its other groups never run.
+The controller renews only the latest such lease, as it progresses, and judges
+none stalled while a lease before it is open, since an earlier lease's
+silence then says nothing about the host.
 
 **Boot window.** Hosts launched but not yet reporting are capped
 campaign-wide: 10 at first, doubling after each wave whose hosts all
@@ -371,7 +400,7 @@ budget's reservation is released at verified cleanup as today.
 | Leftover | none | retried, alert while it stands |
 | Phase fault: bad marker, changed frozen inputs, conflicting receipts, ledger error, exception in a worker phase's setup or dispatch | phase | paused with reason; others continue; alert; `resume` sets it up again once the completions its paused dispatch was gathering are gathered |
 | Exception in a reduction | phase | failed with reason, so the steps after it never start; others continue; alert |
-| Leak, account mismatch | campaign | spending stop; alert naming the resource; running leases finish |
+| Leak, account mismatch | campaign | spending stop; alert naming the resource; running leases finish only within their hosts' reservations |
 | Budget ceiling | campaign | spending stop for launches; alert |
 | Controller crash | process | systemd restarts it (`Restart=on-failure`, 30 s, five in 10 minutes then stop); recovery adopts live instances by tag from the ledgers; alert |
 | Control host lost | host | `control-host replace` from the Mac launches a new host onto the volume; hosts keep running on their slack meanwhile |
@@ -476,19 +505,19 @@ turns their S3 evidence into:
 - **Metrics** (Prometheus): loop seconds; the progress model above; per phase:
   workers by state, queued, accepted units and groups, unresolved, slack per
   worker (minimum and count at zero), boot-to-ready, idle stops (with and
-  without queued work), interruptions, stalled hosts, boot window, launch
-  refusals by reason, spend and spend rate; per region: vCPUs by market,
-  pending launches; `spending_stop`, phase state, settings version. A
-  refusal, worker state or phase state that has cleared reads 0, so a
+  without queued work), interruptions, stalled hosts, stop-time hosts, boot
+  window, launch refusals by reason, spend and spend rate; per region: vCPUs
+  by market, pending launches; `spending_stop`, phase state, settings version.
+  A refusal, worker state or phase state that has cleared reads 0, so a
   panel's current value never holds a stale one; a pool with no room for
   another host, or no need of one, is not launching, so it holds no refusal,
-  nor does a phase paused for a fault. A refusal waiting only on the boot window keeps its
-  age, and its reason is one of a fixed few, a failed capacity query's
-  error going only to the job attempt.
+  nor does a phase paused for a fault. A refusal waiting only on the boot
+  window keeps its age, and its reason is one of a fixed few, a failed
+  capacity query's error going only to the job attempt.
 - **Logs** (Loki): structured events: phase starts and completions, settings
-  changes with their actor, pauses, leaks, leftovers, restarts, milestones
-  (first host reporting, replica 1 accepted, phase complete), with the local
-  time in the line.
+  changes with their actor, pauses, stop-time ends, leaks, leftovers,
+  restarts, milestones (first host reporting, replica 1 accepted, phase
+  complete), with the local time in the line.
 - **Traces** (Tempo): one span per unit attempt, children leased, started,
   uploaded, accepted, from the lease ledger and the host's timestamps,
   emitted when the attempt settles.
@@ -705,6 +734,9 @@ Settled with Dain on 2026-10-30:
 11. All three stages before the 2.0 run, in one pull request.
 12. No migration of old campaign roots.
 13. Heartbeats at group boundaries only; liveness from instance state.
+    Superseded for heartbeats: a running group also heartbeats while its
+    output grows, so lease progress comes from heartbeats and uploads, and
+    instance liveness still from instance state.
 14. Workers tear down without a controller; the abandoned-run cost is bounded
     as above and leaves S3 objects only.
 15. The control host outlives the campaign; `finish` archives the raw root to

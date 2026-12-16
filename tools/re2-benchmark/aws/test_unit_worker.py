@@ -37,7 +37,13 @@ FAR_STOP_BY = 4102444800
 # checksum options, and every PUT but a heartbeat's, which replaces its lease's
 # last one, the conditional-write option. FAKE_RACING_LEASES holds
 # leases, by key, that the controller writes just before the worker's own put of
-# that key.
+# that key. Any call whose key or prefix is under FAKE_DENIED_CALLS, a write as
+# much as a read, is denied, as S3 answers a read of a missing key with
+# AccessDenied when the caller may not list it, and an object beside its key
+# with the suffix .next replaces it once it is read. Every call is logged to
+# calls.log as its operation, key, and virtual time, if any, and every PUT that
+# lands to puts.log as its key. Each completion marker that lands logs the
+# host's stop time as it lands to stop-by-at-markers.log.
 FAKE_AWS = r'''#!/usr/bin/env python3
 import base64, hashlib, json, os, sys
 from pathlib import Path
@@ -59,6 +65,12 @@ service, operation = positional[:2]
 path = root / options['--bucket'] / options.get('--key', '')
 target = options.get('--key', options.get('--prefix', ''))
 notice = Path(os.environ['FAKE_NOTICES']) / 'spot-instance-action'
+root.mkdir(parents=True, exist_ok=True)
+with (root / 'calls.log').open('a') as calls:
+    clock = Path(os.environ['FAKE_CLOCK']).read_text() if os.environ.get('FAKE_CLOCK') else '-'
+    calls.write(f'{operation} {target} {clock}\n')
+if any(fragment in target for fragment in json.loads(os.environ.get('FAKE_DENIED_CALLS', '[]'))):
+    sys.exit(f'An error occurred (AccessDenied) when calling the {operation} operation: Access Denied')
 if os.environ.get('FAKE_CLOCK') and any(
         fragment in target for fragment in json.loads(os.environ.get('FAKE_STALLED_CALLS', '[]'))):
     clock = Path(os.environ['FAKE_CLOCK'])
@@ -98,6 +110,8 @@ elif operation == 'get-object':
     if not path.is_file():
         sys.exit('An error occurred (NoSuchKey) when calling the GetObject operation')
     Path(positional[2]).write_bytes(path.read_bytes())
+    if path.with_name(path.name + '.next').is_file():
+        os.replace(path.with_name(path.name + '.next'), path)
 elif operation == 'put-object':
     body = Path(options['--body']).read_bytes()
     racing = json.loads(os.environ.get('FAKE_RACING_LEASES', '{}')).get(options['--key'])
@@ -116,6 +130,9 @@ elif operation == 'put-object':
     path.write_bytes(body)
     with (root / 'puts.log').open('a') as log:
         log.write(options['--key'] + '\n')
+    if options['--key'].endswith('/completion.json'):
+        with (root / 'stop-by-at-markers.log').open('a') as log:
+            log.write(Path(os.environ['UNIT_WORKER_STOP_BY_FILE']).read_text())
 '''
 
 # Instance metadata: a Spot notice exists once its file does.
@@ -140,9 +157,41 @@ if sys.argv[1:] != ['+%s']:
 print(int(float(Path(os.environ['FAKE_CLOCK']).read_text())))
 '''
 FAKE_SLEEP = r'''#!/usr/bin/env python3
-import os, sys
+import json, os, sys, time
 from pathlib import Path
 clock = Path(os.environ['FAKE_CLOCK'])
+runs = Path(os.environ['FAKE_RUNS'])
+
+
+def listed():
+    recorded = set()
+    for line in runs.read_text().splitlines() if runs.is_file() else []:
+        try:
+            run = json.loads(line)
+        except ValueError:
+            continue
+        recorded.add((f"lease-{run['sequence']}", f"group-{run['group']}"))
+    return all((group.parent.name, group.name) in recorded
+               for group in Path(os.environ['FAKE_UNIT_ROOT']).glob('lease-*/group-*'))
+
+
+# A sleep first waits until every group the worker started has recorded its run, so the worker's next measurement
+# finds the output the group wrote as it started; a minute of real time without that ends the wait.
+deadline = time.monotonic() + 60
+while not listed() and time.monotonic() < deadline:
+    time.sleep(0.01)
+# With FAKE_SLEEP_AFTER_GROUPS, it then waits until every group that has run is gone or a zombie, so the worker's
+# next look finds it exited.
+if os.environ.get('FAKE_SLEEP_AFTER_GROUPS') and runs.is_file():
+    for line in runs.read_text().splitlines():
+        stat = Path(f"/proc/{json.loads(line)['pid']}/stat")
+        while True:
+            try:
+                if stat.read_text().rsplit(')', 1)[-1].split()[0] == 'Z':
+                    break
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            time.sleep(0.01)
 # Replace the clock whole, so a concurrent reader never sees it empty.
 temporary = clock.with_name(f'{clock.name}.{os.getpid()}')
 temporary.write_text(str(float(clock.read_text()) + float(sys.argv[1])))
@@ -164,7 +213,15 @@ print(os.environ['FAKE_RESULT_BYTES'])
 # A unit's measured group as run-unit.sh measures it on a worker: it exits with
 # the status scripted for its lease, or for its lease and group as "<seq>/<group>".
 # A group scripted with a child starts one that outlives it unless its process
-# group is stopped.
+# group is stopped. A group scripted as quiet writes nothing to its log. One
+# scripted until [operation, fragment, count] runs until the fake S3 has logged
+# that many calls of the operation whose key holds the fragment, taking no
+# virtual time, and fails once a minute of real time passes without them or its
+# worker is gone, so a failed test leaves it running no longer. A group
+# scripted with once writes a measurement to a file of its own, beside its log,
+# as it starts. With grow, it keeps appending while it runs. A group writes its
+# log line and first measurement before it records its run, so a worker that
+# finds the run recorded finds that output.
 FAKE_RUN_UNIT = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -174,20 +231,38 @@ units = json.loads(os.environ['FAKE_UNITS'])
 behavior = units.get(f'{sequence}/{group}', units.get(sequence, {}))
 notices = Path(os.environ['FAKE_NOTICES'])
 child = subprocess.Popen(['sleep', '600']).pid if behavior.get('child') else None
+if not behavior.get('quiet'):
+    print(f'measuring lease {sequence} group {group}', flush=True)
+if behavior.get('once') or behavior.get('grow'):
+    with open(Path(directory) / 'measurements.out', 'a') as measurements:
+        measurements.write('measured a row\n')
 with open(os.environ['FAKE_RUNS'], 'a') as runs:
     runs.write(json.dumps({
         'sequence': int(sequence), 'unit_id': unit_id, 'protocol': protocol, 'replica': replica, 'group': group,
         'replica_environment': os.environ['RE2_CAMPAIGN_REPLICA_ID'], 'pid': os.getpid(), 'child': child,
         'order': os.environ.get('JONI_COMPARATOR_ORDER'),
     }) + '\n')
-print(f'measuring lease {sequence} group {group}', flush=True)
 if behavior.get('notice'):
     (notices / 'spot-instance-action').write_text('{"action": "terminate", "time": "2026-10-24T12:02:00Z"}')
     time.sleep(60)
 if behavior.get('rebalance'):
     (notices / 'events-recommendations-rebalance').write_text('{"noticeTime": "2026-10-24T12:00:00Z"}')
-# The sleep on PATH, so a unit on the virtual clock takes virtual time.
-subprocess.run(['sleep', str(behavior.get('seconds', 0))], check=True)
+if behavior.get('until'):
+    operation, fragment, count = behavior['until']
+    calls = Path(os.environ['FAKE_S3']) / 'calls.log'
+    deadline, worker = time.monotonic() + 60, os.getppid()
+    while sum(call[0] == operation and fragment in call[1] for call in map(
+            str.split, calls.read_text().splitlines() if calls.is_file() else [])) < count:
+        if time.monotonic() > deadline or os.getppid() != worker:
+            sys.exit(f'the fake S3 never logged {count} {operation} calls of {fragment}')
+        time.sleep(0.01)
+        if behavior.get('grow'):
+            with open(Path(directory) / 'measurements.out', 'a') as measurements:
+                measurements.write('measured a row\n')
+# The sleep on PATH, so a unit on the virtual clock takes virtual time; none for a group that takes none, since
+# with FAKE_SLEEP_AFTER_GROUPS a sleep would wait for this group to exit.
+if behavior.get('seconds'):
+    subprocess.run(['sleep', str(behavior['seconds'])], check=True)
 sys.exit(behavior.get('status', 0))
 '''
 
@@ -236,16 +311,17 @@ class Worker:
         self.stop_by = root / 'stop-by'
         self.stop_by.write_text(f'{FAR_STOP_BY}\n')
         self.runs_log = root / 'runs.jsonl'
+        self.units = root / 'units'
         self.environment = {
             **os.environ,
             'PATH': f'{binary}{os.pathsep}{os.environ["PATH"]}',
             'FAKE_S3': str(self.s3), 'FAKE_NOTICES': str(self.notices), 'FAKE_RUNS': str(self.runs_log),
-            'FAKE_UNITS': '{}',
+            'FAKE_UNITS': '{}', 'FAKE_UNIT_ROOT': str(self.units),
             'RE2_CAMPAIGN_ID': 'campaign', 'RE2_CAMPAIGN_PLATFORM': 'r8i', 'RE2_CAMPAIGN_HOST_SESSION': 'host-1',
             'BASELINE_PROTOCOL': 'smoke', 'BASELINE_REGION': 'us-west-2',
             'UNIT_WORKER_BUCKET': 'bucket', 'UNIT_WORKER_LEASE_PREFIX': 'input/leases',
             'UNIT_WORKER_RESULT_PREFIX': 'results', 'UNIT_WORKER_POLL_SECONDS': '0.05',
-            'UNIT_WORKER_STOP_BY_FILE': str(self.stop_by),
+            'UNIT_WORKER_STOP_BY_FILE': str(self.stop_by), 'UNIT_WORKER_STOP_BY_KEY': 'input/stop-by.json',
             'JONI_COMPARATOR_ORDER': 'forward',
             # macOS tar would add AppleDouble files to the bundles a Linux worker writes.
             'COPYFILE_DISABLE': '1',
@@ -267,7 +343,7 @@ class Worker:
         self.environment['FAKE_UNITS'] = json.dumps({str(key): value for key, value in (units or {}).items()})
         self.environment.update({f'UNIT_WORKER_{name.upper()}': str(value) for name, value in environment.items()})
         process = subprocess.Popen(
-            ['bash', str(self.script), str(self.host), str(self.root / 'units')], env=self.environment,
+            ['bash', str(self.script), str(self.host), str(self.units)], env=self.environment,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
             deadline = time.monotonic() + 60
@@ -346,8 +422,8 @@ class TestUnitWorker(unittest.TestCase):
             self.assertEqual([(f'host-1/{sequence}', group) for sequence, group in groups],
                              [(row['unit_attempt_id'], row['group_id']) for row in leases])
             self.assertEqual(['complete'] * 4, [row['outcome'] for row in leases])
-            # Each group's result and marker land as soon as the group finishes. The worker heartbeats only as each
-            # lease starts, as each group completes, and as it stops.
+            # Each group's result and marker land as soon as the group finishes. Groups this short heartbeat only as
+            # each lease starts, as each group completes, and as the worker stops.
             expected = []
             for sequence in (1, 2, 3):
                 expected.append(f'results/heartbeat/{sequence}.json')
@@ -424,6 +500,49 @@ class TestUnitWorker(unittest.TestCase):
             self.assertEqual(0, status, output)
             self.assertEqual(('idle', [1, 2]), (worker.stop_reason(), [run['sequence'] for run in worker.runs()]))
             self.assertEqual(f'{start + 300}\n', worker.stop_by.read_text())
+
+    def test_renewals_move_the_hosts_stop_time_only_later(self):
+        # The controller renews a progressing host's reservation in its stop-by object, which the worker reads each
+        # progress interval while a group runs, here twice on the virtual clock, and once more as the group's result
+        # lands. A renewal to a later time moves the host's power-off, and one replaced between reads moves it again;
+        # an earlier one, one for another host or campaign, none, or a read S3 denies, as it does before the first
+        # renewal for a host that may not list the key, leaves the lease's. A group that exits before its first
+        # interval still moves the power-off to the renewal published while it ran.
+        stop_by = 2000000000
+        renewal = {'schema_version': 1, 'campaign_id': 'campaign', 'host_session': 'host-1'}
+        later, latest = {**renewal, 'stop_by': stop_by + 600}, {**renewal, 'stop_by': stop_by + 1200}
+        running = {'quiet': True, 'until': ['get-object', 'stop-by.json', 2]}
+        for documents, denied, group, expected in (([later], False, running, stop_by + 600),
+                                                   ([later, latest], False, running, stop_by + 1200),
+                                                   ([{**renewal, 'stop_by': stop_by - 600}], False, running, stop_by),
+                                                   ([{**later, 'host_session': 'host-0'}], False, running, stop_by),
+                                                   ([{**later, 'campaign_id': 'other'}], False, running, stop_by),
+                                                   ([], False, running, stop_by),
+                                                   ([], True, running, stop_by),
+                                                   ([later], False, {'quiet': True}, stop_by + 600)):
+            with self.subTest(documents=documents, denied=denied, group=group), \
+                    tempfile.TemporaryDirectory() as temporary:
+                worker = Worker(Path(temporary), clock=True)
+                worker.stop_by.write_text(f'{stop_by - 600}\n')
+                worker.write_lease(lease(1, 'first', stop_by=stop_by))
+                worker.write_lease(lease(2, stop=True))
+                key = worker.bucket / 'input' / 'stop-by.json'
+                for document, path in zip(documents, (key, key.with_name('stop-by.json.next'))):
+                    path.write_text(json.dumps(document))
+                if 'until' not in group:
+                    worker.environment['FAKE_SLEEP_AFTER_GROUPS'] = '1'
+                if denied:
+                    worker.environment['FAKE_DENIED_CALLS'] = json.dumps(['stop-by.json'])
+                status, output = worker.run({1: group}, progress_seconds=5)
+
+                self.assertEqual(0, status, output)
+                self.assertEqual(0, worker.json('units/1/groups/1/completion.json')['exit_status'])
+                self.assertEqual(f'{expected}\n', worker.stop_by.read_text())
+                # A running group's reads moved it before its marker; the read after the marker moves it once more.
+                self.assertEqual(f'{expected if "until" in group else stop_by}\n',
+                                 (worker.s3 / 'stop-by-at-markers.log').read_text())
+                self.assertNotIn('AccessDenied', output)
+                self.assertNotIn('NoSuchKey', output)
 
     def test_worker_runs_the_build_phases_engine_build_lease(self):
         # The controller leases a platform's engine build as the build phase's one unit, named rather than hashed.
@@ -533,6 +652,39 @@ class TestUnitWorker(unittest.TestCase):
                 elif expected_reason == 'lease-unreadable':
                     self.assertEqual(12, len(attempts))
 
+    def test_running_group_heartbeats_at_most_once_an_interval_while_its_output_grows(self):
+        # On the virtual clock, with a 5-second progress interval. A group whose output keeps growing, in any file
+        # it writes, heartbeats at each interval, so the controller does not judge a slow host's group stalled. One
+        # that writes only its log, once, and falls silent heartbeats once, at the first of three intervals, and one
+        # that writes nothing heartbeats only as its lease starts. One whose output grew but that exited before its
+        # worker measured it, a 1-second interval in, sends none.
+        for behavior, progress, heartbeats in (
+                ({'grow': True, 'quiet': True, 'until': ['put-object', 'heartbeat/1.json', 4]}, 5, 3),
+                ({'until': ['get-object', 'stop-by.json', 3]}, 5, 1),
+                ({'quiet': True, 'until': ['get-object', 'stop-by.json', 3]}, 5, 0),
+                ({'once': True, 'quiet': True}, 1, 0)):
+            with self.subTest(behavior=behavior), tempfile.TemporaryDirectory() as temporary:
+                worker = Worker(Path(temporary), clock=True)
+                worker.write_lease(lease(1, 'first'))
+                worker.write_lease(lease(2, stop=True))
+                if 'until' not in behavior:
+                    worker.environment['FAKE_SLEEP_AFTER_GROUPS'] = '1'
+                status, output = worker.run({1: behavior}, progress_seconds=progress)
+
+                self.assertEqual(0, status, output)
+                self.assertEqual(0, worker.json('units/1/groups/1/completion.json')['exit_status'])
+                calls = [call.split() for call in (worker.s3 / 'calls.log').read_text().splitlines()]
+                result = next(index for index, call in enumerate(calls)
+                              if call[:2] == ['put-object', 'results/units/1/groups/1/result.tar.gz'])
+                running = [float(call[2]) for call in calls[:result] if call[0] == 'put-object']
+                # Every upload before the group's result is a heartbeat, and each lands.
+                puts = worker.puts()
+                self.assertEqual(['results/heartbeat/1.json'] * len(running),
+                                 puts[:puts.index('results/units/1/groups/1/result.tar.gz')])
+                # The heartbeats beyond the one that started the lease, each an interval after the one before.
+                self.assertEqual([progress] * heartbeats,
+                                 [later - earlier for earlier, later in zip(running, running[1:])])
+
     def test_failed_heartbeat_is_retried(self):
         # The heartbeat as the lease starts fails once, hanging until its timeout on a virtual clock, and its retry
         # lands before the group's result.
@@ -551,18 +703,21 @@ class TestUnitWorker(unittest.TestCase):
     def test_spot_notice_during_lease_acquisition_or_upload_is_bundled_within_two_minutes(self):
         # Every S3 call stalls until just before its timeout. A notice during the lease's listing or download
         # interrupts the host before its unit starts; one during the unit's result or completion upload
-        # interrupts it with that unit; and one during a stop's heartbeat makes the stop an interruption.
-        for trigger, unit, environment in (
-                ('list-objects-v2', None, {}),
-                ('get-object', None, {}),
-                ('result.tar.gz', UNIT['first'], {}),
-                ('completion.json', UNIT['first'], {}),
-                ('"state": "stopped"', None, {'lifetime_seconds': 1})):
+        # interrupts it with that unit's group running; one during the read of its stop-by object after the group
+        # finished interrupts it with no group running, the group's ledger row already written; and one during a
+        # stop's heartbeat makes the stop an interruption.
+        for trigger, unit, running, finished, environment in (
+                ('list-objects-v2', None, None, [], {}),
+                ('get-object', None, None, [], {}),
+                ('result.tar.gz', UNIT['first'], '1', [], {}),
+                ('completion.json', UNIT['first'], '1', [], {}),
+                ('stop-by.json', UNIT['first'], None, ['1'], {}),
+                ('"state": "stopped"', None, None, [], {'lifetime_seconds': 1})):
             with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as temporary:
                 worker = Worker(Path(temporary), clock=True)
                 worker.write_lease(lease(1, 'first'))
                 worker.environment.update({
-                    'FAKE_STALLED_CALLS': json.dumps(['input/leases/', 'results/']),
+                    'FAKE_STALLED_CALLS': json.dumps(['input/leases/', 'input/stop-by.json', 'results/']),
                     'FAKE_NOTICE_DURING_STALLED_CALL': trigger})
                 status, output = worker.run(**environment)
 
@@ -574,7 +729,11 @@ class TestUnitWorker(unittest.TestCase):
                 uploaded = next(float(end) for _, key, _, end in calls if key == 'results/events/1-interrupted.tar.gz')
                 self.assertLessEqual(uploaded - notice, 120)
                 with tarfile.open(worker.object('events/1-interrupted.tar.gz')) as bundle:
-                    self.assertEqual(unit, json.load(bundle.extractfile('interruption.json'))['unit_id'])
+                    record = json.load(bundle.extractfile('interruption.json'))
+                self.assertEqual((unit, running, finished),
+                                 (record['unit_id'], record['running_group'], record['finished_groups']))
+                with (worker.host / 'worker-leases.tsv').open() as ledger:
+                    self.assertEqual(finished, [row['group_id'] for row in csv.DictReader(ledger, delimiter='\t')])
 
     def test_spot_notice_during_a_large_result_upload_still_uploads_the_interruption_bundle(self):
         # A 224 MiB result stretches its upload attempts past the whole interruption budget; the notice that

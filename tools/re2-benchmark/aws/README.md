@@ -174,38 +174,71 @@ allowance in a region of its list.
 `fleet-state.json` at the campaign root holds the campaign's reservations,
 changed under `fleet-budget.lock`. It counts instances, outstanding requests,
 and launches not yet visible to EC2. Each host's reservation holds its hours
-and cost only until a stop time that covers the work it was issued, so a fleet
-admits as many hosts as the work they hold, not their whole lifetimes, can pay
-for:
+and cost only for the work it was issued, each lease at its lease timeout, so
+a fleet admits as many hosts as the work they hold, not their whole
+lifetimes, can pay for:
 
 - A launch reserves the host's boot allowance of 20 minutes, a first lease of
   its pool's longest queued item, the worker's 10-minute idle stop, a 15-minute
   wind-down for its final uploads, and 15 minutes of teardown until verified
   cleanup.
-- The controller budgets a lease at twice its groups' estimate, or twice the
-  15-minute unit budget when that is longer. Before issuing one, it extends
-  the reservation to cover each lease the host would hold at that allowance,
-  run one after another from now, or from the end of its boot allowance, then
-  its idle stop, wind-down, and teardown. A lease the budget refuses is not
-  issued; a worker holding no other lease gets a stop lease instead.
+- The controller budgets a lease at its lease timeout: twice its groups'
+  estimate, or twice the 15-minute unit budget when that is longer. Before
+  issuing one, it extends the reservation to cover each lease the host would
+  hold at that allowance, run one after another from now, or from the end of
+  its boot allowance, then its idle stop, wind-down, and teardown. A lease the
+  budget refuses is not issued; a worker holding no other lease gets a stop
+  lease instead.
+- While a lease progresses, the controller renews its host's reservation
+  before it runs out. A lease progresses while it still has unfinished groups
+  and the controller has observed its progress, a heartbeat naming its unit, a
+  group upload, or its adoption, within its lease timeout; a heartbeat naming
+  no unit, which a host sends as it stops between leases, is no progress. The
+  controller considers a renewal once the host's stop time is within 35
+  minutes of now: the worker's 10-minute idle stop, its 15-minute wind-down,
+  and 10 minutes for the host to read the renewal. It extends the reservation
+  to the lease's unfinished groups at their lease timeout from now, each later
+  lease at its lease timeout, then the idle stop, wind-down, and teardown,
+  unless the budget already funds a later stop time. Once the budget admits
+  that, the controller publishes the host's new stop time in its stop-by
+  object, which the host reads while a group runs and once each group's result
+  lands. Extensions of a lease stop once it has run three lease timeouts, six
+  times its whole estimate or 90 minutes if that is longer, since the
+  controller first saw it run, so the last renewal runs past that and a
+  restarted controller counts again from its adoption. A later lease raises
+  the reservation too, and since the host reads that stop time only once it
+  starts that lease, the controller publishes it on its next poll while the
+  running lease progresses, unless that lease has passed its cap. A restarted
+  controller publishes each adopted host's stop time again, since its
+  predecessor's publication may never have landed. The controller renews only
+  the latest lease that shows the host ran it, and judges none stalled while a
+  lease before it is open, as
+  [the design](../baseline/CAMPAIGN_CONTROL.md#the-scheduler-loop) explains.
+  Two corners can skip a renewal: a host's claim of its idle stop that
+  collides with the controller's stop lease, and a heartbeat the controller
+  could not read.
 - Admission and every extension must keep the completed hosts' actual hours,
   plus each reservation's hours to its stop time, or to now once a host ran
   longer, within `max_machine_hours`, and their cost within `max_usd`.
 
 At $0.10 an `r8i.large` hour, a launch's 90 minutes reserve $0.15, and each
 lease of a 15-minute unit is budgeted at $0.05 more. These are estimates: a
-lease that outruns its allowance leaves the next extension, counted from now,
-to cover the extra time. The earlier reservation of a worker's whole
-7.75-hour wrapper lifetime held $0.78, so $10 admits 66 such launches where it
-admitted 12.
+lease that outruns its allowance is renewed from now while it progresses. The
+earlier reservation of a worker's whole 7.75-hour wrapper lifetime held $0.78,
+so $10 admits 66 such launches where it admitted 12.
 
-The host enforces the same stop time: it powers off at the time its launch or
-its latest lease names, whatever it is doing, as [unit workers](#unit-workers)
-describes. So a host whose controller died stops within its reservation.
-Reservations remain until verified cleanup, which charges the host's actual
-hours; crashes never expire them, and one past its stop time counts as spent
-to now until then. A
-rejected work unit follows the [unit dispatch](#unit-dispatch) retry rules.
+The host enforces the same stop time: it powers off at the time its launch,
+its latest lease, or the latest stop time it read from its stop-by object
+names, whatever it is doing, as [unit workers](#unit-workers) describes. A
+lease that needs a renewal and gets none ends at its host's stop time, lost to
+it, and spends an attempt. A renewal does not reach the host when its lease
+shows no progress or has passed its renewal cap, when the budget refuses it,
+or when the controller has paused the phase for a fault, could not list the
+host's uploads, could not publish the stop time, or has stopped; nor when the
+host never reads it. Reservations remain until verified cleanup, which charges
+the host's actual hours; crashes never expire them, and one past its stop
+time counts as spent to now until then. A rejected work unit follows the
+[unit dispatch](#unit-dispatch) retry rules.
 A fault while the controller sets up, recovers or dispatches a phase, through
 changed frozen inputs, a completion marker unlike its lease, conflicting
 accepted identities, a ledger error, or any other error, pauses that phase
@@ -694,13 +727,14 @@ gauges, which `baseline/telemetry.py` lists: the progress model (each worker's
 group with its estimated and elapsed seconds, work left, correction, and
 finish by pool), workers by state, queued and accepted work, slack, launch
 refusals by reason, the boot window, spend, phase states, and the loop's
-seconds. It counts idle stops, Spot interruptions, and stalled hosts; logs its
-events (starts, completions, pauses, failures, settings changes with their
-actor, leaks, leftovers, and milestones) with the local Pacific time in each
-line; and traces each unit attempt as it settles, with its leased, started,
-uploaded, and accepted steps. Export runs on the SDK's own threads, so a
-collector that is down drops what it misses and the loop goes on; the
-controller's journal still has every event's line.
+seconds. It counts idle stops, Spot interruptions, stalled hosts, and hosts
+that reached their stop time; logs its events (starts, completions, pauses,
+failures, stop-time ends, settings changes with their actor, leaks, leftovers,
+and milestones) with the local Pacific time in each line; and traces each unit
+attempt as it settles, with its leased, started, uploaded, and accepted steps.
+Export runs on the SDK's own threads, so a collector that is down drops what
+it misses and the loop goes on; the controller's journal still has every
+event's line.
 
 Grafana's Regulator folder holds three dashboards, provisioned from
 `control-host/grafana/`: Regulator fleet (phase states, units accepted, finish,
@@ -910,19 +944,20 @@ The controller pauses a phase itself for a fault in its dispatch, logging
 itself as its `by`, unless Dain had paused or drained the phase, which stays
 his to resume. It trusts nothing more the phase's hosts report but that they
 booted: it reports each booting host that started to the boot window,
-stop-leases every open host once the campaign is stopping, goes on stopping
-the hosts it asked to terminate, proves each one's cleanup as it stops at its
-idle stop, and releases each reservation an admission that launched nothing
-left. A sweep that fails logs `<phase>: sweep failed: <error>` and is retried.
-`resume` restarts the phase's dispatch from its ledgers, as a restarted
-controller would, and the phase pauses again while its fault stands. A check
-of its setup that fails, as when a region's quota no longer holds its limit,
-pauses it the same way: its hosts, rebuilt from its ledgers, count against the
-limits until each one's cleanup is proven. So does a recovery of its dispatch
-that fails, as on a ledger it cannot read: the hosts the fleet reserves for it
-keep `stop` from ending the campaign until a `resume` recovers them and proves
-their cleanup. The controller keeps running while a phase is paused for a
-fault; `stop` ends the campaign.
+stop-leases every open host once the campaign is stopping, goes on stopping the
+hosts it asked to terminate, proves each one's cleanup as it stops at its idle
+stop, and releases each reservation an admission that launched nothing left. It
+renews no reservation, so a running lease that needs a renewal ends at its
+host's stop time. A sweep that fails logs `<phase>: sweep failed: <error>` and
+is retried. `resume` restarts the phase's dispatch from its ledgers, as a
+restarted controller would, and the phase pauses again while its fault stands.
+A check of its setup that fails, as when a region's quota no longer holds its
+limit, pauses it the same way: its hosts, rebuilt from its ledgers, count
+against the limits until each one's cleanup is proven. So does a recovery of
+its dispatch that fails, as on a ledger it cannot read: the hosts the fleet
+reserves for it keep `stop` from ending the campaign until a `resume` recovers
+them and proves their cleanup. The controller keeps running while a phase is
+paused for a fault; `stop` ends the campaign.
 
 Each phase's setup, which plans its work items, checks its prerequisites and
 AWS, and uploads what its hosts read, runs on a setup thread, and a
@@ -995,16 +1030,18 @@ held by a lease not yet settled. Its hosts are its fleet reservations, each
 held until the host's cleanup is proven, and one not yet reporting has a
 reservation its controller has not seen report. Spend is the phase's completed
 hosts' cost plus the cost of its live hosts' hours so far; reserved is what
-their reservations hold beyond now. The finish is when the latest of the
-phase's pools, a platform's workers of one instance type, finishes its work
-left at its live hosts, as a local clock time, or unknown while a pool with
-work left has no live host. A pool's work left is the estimated seconds of its
-groups not yet accepted, of units not left unresolved, corrected by the ratio
-of measured to estimated seconds over its groups accepted so far, and the
-controller weights the phases' shares of the hosts by the same corrected
-seconds. A phase that is not complete runs, is paused with its reason, or
-drains, as the campaign's settings record it, while the campaign's controller
-does. Given a phase's root, the command reports that phase alone.
+their reservations hold beyond now. A `lost` line, there only once the phase
+lost a lease, counts its lost leases by cause: stalled, at their host's stop
+time, and otherwise. The finish is when the latest of the phase's pools, a
+platform's workers of one instance type, finishes its work left at its live
+hosts, as a local clock time, or unknown while a pool with work left has no
+live host. A pool's work left is the estimated seconds of its groups not yet
+accepted, of units not left unresolved, corrected by the ratio of measured to
+estimated seconds over its groups accepted so far, and the controller weights
+the phases' shares of the hosts by the same corrected seconds. A phase that is
+not complete runs, is paused with its reason, or drains, as the campaign's
+settings record it, while the campaign's controller does. Given a phase's root,
+the command reports that phase alone.
 
 With `--results`, the command reads each primary phase's accepted groups so
 far instead, or the given phase's, from the phase's retained group
@@ -1368,7 +1405,7 @@ request, before any retry, botocore's own included; after one, the request sent
 before it may have launched the instance, so the controller looks for it by its
 tag too.
 
-`worker-user-data.sh` starts the host's stop-time watchdog and startup
+`worker-user-data.sh` starts the host's stop-time watcher and startup
 timeline, waits for the profile's credentials, downloads and checks the frozen
 candidate, and runs `run-host.sh`. On exit it uploads the host evidence to
 `<result_prefix>/host.tar.gz` and powers off.
@@ -1400,9 +1437,11 @@ longest estimated unit when that is longer. Its user data names
 `HOST_STOP_BY`, the epoch second its
 [fleet reservation](#shared-fleet-budget) covers the host until, and passes
 `UNIT_WORKER_IDLE_SECONDS` (default 600) to the worker. The user data keeps the
-host's stop time in `/var/tmp/re2-stop-by` and starts a watchdog before anything
-else, which powers the host off once that time passes, whether it is installing,
-measuring, or uploading. Only a work lease moves the stop time, and only later.
+host's stop time in `/var/tmp/re2-stop-by` and starts its stop-time watcher
+before anything else, which logs `Host reached its stop time; shutting down` and
+powers the host off once that time passes, whether it is installing, measuring,
+or uploading. Only a work lease or a stop time the controller published moves
+the stop time, and only later.
 The host bootstraps with packages, the JDK, its pool's prebuilt engine archives
 unless it is a build phase's worker, and the environment record. A language unit
 worker also installs the plan bundle of each of its pool's shards under
@@ -1425,7 +1464,8 @@ is under one of those.
 | Key | Writer | Holds |
 |---|---|---|
 | `<input_prefix>/leases/<seq>.json` | controller | the host's lease `seq`, numbered from 1 |
-| `<result_prefix>/heartbeat/<seq>.json` | host | its state as lease `seq` starts, as each of its groups completes, or as the host stops while it holds or awaits it |
+| `<input_prefix>/stop-by.json` | controller | the latest stop time the controller published for the host |
+| `<result_prefix>/heartbeat/<seq>.json` | host | its state as lease `seq` starts, while a group's output grows, as each of its groups completes, or as the host stops while it holds or awaits it |
 | `<result_prefix>/units/<seq>/groups/<g>/result.tar.gz` | host | the directory of group `g` of lease `seq` |
 | `<result_prefix>/units/<seq>/groups/<g>/completion.json` | host | the group's completion marker, written after its result |
 | `<result_prefix>/events/<seq>-interrupted.tar.gz` | host | an interruption record and the running group's log |
@@ -1480,10 +1520,24 @@ any other lease stops it. Each lease read is kept in the host evidence under
 
 A heartbeat is `{"schema_version": 1, "host_session", "instance_id",
 "sequence", "state", "unit_id", "replica_id", "timestamp", "stop_reason"}`,
-written only as a lease starts, as each of its groups completes, and as the
-worker stops or is interrupted, so a measuring host makes no S3 calls between
-groups. `state` is `running`, `stopped`, or `interrupted`; the unit, replica,
-and stop reason are `null` when they do not apply.
+written as a lease starts, while a group runs, as each of its groups
+completes, and as the worker stops or is interrupted. Every
+`UNIT_WORKER_PROGRESS_SECONDS` (default 300) a running group's output is
+measured, the bytes of every file under its directory, its `worker-unit.log`
+and its measurements' own outputs alike, and the group heartbeats if that has
+grown since its last heartbeat and it is still running. So a group that keeps
+writing output, such as one a loaded host slows to several times its estimate,
+is not judged stalled, and a group that falls silent is judged stalled from
+its lease's latest progress, as [unit dispatch](#unit-dispatch) describes. As
+often while the group runs, and once more after its completion marker lands
+and its heartbeat is attempted, the worker reads its stop-by object,
+`{"schema_version": 1, "campaign_id", "host_session", "stop_by"}`, which holds
+the latest stop time the controller published for the host, and moves the
+host's stop time to `stop_by` when that is later. Before the first publication
+there is no object; that read, a failed one, and one that names another host
+or campaign leave the stop time as it is. A measuring host makes no other S3
+calls during a group. `state` is `running`, `stopped`, or `interrupted`; the
+unit, replica, and stop reason are `null` when they do not apply.
 
 The host runs each group of a lease into its own directory and uploads the
 group's `result.tar.gz`, then its completion marker, before it starts the next
@@ -1516,9 +1570,11 @@ kills the running group's process group. The host uploads
 Its user data uploads the host evidence if the instance lasts. A group whose
 marker had not landed never completes. The controller reads the worker's exit
 status from the host evidence and classifies status 43 as `retryable-spot`. A
-host EC2 reclaims before it uploads is also `retryable-spot`, and any other
-host that ends without uploading is `retryable-infrastructure`. A rebalance recommendation is only a hint that EC2 may
-reclaim the instance, so the worker goes on leasing until the notice comes.
+host EC2 reclaims before it uploads is also `retryable-spot`, one its stop-time
+watcher powered off is `stop-time`, as [unit dispatch](#unit-dispatch)
+describes, and any other host that ends without uploading is
+`retryable-infrastructure`. A rebalance recommendation is only a hint that EC2
+may reclaim the instance, so the worker goes on leasing until the notice comes.
 
 The worker stops, with its reason in the final heartbeat and
 `worker-session.txt`, on:
@@ -1625,12 +1681,14 @@ controller applies each gathered group on the loop's own thread, normally the
 loop after it landed: it retains the group, moving it from staging to `units/`
 so the phase root keeps one copy, and appends it to `accepted-units.tsv`, one
 row per group, and the marker's upload timings and the seconds between its
-`started_at` and `finished_at`, the group's measured seconds, to `unit-uploads.tsv`. Once its row is durable,
-the group's marker and result are deleted from S3, and a settled lease's
-heartbeat and lease object go too, so a worker's prefix holds only its current
-leases however long it runs; the ledgers keep the group finished across a
-restart. Once the lease's last group is processed, the lease is `accepted`,
-or `superseded` when every group was accepted first elsewhere. Other outcomes:
+`started_at` and `finished_at`, the group's measured seconds, to
+`unit-uploads.tsv`. Once its row is durable, the group's marker and result are
+deleted from S3, and a settled lease's heartbeat and lease object go too, so a
+worker's prefix holds only its current leases, the uploads of groups that were
+not accepted, until cleanup, and its stop-by object however long it runs; the
+ledgers keep the group finished across a restart. Once the lease's last group
+is processed, the lease is `accepted`, or `superseded` when every group was
+accepted first elsewhere. Other outcomes:
 
 - An interruption record, or a status-43 exit while a lease ran, records an
   `interruption` event. Once a group of the lease was accepted, the lease is
@@ -1650,17 +1708,47 @@ or `superseded` when every group was accepted first elsewhere. Other outcomes:
 - A running host has stalled once its lease's latest progress is older than
   the budget of the groups S3 does not yet list complete: twice their
   estimate, or twice the 15-minute unit budget when that is longer. Its
-  progress is the latest of its heartbeat, the upload of each group S3 lists
+  progress is the latest of its heartbeat naming its unit, which a running
+  group sends again while its output grows, the upload of each group S3 lists
   complete or the controller saw finish, and, for a lease that shows progress
   when a restarted controller adopts it, that adoption; a lease with none, or
-  with every group listed complete, is not judged. It gets a stop lease
-  and is terminated, its lease is `lost` with detail `stalled`, and the leases
-  behind it are released. Cleanup still recovers a completion that lands from
-  a lost or stalled host, which is accepted if it is first and superseded
-  otherwise.
+  with every group listed complete, is not judged, nor is a lease while one
+  before it is open, as the [fleet budget](#shared-fleet-budget) describes. It
+  gets a stop lease and is terminated, its lease is `lost` with detail
+  `stalled`, and the leases behind it are released. Cleanup still recovers a
+  completion that lands from a lost or stalled host, which is accepted if it
+  is first and superseded otherwise.
+- A host its stop-time watcher powered off at the end of its reservation
+  ends as `stop-time` in `job-attempts.tsv`. The lease it ran is `lost` with
+  detail `worker exited: classification=stop-time` and spends an attempt, as
+  a stall does; the [fleet budget](#shared-fleet-budget) lists why a renewal
+  may not reach a host. The controller logs a `stop-time` event naming the
+  lease it lost, if any, and counts the host in `regulator_stop_time_hosts`,
+  and `status` counts the phase's lost leases by cause.
+- A host is a stop-time end when its archived user data log holds the
+  watcher's line with a failed exit status, or, with no archive, when this
+  controller saw EC2 list it live and found it ended at or after the
+  controller's inferred stop time: the latest of its launch's, those of the
+  leases the controller infers it read, and the latest stop time the
+  controller published for it. It is not one with exit status 0 or 43, a Spot
+  termination reason EC2 reported for it while this controller ran, an
+  interruption record in its recovered uploads, a final `stopped` or
+  `interrupted` heartbeat, a missed boot, or the controller's termination;
+  with no archive, nor once the controller asked EC2 to terminate it before it
+  found the host ended.
+- The classification knows less than the host did. An interruption record only
+  the host archive holds is not read; a Spot reason EC2 reported only to an
+  earlier controller, or to this one before a fault paused the phase, is not
+  kept; and an archived host is judged without any termination request the
+  controller recorded for it. The host does not report the stop time it read,
+  so a host that powered off before reading the latest stop time the
+  controller published, or whose read failed, is judged against that later
+  stop time, which its `stop-time` event then names, and with no archive a
+  real stop-time end can be classified as another loss. The lease spends an
+  attempt either way.
 - A failed group requeues the item's remaining groups. A unit replica gets 3
-  attempts across failures, interruptions without progress, and lost hosts,
-  then stays unresolved.
+  attempts across failures, interruptions without progress, stalls, stop-time
+  ends, and other lost hosts, then stays unresolved.
 - A worker that has not reported by its boot deadline, 20 minutes after its
   launch, is stopped, and the leases it was launched with are released
   without spending an attempt.
@@ -1767,9 +1855,11 @@ instance still not terminated 15 minutes after that first request, whether or
 not it succeeded, is a leak: the controller logs it and sets the campaign settings' `spending_stop`, as its
 own settings change naming the reason. While the stop stands, the budget admits
 no launch and no lease extension for any phase, refusing each with reason
-`spending_stop`, but stops no controller, so every host finishes the leases it
-holds within its reservation. The stop stands until Dain clears it, once the
-instance is gone, with `control ... --actor dain clear-spending-stop`. An
+`spending_stop`, but stops no controller. A host finishes the leases it holds
+only within its current reservation: a lease that needs a renewal ends at its
+host's stop time, lost to it, and spends an attempt. The stop stands until
+Dain clears it, once the instance is gone, with
+`control ... --actor dain clear-spending-stop`. An
 instance or Spot request AWS lists with no instance type, or whose vCPUs AWS
 omits, sets the stop in the same way, since the fleet cannot account for it.
 
