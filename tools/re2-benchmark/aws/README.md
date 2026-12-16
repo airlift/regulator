@@ -1768,10 +1768,16 @@ accepted first elsewhere. Other outcomes:
   worker's `starting` record in `job-attempts.tsv` names its slot (`slot`, the
   host epoch of the slot's first worker) and the failures it inherited
   (`slot_failures`), so a restarted controller resumes every slot's count.
-- A status-42 protocol rejection, a status-44 semantic failure, a rejected
-  unit capacity, a result that
-  does not match its marker, and a failed artifact gate, in any group, leave
-  the unit replica unresolved without a retry while other work continues.
+- A status-42 protocol rejection is a failed group: the lease is `failed`
+  with detail `numerical protocol rejection: status 42`, spends an attempt,
+  and requeues the item, and a `rejected-session` event records it before the
+  lease settles. A host's JIT can settle a row's two protocols in different
+  states, so another attempt can pass; a replica rejected on each of its
+  attempts stays unresolved.
+- A status-44 semantic failure, a status-45 language measurement budget
+  overrun, a rejected unit capacity, a result that does not match its marker,
+  and a failed artifact gate, in any group, leave the unit replica unresolved
+  without a retry while other work continues.
 - Status 44 means the route's correctness stage failed: a semantic test, the
   DFA probe, a differential verifier or its count of verified cases, or the
   pinned Trino comparator's verification, including a check that could not

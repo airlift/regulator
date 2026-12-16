@@ -549,7 +549,7 @@ class TestFleet(unittest.TestCase):
         def over_budget(partition):
             raise collection.BudgetOverrun(f"measurement process outran its budget: {partition}")
 
-        semantic, protocol = fleet.SEMANTIC_FAILURE_STATUS, fleet.PROTOCOL_REJECTION_STATUS
+        semantic, overrun = fleet.SEMANTIC_FAILURE_STATUS, fleet.BUDGET_OVERRUN_STATUS
         for index, (name, unit, status, message) in enumerate((
                 ("trace mismatch", {"verify": disagreeing_trace}, semantic, "disagrees with expected count"),
                 ("nonreproducible timeout", {"verify": attempts("execution")}, semantic, "nonreproducible timeout"),
@@ -557,7 +557,7 @@ class TestFleet(unittest.TestCase):
                 ("runner never started", {"verify": attempts("startup")}, None, "startup timed out"),
                 ("runner killed", {"verify": runner("kill -9 $$")}, None, r"runner failed \(-9\)"),
                 ("launcher not found", {"verify": runner("exit 127")}, None, r"runner failed \(127\)"),
-                ("measurement over budget", {"measured": over_budget}, protocol, "outran its budget"))):
+                ("measurement over budget", {"measured": over_budget}, overrun, "outran its budget"))):
             with self.subTest(verdict=name):
                 if status is None:
                     with self.assertRaisesRegex(ValueError, message):

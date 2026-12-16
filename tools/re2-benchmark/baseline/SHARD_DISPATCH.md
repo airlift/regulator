@@ -95,10 +95,15 @@ iteration counts while avoiding a new forked JVM for every row:
   most 5% relative standard error under each protocol, and differ by at most
   5%; otherwise the unit attempt is rejected before its result can be
   accepted.
-- Numerical protocol rejection has exit status 42. It leaves the unit
-  unresolved and the campaign incomplete, without terminating unrelated work
-  or automatically retrying the rejected timings. Malformed evidence and
-  resource failures pause the phase.
+- Numerical protocol rejection has exit status 42. It fails the unit
+  attempt without terminating unrelated work, and the campaign retries the
+  unit on a fresh lease, as any failed attempt, since a host's JIT can
+  settle the two protocols in different states; a replica that spends its
+  attempts this way stays unresolved and the campaign incomplete. A rejected
+  unit capacity or a result that fails its checks, a missing or empty receipt
+  among them, leaves the replica unresolved without a retry. A completion
+  marker that is malformed or unlike its lease, or a result whose receipt
+  cannot be decoded as UTF-8, pauses the phase.
 - A failed check of a route's correctness stage has exit status 44: a
   semantic test, the DFA probe, a differential verifier or its count of
   verified cases, or the pinned Trino comparator's verification, including

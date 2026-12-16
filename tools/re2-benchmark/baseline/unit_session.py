@@ -140,10 +140,14 @@ UNIT_ENVIRONMENT_FILES = ("environment-manifest.txt", "environment.txt", "engine
 # its header when the phase starts, so a unit campaign phase without it is incomplete.
 SEMANTIC_REJECTIONS = "semantic-rejections.tsv"
 SEMANTIC_REJECTION_FIELDS = ("platform", "unit_id", "replica_id", "unit_attempt_id")
-# A unit's exit status when any check of its correctness stage fails, which no retry clears, and when the
-# numerical protocol rejects its measurements. run-shard.sh and run-unit.sh exit with the same values.
+# A unit's exit status when any check of its correctness stage fails: a lasting semantic rejection, which no
+# retry clears. run-shard.sh and run-unit.sh exit with the same value.
 SEMANTIC_FAILURE_STATUS = 44
+# A unit's exit status when the numerical protocol rejects its measurements, which spends one of the replica's
+# attempts. run-shard.sh and run-unit.sh exit with the same value.
 PROTOCOL_REJECTION_STATUS = 42
+# A language unit's exit status when a measurement process outruns its budget, which gets no retry.
+BUDGET_OVERRUN_STATUS = 45
 
 
 DISPATCH_FIELDS = (

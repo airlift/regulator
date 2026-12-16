@@ -54,7 +54,7 @@ from unit_dispatch import (
     read_unit_attempts, read_unit_receipt, read_unit_uploads, recovered_keys, result_key, retain_unit_attempt,
     shows_worker_start, stop_by_key, unit_attempt_directory, unit_logical_identity, unit_upload_row, write_leases,
     write_unit_attempt, write_unresolved_units)
-from unit_session import PROTOCOL_REJECTION_STATUS, SEMANTIC_FAILURE_STATUS
+from unit_session import BUDGET_OVERRUN_STATUS, PROTOCOL_REJECTION_STATUS, SEMANTIC_FAILURE_STATUS
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "language"))
 import fleet as language_fleet
@@ -3032,8 +3032,13 @@ class UnitDispatcher:
         self.settle(worker, sequence, "rejected", detail)
         if not self.done(item.identity):
             self.unresolved[item.identity] = detail
-        write_event(self.events_path, "rejected-session", self.arguments.campaign_id, self.event_job(worker, item),
-                    worker, "unit-rejected", detail, **self.event_unit(worker, sequence))
+        self.report_rejected_session(worker, sequence, detail)
+
+    def report_rejected_session(self, worker, sequence, detail):
+        """Report the lease's session as rejected, for detail."""
+        write_event(self.events_path, "rejected-session", self.arguments.campaign_id,
+                    self.event_job(worker, self.items[worker.leases[sequence]]), worker, "unit-rejected", detail,
+                    **self.event_unit(worker, sequence))
 
     def interrupt(self, worker, sequence):
         """Settle a lease a Spot interruption stopped. Once a group of the lease was accepted, the item keeps
@@ -3127,6 +3132,7 @@ class UnitDispatcher:
         item = self.items[worker.leases[sequence]]
         attempt = unit_session.format_unit_attempt(worker.host_session, sequence)
         marker = evidence.marker
+        status = marker.get("exit_status")
         if (attempt, group) not in self.uploads:
             persist_unit_upload(self.uploads_path, unit_upload_row(item, worker.host_session, sequence, marker))
             self.uploads[attempt, group] = marker_seconds(marker)
@@ -3136,7 +3142,7 @@ class UnitDispatcher:
         steps["finished"] = marker_time(marker, "finished_at")
         steps["uploaded"] = steps["finished"] + float(marker["pack_seconds"]) + float(marker["upload_seconds"])
         finished = worker.finished[sequence]
-        if marker.get("exit_status") == SEMANTIC_FAILURE_STATUS:
+        if status == SEMANTIC_FAILURE_STATUS:
             # A verdict that the semantics are wrong rejects the unit for good, before or after another attempt.
             # Its ledger row is durable before the lease's outcome is.
             persist_semantic_rejection(self.rejections_path, item, attempt)
@@ -3156,14 +3162,22 @@ class UnitDispatcher:
         if evidence.rejection is not None:
             self.reject(worker, sequence, evidence.rejection)
             return False
-        if marker.get("unit_status") != "complete" or marker.get("exit_status") != 0:
-            if marker.get("exit_status") == PROTOCOL_REJECTION_STATUS:
-                self.reject(worker, sequence, f"numerical protocol rejection: status {PROTOCOL_REJECTION_STATUS}")
+        if marker.get("unit_status") != "complete" or status != 0:
+            if status == BUDGET_OVERRUN_STATUS:
+                # A language unit's measurement process outran its budget, which another attempt would repeat.
+                self.reject(worker, sequence, f"measurement budget overrun: status {status}")
                 return False
-            if evidence.capacity.get("capacity_status") == "rejected":
+            if status != PROTOCOL_REJECTION_STATUS and evidence.capacity.get("capacity_status") == "rejected":
                 self.reject(worker, sequence, "unit capacity gate rejected the host's resources")
                 return False
-            detail = f"unit failed with status {marker.get('exit_status')}"
+            if status == PROTOCOL_REJECTION_STATUS:
+                # A host's JIT can leave the protocols it compares, such as a route and its reference, compiled
+                # differently from one fork to the next, so a protocol rejection is retried in a fresh lease as any
+                # failed group is, and is still reported as a rejected session.
+                detail = f"numerical protocol rejection: status {status}"
+                self.report_rejected_session(worker, sequence, detail)
+            else:
+                detail = f"unit failed with status {status}"
             self.settle(worker, sequence, "failed", detail)
             self.count(item, detail, (worker.job.host_epoch, sequence))
             return False

@@ -33,7 +33,7 @@ import unit_session  # noqa: E402
 import work_units  # noqa: E402
 from acceptance import EVIDENCE_FIELDS, load_platforms, read_properties, sha256_file  # noqa: E402
 from shard_results import write_tsv  # noqa: E402
-from unit_session import PROTOCOL_REJECTION_STATUS, SEMANTIC_FAILURE_STATUS  # noqa: E402
+from unit_session import BUDGET_OVERRUN_STATUS, SEMANTIC_FAILURE_STATUS  # noqa: E402
 
 
 PLATFORMS = ("r9g", "r8i")
@@ -389,7 +389,7 @@ def run_unit(directory, unit_id, replica, group_id, root, shared, unit_attempt, 
                                        receipt, inputs=directory,
                                        operation_seconds=plan.get("duration_policy", {}).get("operation_seconds"))
                 except collection.BudgetOverrun as error:
-                    raise UnitRejection(PROTOCOL_REJECTION_STATUS, str(error)) from error
+                    raise UnitRejection(BUDGET_OVERRUN_STATUS, str(error)) from error
                 steal_after, total_after = cpu_ticks()
                 steal += steal_after - steal_before
                 total += total_after - total_before
