@@ -164,9 +164,12 @@ SPOT_TERMINATION = "Server.SpotInstanceTermination"
 # An idle host claims its next lease as its own stop before it stops; a lease the controller writes after the claim
 # never runs, so its item is requeued without spending an attempt.
 SELF_STOP_CLAIMED = "host claimed the lease as its idle stop"
-# A work item stays unresolved once this many of its leases failed, were interrupted, or were lost;
+# A work item stays unresolved once this many of its leases spent an attempt, as COUNTED_UNIT_OUTCOMES lists them;
 # a lease released before it started does not count.
 MAX_UNIT_ATTEMPTS = MAX_REPLACEMENTS_PER_JOB + 1
+# On a platform that buys only Spot, which has no On-Demand host to fall back to, each replica gets this many free
+# interruptions, which spend no attempt. An interruption is free only if no group of that lease was accepted.
+MAX_SPOT_ONLY_INTERRUPTIONS = 10
 SEMANTIC_FAILURE_DETAIL = f"semantic failure: status {SEMANTIC_FAILURE_STATUS}"
 # The campaign's controller holds this lock in the campaign root for as long as it runs, and once it does,
 # records its process ID and start time in the record beside it.
@@ -195,11 +198,13 @@ RESULT_FIELDS = ("candidate", "phase", "platform", "row", "ratio", "replicas", "
 WORK_ITEM_FIELDS = ("platform", "instance_type", "shard_id", "unit_id", "replica", "estimated_seconds", "groups",
                     "excluded_instances")
 # Lease outcomes that spend one of the item's attempts. An interruption after the lease's first accepted group,
-# interrupted-progress, spends none: the item kept that progress.
+# interrupted-progress, spends none: the item kept that progress. Nor does a free interruption on a platform that
+# buys only Spot, interrupted-spot-only.
 COUNTED_UNIT_OUTCOMES = frozenset(("failed", "interrupted", "lost"))
 # Lease outcomes after which the lease's host can no longer change what it became.
 SETTLED_UNIT_OUTCOMES = frozenset(
-    ("stop", "accepted", "superseded", "failed", "rejected", "interrupted", "interrupted-progress"))
+    ("stop", "accepted", "superseded", "failed", "rejected", "interrupted", "interrupted-progress",
+     "interrupted-spot-only"))
 # platforms.tsv pins each AMI by its ID in this region; other regions run the image of the same name.
 PINNED_AMI_REGION = "us-west-2"
 AMAZON_AMI_OWNER = "137112412989"
@@ -2681,8 +2686,10 @@ class UnitDispatcher:
         # Each leased item's live lease, as its worker's host epoch and lease sequence.
         self.held = {}
         self.failures = {}
-        # Items a Spot interruption stopped before any group of the lease was accepted.
+        # Items a Spot interruption stopped before any group of the lease was accepted, and the free interruptions
+        # each item spent on a platform that buys only Spot.
         self.interrupted = set()
+        self.spot_only_interruptions = Counter()
         self.unresolved = {}
         # Each item an attempt found semantically wrong, by that attempt, as semantic-rejections.tsv lists it;
         # no other attempt clears it.
@@ -2870,8 +2877,10 @@ class UnitDispatcher:
             outcomes.setdefault((epoch, sequence), (identity, set()))[1].add(row["outcome"])
             if row["outcome"] == "rejected":
                 self.unresolved[identity] = row["detail"]
-            if row["outcome"] == "interrupted":
+            if row["outcome"] in ("interrupted", "interrupted-spot-only"):
                 self.interrupted.add(identity)
+            if row["outcome"] == "interrupted-spot-only":
+                self.spot_only_interruptions[identity] += 1
             worker = workers.get(epoch)
             if worker is None:
                 continue
@@ -3028,16 +3037,28 @@ class UnitDispatcher:
 
     def interrupt(self, worker, sequence):
         """Settle a lease a Spot interruption stopped. Once a group of the lease was accepted, the item keeps
-        it and requeues its remaining groups on any market, without spending an attempt; with none, the whole
-        item spends one and runs On-Demand, unless its pool's platform buys only Spot."""
+        it and requeues its remaining groups on any market, without spending an attempt. With none, the whole item
+        spends an attempt and runs On-Demand, or on a platform that buys only Spot, requeues on Spot, without
+        spending one while its replica has free interruptions left. A late notice for a lease already lost and
+        charged counts as interrupted-progress if any of its groups was accepted, and otherwise as a plain
+        interruption, which spends nothing more."""
         item = self.items[worker.leases[sequence]]
         worker.stopping = True
+        lease = (worker.job.host_epoch, sequence)
         if None in worker.finished.get(sequence, {}).values():
-            self.settle(worker, sequence, "interrupted-progress", "spot-interruption-notice")
+            outcome = "interrupted-progress"
+        elif (self.purchase(item.pool) == "spot" and lease not in self.counted and
+              self.spot_only_interruptions[item.identity] < MAX_SPOT_ONLY_INTERRUPTIONS):
+            outcome = "interrupted-spot-only"
         else:
-            self.settle(worker, sequence, "interrupted", "spot-interruption-notice")
+            outcome = "interrupted"
+        self.settle(worker, sequence, outcome, "spot-interruption-notice")
+        if outcome != "interrupted-progress":
             self.interrupted.add(item.identity)
-            self.count(item, "Spot interruption", (worker.job.host_epoch, sequence))
+        if outcome == "interrupted-spot-only":
+            self.spot_only_interruptions[item.identity] += 1
+        elif outcome == "interrupted":
+            self.count(item, "Spot interruption", lease)
         write_event(self.events_path, "interruption", self.arguments.campaign_id, self.event_job(worker, item),
                     worker, "spot-interruption-notice",
                     f"replacement_market={'on-demand' if self.on_demand_only(item) else 'any'}",
@@ -3199,7 +3220,7 @@ class UnitDispatcher:
             with tarfile.open(path, "r:gz") as bundle:
                 return json.load(bundle.extractfile("interruption.json")).get("unit_id") is not None
         except (OSError, KeyError, AttributeError, ValueError, tarfile.TarError):
-            # An unreadable bundle is charged, as an interruption of the leased unit.
+            # An unreadable bundle settles the lease as an interruption of its unit.
             return True
 
     def reconcile(self, worker, keys, fetch, classification=None):

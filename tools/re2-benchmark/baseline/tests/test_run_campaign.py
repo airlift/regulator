@@ -3681,12 +3681,14 @@ class TestUnitWorkers(unittest.TestCase):
                              (validated.call_args.args[3], list(validated.call_args.kwargs["confirmations"])))
 
     def test_interruption_requeues_its_unit_on_demand(self):
-        # The interruption is recorded once, whether or not the host's heartbeats reached S3.
+        # The interruption is recorded once, whether or not the host's heartbeats reached S3, and spends an attempt.
         for script in ("interrupt", "silent-interrupt"):
-            with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary:
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary, \
+                    self.dispatchers() as dispatchers:
                 fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}})
                 result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
                 interrupted, other, replacement = fleet.hosts
+                self.assertEqual(1, dispatchers[0][0].failures.get(f"r8i/{interrupted.leases[1]['unit_id']}/replica-1"))
                 self.assertEqual(("spot", "spot", "on-demand"), (interrupted.market, other.market, replacement.market))
                 # With no group of the lease finished, the whole unit runs again.
                 self.assertEqual(
@@ -3694,12 +3696,81 @@ class TestUnitWorkers(unittest.TestCase):
                     {(replacement.leases[1]["unit_id"], tuple(replacement.leases[1]["groups"])),
                      (replacement.leases[2]["unit_id"], tuple(replacement.leases[2]["groups"]))})
                 self.assertEqual(3, len(other.leases))
+                self.assertEqual([("interrupted", interrupted.session), ("accepted", replacement.session)],
+                                 [(row["outcome"], row["host_session"]) for row in self.ledger
+                                  if (row["platform"], row["unit_id"], row["replica"]) ==
+                                  ("r8i", interrupted.leases[1]["unit_id"], "1") and row["outcome"] != "leased"])
                 with (result_root / "campaign-events.tsv").open(newline="") as events:
                     [event] = [row for row in csv.DictReader(events, delimiter="\t")
                                if row["event_type"] == "interruption"]
                 self.assertEqual(("spot-interruption-notice", "us-west-2"), (event["reason"], event["region"]))
                 self.assertEqual((interrupted.leases[1]["unit_id"], f"{interrupted.session}/1"),
                                  (event["unit_id"], event["unit_attempt_id"]))
+
+    def test_spot_only_platform_requeues_interrupted_units_without_spending_attempts(self):
+        # Spot reclaims the r8i replica of a unit as its leases start on Spot hosts of a platform that buys only Spot,
+        # which has no On-Demand host to fall back to, so each of the replica's first ten interruptions spends no
+        # attempt. Each row names the phase, what each lease of replica 1 that Spot reclaims does instead of
+        # completing, how many leases of replica 2 Spot reclaims, the reclaim after which the controller restarts,
+        # replica 1's lease outcomes with each lease's market, and the attempts it spent.
+        units = synthetic_units(300, reclaimed=1)
+        next_lease = FakeUnitHost.next_lease
+        limit, attempts = 10, 3
+        for phase, scripts, second, restart_after, outcomes, markets, spent in (
+                # Reclaimed four times, the replica is accepted on its fifth lease.
+                ("smoke", ["interrupt"] * 4, 0, None, ["interrupted-spot-only"] * 4 + ["accepted"], ["spot"] * 5, 0),
+                # Reclaimed on every lease, it spends none for its first ten, then its three attempts, and stays
+                # unresolved, while replica 2's one reclaim spends its own allowance.
+                ("primary", ["interrupt"] * (limit + attempts), 1, 9,
+                 ["interrupted-spot-only"] * limit + ["interrupted"] * attempts, ["spot"] * (limit + attempts),
+                 attempts),
+                # A lease the controller judged stalled, which spent its attempt, then interrupted: the late notice
+                # spends neither another attempt nor a free interruption.
+                ("smoke", ["stall-interrupt"], 0, None, ["lost", "interrupted", "accepted"], ["spot"] * 3, 1)):
+            reclaims = {1: [], 2: [], 3: []}
+
+            def reclaim(host, scripts=scripts, second=second, restart_after=restart_after, reclaims=reclaims):
+                lease = next_lease(host)
+                if (lease is not None and lease.get("unit_id") == "reclaimed-1" and host.platform == "r8i" and
+                        host.market == "spot" and host.sequence not in host.script):
+                    replica = reclaims[lease["replica_id"]]
+                    if lease["replica_id"] == 1 and len(replica) < len(scripts):
+                        host.script = {**host.script, host.sequence: scripts[len(replica)]}
+                        replica.append(host.session)
+                        if len(replica) == restart_after:
+                            host.fleet.abort_after = host.fleet.sleeps + 1
+                    elif lease["replica_id"] == 2 and len(replica) < second:
+                        host.script = {**host.script, host.sequence: "interrupt"}
+                        replica.append(host.session)
+                return lease
+
+            with self.subTest(phase=phase, scripts=scripts), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(FakeUnitHost, "next_lease", reclaim), self.dispatchers() as dispatchers:
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units)
+                purchases = {"r8i": "spot", "r9g": "spot"}
+                if restart_after:
+                    with self.assertRaisesRegex(SystemExit, "controller stopped"):
+                        self.run_phase(Path(temporary), fleet, phase, ["reclaimed"], 2, 1, purchases=purchases)
+                    fleet.abort_after = None
+                if outcomes[-1] == "accepted":
+                    self.run_phase(Path(temporary), fleet, phase, ["reclaimed"], 2, 1, purchases=purchases)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "r8i/reclaimed-1/replica-1 Spot interruption; spent its "
+                                                            f"{attempts} attempts"):
+                        self.run_phase(Path(temporary), fleet, phase, ["reclaimed"], 2, 1, purchases=purchases)
+                sessions = {host.session: host.market for host in fleet.hosts}
+
+                def leases(replica):
+                    return [(row["outcome"], sessions[row["host_session"]]) for row in self.ledger
+                            if (row["platform"], row["unit_id"], row["replica"]) == ("r8i", "reclaimed-1", replica)
+                            and row["outcome"] != "leased"]
+
+                self.assertEqual(list(zip(outcomes, markets)), leases("1"))
+                self.assertEqual(spent, dispatchers[-1][0].failures.get("r8i/reclaimed-1/replica-1", 0))
+                self.assertEqual(outcomes.count("interrupted-spot-only"),
+                                 dispatchers[-1][0].spot_only_interruptions["r8i/reclaimed-1/replica-1"])
+                if second:
+                    self.assertEqual([("interrupted-spot-only", "spot"), ("accepted", "spot")], leases("2"))
 
     def test_interruption_after_a_finished_group_requeues_only_the_rest_on_spot(self):
         with tempfile.TemporaryDirectory() as temporary:

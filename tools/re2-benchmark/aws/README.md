@@ -1695,9 +1695,16 @@ accepted first elsewhere. Other outcomes:
   `interrupted-progress`: the item keeps its accepted groups, and its
   remaining groups are requeued on either market without spending an attempt.
   Otherwise the lease is `interrupted`, spends an attempt, and requeues the
-  item for On-Demand only, unless its platform buys only Spot. A record that
-  names no unit, from a notice while the host waited for its next lease,
-  releases that lease without spending an attempt.
+  item for On-Demand only. A platform that buys only Spot has no On-Demand
+  host to fall back to, so there the lease is `interrupted-spot-only` and
+  requeues the item on Spot without spending an attempt, for up to 10 such
+  interruptions of a replica; each after is `interrupted`, spends an attempt,
+  and requeues on Spot while attempts remain. A late notice for a lease the
+  controller already judged lost counts as `interrupted-progress` if any of
+  its groups was accepted, and otherwise as `interrupted`, which spends
+  nothing more. A lost host whose EC2 state reason is a Spot reclaim is an
+  interruption. A record that names no unit, from a notice while the host
+  waited for its next lease, releases that lease without spending an attempt.
 - A lease the controller writes after its host claimed that sequence as its
   idle stop never runs: it is `claimed`, those behind it are released, its item
   is requeued without spending an attempt, and the host gets nothing more.
@@ -1747,8 +1754,8 @@ accepted first elsewhere. Other outcomes:
   real stop-time end can be classified as another loss. The lease spends an
   attempt either way.
 - A failed group requeues the item's remaining groups. A unit replica gets 3
-  attempts across failures, interruptions without progress, stalls, stop-time
-  ends, and other lost hosts, then stays unresolved.
+  attempts across failures, interruptions without progress that spend one,
+  stalls, stop-time ends, and other lost hosts, then stays unresolved.
 - A worker that has not reported by its boot deadline, 20 minutes after its
   launch, is stopped, and the leases it was launched with are released
   without spending an attempt.
