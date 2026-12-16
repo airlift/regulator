@@ -419,7 +419,7 @@ both read their inputs from the plan's store.
 A semantic verdict ends the unit with status 44, which its controller never
 retries: engines or a result that disagree with the expected trace or result,
 or a timeout that does not reproduce or changes phase. A measurement process
-that outruns its budget ends it with status 42, which is not
+that outruns its budget ends it with status 45, which is not
 retried either. A runner that never starts or exits with a failure, and any
 other failure, is retried.
 

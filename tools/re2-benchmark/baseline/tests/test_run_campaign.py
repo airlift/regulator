@@ -2759,12 +2759,13 @@ class FakeUnitHost:
     completion is a semantic failure, and with "stall-semantic-early" it lands as soon as another host leased the
     replica, before that host completes it.
 
-    A lease completes failed with "semantic-failure" (status 44), "protocol-rejection" (status 42), "fail" (status 1),
-    or "capacity-rejected", whose capacity gate failed it with status 1. "corrupt-archive" uploads a result that differs
-    from its marker's checksum, and "foreign-receipt" a receipt that names another attempt. "foreign-marker" completes
-    with a marker naming another campaign, and "partial-marker" with one lacking its result checksum. A host whose user
-    data names a release measures RELEASE's JAR, except for a lease scripted to "unreleased", which measures the
-    candidate's own classes. The fleet's unit scripts give every lease of a unit, on any host, a behavior.
+    A lease completes failed with "semantic-failure" (status 44), "protocol-rejection" (status 42), "budget-overrun"
+    (status 45), "fail" (status 1), or "capacity-rejected", whose capacity gate failed it with status 1.
+    "corrupt-archive" uploads a result that differs from its marker's checksum, and "foreign-receipt" a receipt that
+    names another attempt. "foreign-marker" completes with a marker naming another campaign, and "partial-marker" with
+    one lacking its result checksum. A host whose user data names a release measures RELEASE's JAR, except for a lease
+    scripted to "unreleased", which measures the candidate's own classes. The fleet's unit scripts give every lease of
+    a unit, on any host, a behavior.
     """
 
     # Each scripted failure's exit status, as run-unit.sh reports it.
@@ -2773,7 +2774,8 @@ class FakeUnitHost:
         "stall-semantic": RUN_CAMPAIGN.SEMANTIC_FAILURE_STATUS,
         "stall-semantic-early": RUN_CAMPAIGN.SEMANTIC_FAILURE_STATUS,
         "interrupt-semantic": RUN_CAMPAIGN.SEMANTIC_FAILURE_STATUS,
-        "protocol-rejection": RUN_CAMPAIGN.PROTOCOL_REJECTION_STATUS, "fail": 1, "capacity-rejected": 1,
+        "protocol-rejection": RUN_CAMPAIGN.PROTOCOL_REJECTION_STATUS,
+        "budget-overrun": RUN_CAMPAIGN.BUDGET_OVERRUN_STATUS, "fail": 1, "capacity-rejected": 1,
     }
     # The scripts whose groups never finish, and those whose groups keep writing output, heartbeating as they run.
     HANGING = ("hang", "hang-unarchived")
@@ -5998,35 +6000,87 @@ class TestUnitWorkers(unittest.TestCase):
             self.assert_hosts_stopped(root / "smoke", [booting])
             self.assertNotIn(("claim", booting.session), [entry[:2] for entry in fleet.log])
 
-    def test_semantic_failure_or_protocol_rejection_is_final(self):
-        # A semantic failure stands though the host's interruption notice lands with it.
+    def test_semantic_failure_or_budget_overrun_is_final(self):
+        # The first host's first lease fails its correctness stage, with the host's interruption notice landing with
+        # it or not, or a language unit's measurement outruns its budget. Its lease is rejected and its replica left
+        # unresolved after that one lease.
         for script, detail in (("semantic-failure", "semantic failure: status 44"),
                                ("interrupt-semantic", "semantic failure: status 44"),
-                               ("protocol-rejection", "numerical protocol rejection: status 42")):
+                               ("budget-overrun", "measurement budget overrun: status 45")):
             with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary:
                 fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}})
                 with self.assertRaisesRegex(SystemExit, f"unresolved units: .*{detail}"):
                     self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
-                self.assertEqual(1, self.lease_count(fleet.hosts[0].leases[1]))
+                rejected = fleet.hosts[0]
+                self.assertEqual([(rejected.session, "1", detail)],
+                                 [(row["host_session"], row["sequence"], row["detail"])
+                                  for row in self.leases("rejected")])
+                self.assertEqual(1, self.lease_count(rejected.leases[1]))
 
     def test_failed_unit_is_retried_until_accepted(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: "fail"}})
-            self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
-            failed = fleet.hosts[0]
-            self.assertEqual([(failed.session, "1")],
-                             [(row["host_session"], row["sequence"]) for row in self.leases("failed")])
-            self.assertEqual(2, self.lease_count(failed.leases[1]))
+        # The first host's first lease fails, with status 1 or a protocol rejection, which is retried as any failure
+        # is, since a host's JIT can compile the protocols a row compares differently from one fork to the next. The
+        # failure spends one of the replica's attempts, and the replica's second lease is accepted.
+        for script, detail in (("fail", "unit failed with status 1"),
+                               ("protocol-rejection", "numerical protocol rejection: status 42")):
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary, \
+                    self.dispatchers() as dispatchers:
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}})
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                failed = fleet.hosts[0]
+                self.assertEqual([(failed.session, "1", detail)],
+                                 [(row["host_session"], row["sequence"], row["detail"])
+                                  for row in self.leases("failed")])
+                self.assertEqual(2, self.lease_count(failed.leases[1]))
+                dispatcher = dispatchers[0][0]
+                identity = next(identity for identity, item in dispatcher.items.items()
+                                if item.platform == failed.platform and item.unit_id == failed.leases[1]["unit_id"])
+                self.assertEqual(1, dispatcher.failures.get(identity))
 
     def test_unit_that_fails_every_attempt_is_left_unresolved(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            units = RUN_CAMPAIGN.work_units.load(SCRIPT.parent)
-            unit_id = next(unit_id for unit_id, unit in sorted(units.items()) if unit["shard_id"] == "trino-like-specialized")
-            fleet = FakeUnitFleet(Path(temporary) / "hosts", unit_scripts={unit_id: "fail"})
-            with self.assertRaisesRegex(SystemExit, f"unresolved units: r8i/{unit_id}/replica-1 .*unit failed with "
-                                                    f"status 1; spent its {RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS} attempts"):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
-            self.assertEqual(RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS, self.lease_count({"unit_id": unit_id, "replica_id": 1}))
+        # Every lease of one unit fails, with status 1 or a protocol rejection, as one whose protocols really drift
+        # apart is rejected on every attempt, and the controller restarts after the first failure. The restarted
+        # controller counts the attempt spent before it and leaves the replica unresolved once it spent them all.
+        units = RUN_CAMPAIGN.work_units.load(SCRIPT.parent)
+        unit_id = next(unit_id for unit_id, unit in sorted(units.items()) if unit["shard_id"] == "trino-like-specialized")
+        settle = RUN_CAMPAIGN.UnitDispatcher.settle
+        for script, detail in (("fail", "unit failed with status 1"),
+                               ("protocol-rejection", "numerical protocol rejection: status 42")):
+            def settle_and_stop(dispatcher, worker, sequence, outcome, *rest):
+                settle(dispatcher, worker, sequence, outcome, *rest)
+                if outcome == "failed" and fleet.abort_after is None:
+                    fleet.abort_after = fleet.sleeps + 1
+
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary:
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", unit_scripts={unit_id: script})
+                with patch.object(RUN_CAMPAIGN.UnitDispatcher, "settle", settle_and_stop), \
+                        self.assertRaisesRegex(SystemExit, "controller stopped"):
+                    self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                # The status view does not list a unit with attempts left as unresolved.
+                self.assertEqual([], RUN_CAMPAIGN.phase_unresolved(Path(temporary) / "results", True))
+                fleet.abort_after = None
+                with self.assertRaisesRegex(SystemExit, f"unresolved units: r8i/{unit_id}/replica-1 .*{detail}; "
+                                                        f"spent its {RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS} attempts"):
+                    self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                self.assertEqual(RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS,
+                                 self.lease_count({"unit_id": unit_id, "replica_id": 1}))
+                # The status view of a running phase, read from its ledgers, lists each platform's replica once it has
+                # spent them.
+                self.assertEqual([(platform, unit_id, "1", f"{detail}; spent its {RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS} "
+                                                           "attempts") for platform in ("r8i", "r9g")],
+                                 [(row["platform"], row["unit_id"], row["replica"], row["detail"])
+                                  for row in RUN_CAMPAIGN.phase_unresolved(Path(temporary) / "results", True)])
+                if script == "protocol-rejection":
+                    # Each protocol rejection is still reported as a rejected session.
+                    with (Path(temporary) / "results" / "campaign-events.tsv").open(newline="") as events:
+                        rejected = [row for row in csv.DictReader(events, delimiter="\t")
+                                    if row["event_type"] == "rejected-session" and row["platform"] == "r8i"]
+                    failed = sorted(RUN_CAMPAIGN.unit_session.format_unit_attempt(row["host_session"], row["sequence"])
+                                    for row in self.leases("failed") if row["platform"] == "r8i")
+                    self.assertEqual(RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS, len(failed))
+                    self.assertEqual([(unit_id, attempt, "unit-rejected", detail) for attempt in failed],
+                                     sorted((row["unit_id"], row["unit_attempt_id"], row["reason"], row["details"])
+                                            for row in rejected))
 
     def test_results_list_a_unit_lost_on_every_attempt_but_not_one_whose_retry_was_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:
