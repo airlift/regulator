@@ -145,12 +145,12 @@ including short-term-support releases.
 <dependency>
     <groupId>io.airlift</groupId>
     <artifactId>regulator</artifactId>
-    <version>2.2</version>
+    <version>2.3</version>
 </dependency>
 ```
 
-See the [2.2 release](https://github.com/airlift/regulator/releases/tag/2.2) and
-[API documentation](https://javadoc.io/doc/io.airlift/regulator/2.2).
+See the [2.3 release](https://github.com/airlift/regulator/releases/tag/2.3) and
+[API documentation](https://javadoc.io/doc/io.airlift/regulator/2.3).
 Regulator's runtime dependencies are Slice and the airlift classfile library.
 The classfile library is loaded only when a pattern is compiled with generated
 bytecode.
