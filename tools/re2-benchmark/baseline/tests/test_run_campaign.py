@@ -3253,6 +3253,9 @@ class FakeUnitFleet(FakeCloud):
         stack.enter_context(patch.object(RUN_CAMPAIGN.time, "monotonic", side_effect=self.monotonic))
         stack.enter_context(patch.object(RUN_CAMPAIGN.time, "time", side_effect=self.time))
         stack.enter_context(patch.object(RUN_CAMPAIGN, "ThreadPoolExecutor", side_effect=self.executor))
+        # A simulated campaign of hours writes its ledgers tens of thousands of times; syncing each to the disk would
+        # spend minutes of real time that no assertion here can observe.
+        stack.enter_context(patch.object(os, "fsync"))
         if self.synthetic:
             validation = RUN_CAMPAIGN.unit_validation
             stack.enter_context(patch.object(RUN_CAMPAIGN, "validate_unit_artifacts"))
