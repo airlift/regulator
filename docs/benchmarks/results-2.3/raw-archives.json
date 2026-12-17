@@ -1,0 +1,42 @@
+{
+  "access": "Private evidence storage. Use credentials authorized to read the benchmark archive bucket.",
+  "archives": [
+    {
+      "name": "r23-20261215a/root-ad85bedf9d7d0be772415f7ecfd6463c011836d8149e5cfdaea921655f777792.tar.zst",
+      "campaign": "r23-20261215a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r23-20261215a/root-ad85bedf9d7d0be772415f7ecfd6463c011836d8149e5cfdaea921655f777792.tar.zst",
+      "bytes": 4175856110,
+      "archive_sha256": "cbd125ac7fb149f725f6aaef668b7bdac75d0ade0d4584d61f0628d6714a3fbf",
+      "manifest_sha256": "ad85bedf9d7d0be772415f7ecfd6463c011836d8149e5cfdaea921655f777792"
+    },
+    {
+      "name": "r23c-20261216a/root-bc42691c68b9028104b4dd5c609d2d10384c18c1b8ae164a2a4dd35971ffb384.tar.zst",
+      "campaign": "r23c-20261216a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r23c-20261216a/root-bc42691c68b9028104b4dd5c609d2d10384c18c1b8ae164a2a4dd35971ffb384.tar.zst",
+      "bytes": 846240625,
+      "archive_sha256": "0c58701d2a03cb77b6b37f075a736456c8f2b03d8f7e3beba8652fd9c9771b86",
+      "manifest_sha256": "bc42691c68b9028104b4dd5c609d2d10384c18c1b8ae164a2a4dd35971ffb384"
+    }
+  ],
+  "superseded": {
+    "description": "Failed baseline campaigns of the 2.3 candidate, superseded by r23c-20261216a. The report uses no rows from them.",
+    "archives": [
+      {
+        "name": "r23r-20261215a/root-a58e302a386f1a563634f7a156796058cfbfcd2b6d3b0a074ffb277d5f6fd5af.tar.zst",
+        "campaign": "r23r-20261215a",
+        "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r23r-20261215a/root-a58e302a386f1a563634f7a156796058cfbfcd2b6d3b0a074ffb277d5f6fd5af.tar.zst",
+        "bytes": 1421192516,
+        "archive_sha256": "805d8013eae4442455ab99facd4e80c81ab5e2f91c4355fcc9e83184446a02d9",
+        "manifest_sha256": "a58e302a386f1a563634f7a156796058cfbfcd2b6d3b0a074ffb277d5f6fd5af"
+      },
+      {
+        "name": "r23b-20261216a/root-5da3cb7103114fc428de9795305f2ccb89da272b0550885c2b8c19a91c417c81.tar.zst",
+        "campaign": "r23b-20261216a",
+        "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r23b-20261216a/root-5da3cb7103114fc428de9795305f2ccb89da272b0550885c2b8c19a91c417c81.tar.zst",
+        "bytes": 838872756,
+        "archive_sha256": "cf3f1926e75e5e8e57f666c665ed07cab9df8a1364016e3b158d8a9c598e7ebd",
+        "manifest_sha256": "5da3cb7103114fc428de9795305f2ccb89da272b0550885c2b8c19a91c417c81"
+      }
+    ]
+  }
+}
