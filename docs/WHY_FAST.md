@@ -268,39 +268,43 @@ comparator on Graviton with native access and reused patterns. Those are
 geometric means, and the
 [benchmark report](https://airlift.github.io/regulator/benchmarks/) shows the
 rows where a comparator is faster. Ratios below are how many times as long
-Regulator takes. In the Regulator 2.2 preliminary results:
+Regulator takes. In the Regulator 2.3 preliminary results:
 
 - **A single `find` on a short row.** The README summary covers `contains` and
   `count`, and on both platforms every reused everyday `contains` and `count`
   row against the crate is a Regulator win or a tie. A single `find` on a short
   everyday row is the clearest everyday loss. On Graviton the crate is clearly
-  faster on 4 of the 14 everyday patterns, where Regulator takes 1.4 to 3.6× as
-  long, the most on `logLevel` and `delimiter`. On Intel it is clearly faster
-  on the same four and on `trinoLiteral` (1.5×). For those four a `find`
-  runs the general engine (a forward DFA pass, and for some patterns a reverse
-  one), while `contains`, `count`, and a matcher's iteration take the
-  pattern's specialized routes. An exact literal such as `trinoLiteral`'s
-  finds its spans without the general engine, so the engine does not explain
-  the `trinoLiteral` gap (clear on Intel, modest on Graviton), which is not yet
+  faster on 4 of the 14 everyday patterns (`delimiter`, `email`, `logLevel`,
+  and `whitespace`), where Regulator takes 1.4 to 3.5× as long, the most on
+  `logLevel` and `delimiter`. On Intel the crate is clearly faster on the same
+  four and on `keyValue` (1.25×). For those four a `find` runs the general
+  engine (a forward DFA pass, and for some patterns a reverse one), while
+  `contains`, `count`, and a matcher's iteration take the pattern's
+  specialized routes. For `keyValue`, a single `find` uses the specialized
+  scan plan, and the Intel gap is not yet diagnosed. The crate is also
+  modestly faster on `trinoLiteral` (1.4× on Graviton, 1.5× on Intel), a gap
+  under 5 ns per call on both. Regulator finds this exact literal without the
+  general engine, so the engine does not explain that gap, which is not yet
   diagnosed. The JVM and native harnesses' own costs per call differ by under
   1 ns, as the report's harness overhead table shows, so they explain little
   of these gaps.
 - **A few text-processing workloads.** Of 104 text-processing rows on
-  Graviton, the crate is clearly faster on 3 and Regulator on 30; most of the
-  rest are ties. On Intel the crate's clear wins are the same rows.
-  - `wild/bibleref/short` (1.51× on Graviton, 1.82× on Intel) and
+  Graviton, the crate is clearly faster on 2 and Regulator on 32; most of the
+  rest are ties. On Intel the crate is clearly faster on those two rows and on
+  `wild/bibleref/line`.
+  - `wild/bibleref/short` (1.50× on Graviton, 1.90× on Intel) and
     `curated/11-unstructured-to-json/extract` (1.37×, 1.35×): their captures
     run on the bounded backtracker (BitState), which steps through
     character-class runs one byte at a time.
-  - `wild/bibleref/line` (1.25×, 1.40×): it runs a capture search on each
-    line, where each search's setup dominates.
+  - `wild/bibleref/line` (a modest 1.24× on Graviton, 1.41× on Intel): it runs
+    a capture search on each line, where each search's setup dominates.
 - **Other comparators.** With reused patterns, native RE2 is clearly faster
   only on `curated/11-unstructured-to-json/extract` and the adversarial
   `imported/rsc/no-exponential`. The JDK is clearly faster on a few
   capture-heavy text workloads, such as
   `curated/11-unstructured-to-json/extract` (2.7 to 3.4×) and
   `wild/bibleref/short` (1.6 to 2.3×). It is also faster on a greedy `.*` over
-  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.8×) and on a
+  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.7×) and on a
   single `find` with `delimiter` or with `whitespace`. Joni is clearly faster
   on `imported/rsc/no-exponential` and, on Intel, `wild/bibleref/short`.
 - **Adversarial patterns.** Rows built to stress backtracking engines are
@@ -318,6 +322,11 @@ Regulator takes. In the Regulator 2.2 preliminary results:
   slowly than the JDK and Joni on every one, than native RE2 on 13, and than
   the crate on 3. A pattern used only a few times may not earn that back; see
   [How many uses does a pattern need to pay back its compile time?](FAQ.md#how-many-uses-does-a-pattern-need-to-pay-back-its-compile-time).
+  The report also builds uap-core's user-agent parsers, each compiling all the
+  browser rules or all the OS rules. A build takes 66 to 560× as long as with
+  the JDK, 11 to 63× as long as with Joni, and 1.1 to 1.4× as long as with
+  native RE2. Once built, Regulator parses a whole uap-core test file faster
+  than all three.
 - **Warm-up.** The results are steady-state measurements after JIT warm-up.
   Until the JIT compiles a pattern's route, it runs more slowly. A generated
   class needs its own warm-up, which on short rows took hundreds of thousands
