@@ -789,36 +789,21 @@ if (can_bit_state && text.size() <= bit_state_text_max_size && ncap > 1) {
 
 ### O-RE2-016: Match-Every-Byte Detection (IMPORTANT)
 
-**Location**: `Compiler.java`, `CompiledPattern.java`
-**Function**: `matchesAnyByteString()`, `matchOnOrdinaryEngine()`
+In [Compiler.java](../../src/main/java/io/airlift/regulator/Compiler.java),
+`matchesAnyByteString` marks a program when its expression is a star over
+`ANY_BYTE` (`\C*`) or over `ANY_CHAR` in Latin-1 mode (`(?s).*`). UTF-8
+`(?s).*` can reject malformed input, so it does not qualify.
 
-**Trigger condition** (Compiler.java):
-```java
-private static boolean matchesAnyByteString(Regexp regexp)
-{
-    if (regexp.op() != RegexpOp.STAR) {
-        return false;
-    }
-    Regexp operand = regexp.child(0);
-    return operand.op() == RegexpOp.ANY_BYTE ||
-            (operand.op() == RegexpOp.ANY_CHAR && (operand.parseFlags() & Regexp.LATIN1) != 0);
-}
-```
+In [CompiledPattern.java](../../src/main/java/io/airlift/regulator/CompiledPattern.java),
+`matchOnOrdinaryEngine` accepts the remaining window immediately when
+the program has that flag, both ends are anchored and the caller requests
+at most group zero. If requested, group zero spans the full window,
+including any required prefix already checked. Both offsets are relative
+to the context start.
 
-**Short-circuit condition** (CompiledPattern.java):
-```java
-if (anchorMode == Anchor.ANCHOR_BOTH && prog.matchesAnyByteString() && captureCount <= 1) {
-    if (mutableGroupOffsets != null && mutableGroupOffsets.length >= 2) {
-        mutableGroupOffsets[0] = start - contextStart - strippedPrefixLength;
-        mutableGroupOffsets[1] = end - contextStart;
-    }
-    return true;
-}
-```
-
-**Effect**: Returns immediately for full matches when the expression accepts
-every byte sequence. This includes `\C*` in UTF-8 mode and dot-all `.*` in
-Latin-1 mode. UTF-8 dot-all `.*` is excluded because it rejects malformed UTF-8.
+[OnePass.java](../../src/main/java/io/airlift/regulator/OnePass.java)
+also uses the flag. After checking the anchors against the context, it
+can answer a boolean search immediately without reading the input.
 
 **C++ counterpart**: RE2 reaches the same answer at run time. `Prog::Optimize`
 marks a `[00-FF]*` loop before `Match` as `kInstAltMatch`
@@ -829,9 +814,9 @@ returns at once
 ([O-DFA-002](#o-dfa-002-fullmatchstate-sentinel-critical); `dfa.cc:638-650`,
 `1469-1476`). BitState and the NFA jump to the end of the text
 ([O-NFA-006](#o-nfa-006-altmatch-greedy-shortcut-critical); `bitstate.cc:184`,
-`nfa.cc:362`), and OnePass ignores it (`onepass.cc:450`). Regulator decides at
-compile time instead, so a full match returns before any engine setup and
-reads no input.
+`nfa.cc:362`), and OnePass ignores it (`onepass.cc:450`). Regulator records
+the flag at compile time and can skip scanning the remaining bytes on a
+full match.
 
 ---
 
