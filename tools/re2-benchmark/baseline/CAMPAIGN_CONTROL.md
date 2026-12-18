@@ -61,8 +61,10 @@ report never reached the coordinator, so nothing acted until morning.
 - **Leak**: an instance or Spot request that outlives its cleanup. **Leftover**:
   an S3 object that outlives its session; it costs nothing and is retried.
 - **Monitor**: the agent thread that reads Grafana on a schedule and acts
-  within the runbook. **Actor**: who made a settings change: the operator, the
-  monitor, or the controller.
+  within the runbook.
+- **Actor** identifies who changed the settings. A phase's `by` records
+  `controller`, `monitor` or the operator's `--actor` value from the
+  [command reference](../aws/REFERENCE.md#steer-a-campaign).
 
 ## Lifecycle
 
@@ -128,8 +130,7 @@ security groups, load balancer, target group, listener and certificate the
 account setup creates are stored as one JSON SSM parameter,
 `/regulator-benchmark/control-host-network` in us-west-2, created during
 account setup. The repository is public and names only the parameter.
-`../aws/README.md` documents the setup with the `dev` profile, as it does the
-buckets.
+[Account setup](../aws/ACCOUNT_SETUP.md) covers the network and buckets.
 
 ### Launch a campaign
 
@@ -321,7 +322,7 @@ last renewal runs past that, and a restarted controller counts again from its
 adoption. The host reads its new stop time from S3 while its group runs and
 once the group's result lands. A host's stop time is always its reservation's
 end, so a host whose renewal does not come, for the reasons the
-[fleet budget](../aws/README.md#shared-fleet-budget) lists, powers off within
+[renewal rules](../aws/REFERENCE.md#reservations-and-renewals) lists, powers off within
 its reservation, and its lease is lost to its stop time. The host does not
 acknowledge the stop time it read, since only a progressing group heartbeats,
 so the controller judges a stop-time end against the latest stop time it
@@ -441,9 +442,10 @@ Live, in `campaign-settings.json` at the campaign root, changed only by the
 `FleetBudget` stays as the durable reservation ledger; its limits read the
 settings and its frozen-policy check goes. Each settings change is an event
 naming its actor: the operator, the monitor, or the controller (which changes only
-phase states, the boot window and the spending stop). `control` takes
-`--actor dain|monitor`; without it the command refuses, so no change is
-anonymous. Only the operator sets `authorized` and `hourly_rates`: the settings refuse
+phase states, the boot window and the spending stop). Specify
+`--actor dain` for the operator or `--actor monitor` for the monitor, as the
+[command reference](../aws/REFERENCE.md#steer-a-campaign) shows; without it
+the command refuses, so no change is anonymous. Only the operator sets `authorized` and `hourly_rates`: the settings refuse
 a change to either by any other actor. The monitor runs only the commands the
 authority table grants it: `set-limit`, `add-region` and `resume`. The
 settings take a `resume` from the monitor only for a phase the controller
@@ -711,7 +713,7 @@ about 9 to 11 build days. The 2.0 run waits for all three.
 
 ## Decisions
 
-Decisions from 2026-10-30
+Decisions settled on 2026-10-30:
 
 1. One controller process per campaign, on an AWS control host under systemd.
 2. Monitor authority as in the table; the monitor never edits `authorized`.

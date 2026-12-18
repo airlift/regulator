@@ -14,7 +14,7 @@ attempt directories. The required row count and coverage are checked by
 
 The reducer refuses a phase root whose `semantic-rejections.tsv` is missing or
 lists an attempt that failed its correctness stage, as
-[unit dispatch](../aws/README.md#unit-dispatch) describes, whatever the unit's
+[unit dispatch](../aws/REFERENCE.md#unit-dispatch) describes, whatever the unit's
 other attempts show. It reads each accepted measured group of a unit attempt
 where the controller retains it, at
 `units/<platform>/<unit_id>/replica-<n>/<host_session>/lease-<seq>/group-<g>`

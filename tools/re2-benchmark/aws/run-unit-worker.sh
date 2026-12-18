@@ -17,7 +17,7 @@ set -euo pipefail
 # renew the host's reservation and publish the later stop time in the host's
 # stop-by object, which the worker reads every PROGRESS_SECONDS, so the group
 # runs past the stop time its lease gave while renewals are granted.
-# aws/README.md "Unit workers" specifies the S3 keys, schemas, and stop rules.
+# aws/REFERENCE.md "Unit workers" specifies the S3 keys, schemas, and stop rules.
 
 if [[ $# -ne 2 ]]; then
     echo "Usage: $0 <host-evidence-directory> <unit-directory>" >&2
