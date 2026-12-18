@@ -564,7 +564,8 @@ timed by the `javaDollar=true` rows with dotAll, and without dotAll under
 U+0085, U+2028, and U+2029 checks are not timed.
 `TestBenchmarkJavaScanPlan` confirms that each Java pattern selects a plan
 and a generated class exactly when its RE2 pattern does, under either end and
-with Java's default dot. The decisions record holds the results for
+with Java's default dot. The decisions record holds the trade-offs and
+known losses for
 [plans](../../REGULATOR_DECISIONS.md#re2-scan-plans) and
 [generated classes](../../REGULATOR_DECISIONS.md#generated-re2-scan-kernels).
 
@@ -586,7 +587,7 @@ some non-ASCII characters.
 `TestBenchmarkRustScanPlan` confirms that each Rust pattern selects a plan and
 a generated class exactly when its RE2 pattern does, Unicode `\d` and `\w`
 included, and that the Perl-class rows reach those classes' non-ASCII members.
-The decisions record holds the results for
+The decisions record holds the trade-offs and known losses for
 [plans](../../REGULATOR_DECISIONS.md#re2-scan-plans) and
 [generated classes](../../REGULATOR_DECISIONS.md#generated-re2-scan-kernels).
 
@@ -888,8 +889,8 @@ against a build without it on the same hosts:
   `BenchmarkRe2ScanPlan`, `BenchmarkJavaScanPlan`, and `BenchmarkRustScanPlan`
   with `generateBytecode` true and false measure RE2, Java, and Rust pattern
   classes the same way, with `scanPlan=false` as the ordinary-engine control.
-  The decisions record holds
-  [the RE2, Java, and Rust results](../../REGULATOR_DECISIONS.md#generated-re2-scan-kernels).
+  The decisions record holds the trade-offs and known losses for
+  [RE2, Java and Rust](../../REGULATOR_DECISIONS.md#generated-re2-scan-kernels).
 
 With `generatedNeighbors=4`, `BenchmarkTrinoScanProfiles` setup also compiles
 two anchored and two unanchored patterns from other workloads with generated

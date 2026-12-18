@@ -53,7 +53,7 @@ public sealed class TrinoLikePattern
     private static final byte SHORT_ENDS_WITH = 10;
     private static final Slice PERCENT = Slices.utf8Slice("%");
     // Whether this JVM runs on aarch64. Generated LIKE picks how its literal searches hold their
-    // constants by architecture, from the AWS measurements recorded in REGULATOR_DECISIONS.md.
+    // constants by architecture. See "Generated Trino LIKE Kernels" in REGULATOR_DECISIONS.md.
     static final boolean AARCH64 = "aarch64".equals(System.getProperty("os.arch"));
 
     enum Plan

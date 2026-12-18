@@ -6251,825 +6251,507 @@ lazy repetition can stop before the terminator.
 
 ### RE2 Scan Plans
 
-RE2 patterns select the same scan plans as Trino patterns: the same eligible
-shapes, reached by the same operations with the same memory charge, and on by
-default. They admit runs of sets of some non-ASCII characters in every
-language. Trino captures and extraction run about eight times faster on a plan
-than on the ordinary engine, and nothing in those shapes is specific to Trino.
-The frontend chooses explicitly whether to build a plan, so `Re2.compileParsed`
-builds none. Java and Rust patterns select the same plans under these
-decisions; the last bullets record the rules and measurements specific to each
-language.
+RE2, Java, Rust and Trino regex share the [bounded scan
+plan](#trino-specialized-byte-scans). They use the same analysis, skip
+proofs, candidate scans, routing and memory charge. Plans are on by
+default. [Generating bytecode](#generated-re2-scan-kernels) is optional.
+The plan must give the ordinary engine's answer even on malformed UTF-8.
+It reports leftmost-first matches, so longest-match programs keep the
+ordinary engine. RE2 Latin-1 also stays off plans. The `Re2.compileParsed`
+overloads without `Options` disable planning. RE2's non-multiline `$`
+requires the input end.
 
-- A plan reports exactly what the ordinary engine reports on every input,
-  including malformed UTF-8. Only operations that can consume a byte at or
-  above `0x80` read input by this rule: runs admitting non-ASCII characters,
-  with their bounded counts and minimums, and delimited captures. They consume a
-  non-ASCII character as the ordinary engine's byte ranges do. A set of every
-  non-ASCII character reads leniently, accepting overlong three- and four-byte
-  forms, encoded surrogates, and values above U+10FFFF, and rejecting bare
-  continuation bytes, `C0`, `C1`, `F5`-`FF`, and truncated sequences. A set of
-  only some non-ASCII characters reads strictly, because the compiler splits its
-  ranges into exact encodings: it accepts the encoding of each member, an
-  encoded surrogate included when the set holds it, and rejects every other
-  sequence. Its reader is built from that same split, so the two cannot drift,
-  and it runs only at a non-ASCII byte, so ASCII input keeps the byte and vector
-  scans. Trino plans read input by the same rule.
-- The analysis, builder, proofs, budgets, candidate scans, and routing stay
-  shared, so a coverage change reaches the Trino, RE2, Java, and Rust
-  frontends. Every skip proof holds under the RE2 rule, as the
-  [scan-plan guide](docs/benchmarks/SCAN_PLAN.md#re2-patterns) restates.
-  An unanchored search may also be led by one character of a set of some
-  non-ASCII characters, such as `(?i)key=([^;]+);` led by the `k` that folds to
-  the Kelvin sign, or by an unbounded run of such a set that holds every ASCII
-  byte except the one-byte literal after it, such as `([^/\x{85}]+)/`. The set
-  never holds a continuation byte, so its candidate scan finds exactly the
-  bytes that can start one of its characters, and each attempt reads the
-  character there by the set's exact encodings. Other variable leading runs of
-  such sets, such as Rust's `(\d+)zz`, keep the ordinary engine, as ASCII ones
-  do.
-- Longest-match patterns build no plan, because a plan reports leftmost-first
-  matches, and Latin-1 patterns build none, as in Trino.
-- An option compiles an RE2 plan into its own class, as described in [Generated
-  RE2 Scan Kernels](#generated-re2-scan-kernels).
-- A plan must not be slower than the same pattern without it. On R9g, R8g, and
-  R8i, RE2 `BenchmarkClickBenchRegexp` `contains` takes 0.09 to 0.84 times the
-  time of a build without RE2 plans on every `HTTP`, `WWW`, `LONG_HOST`, and
-  `NEWLINE_PATH` row and on Graviton's `OPTIONAL_FALLBACK` rows. On R8i,
-  `OPTIONAL_FALLBACK` with dotAll is within noise, and without dotAll it takes
-  1.08 times, 44.7 ns against 41.4 ns. That row is accepted as a known
-  exception: each losing row retries the optional `www.`, which the DFA never
-  does, and removing that retry would change Trino plans too. A failed `www.`
-  retry occurs on 0.07% of Apache access-log referrers and 0.02% of GH Archive
-  URL strings.
-- A run scan with less than a vector of input left scans by byte, as the ASCII
-  run scan finishes its tail, and reads the member table only when the run
-  excludes an ASCII byte. On R8i this takes ClickBench `NEWLINE_PATH` without
-  dotAll from 1.22 to 0.84 times the build without RE2 plans and
-  `OPTIONAL_FALLBACK` from 1.25 to 1.08. On Graviton, `BenchmarkRe2ScanPlan`
-  `URL_MALFORMED` `contains`, whose runs stop every few bytes at a malformed
-  sequence, takes longer than with a vector scan of the tail: with bytecode
-  generation off, 1.06 to 1.14 times before the vector run scans broadcast
-  their bytes once, as the next bullet describes, and 1.04 times on R9g after,
-  within noise; with generation on, 1.18 to 1.23 times on R9g, before and
-  after. The small scan for an RE2 run that excludes at most one ASCII byte,
-  also described in the next bullet, was not compared with the vector-tail
-  build directly. These slowdowns on malformed rows are accepted.
-- The vector run scans compare each block with up to four ASCII bytes: the
-  run's members or, for a run that matches most bytes, the bytes it excludes.
-  They broadcast those bytes once before the block loop, because C2 does not
-  hoist per-block broadcasts on aarch64 or x86. Against the previous build,
-  this takes `LONG_HOST` rows of `BenchmarkClickBenchRegexp` and
-  `BenchmarkRe2ScanPlan` 0.45 to 0.72 times their time, ClickBench `WWW` and
-  `BenchmarkRe2ScanPlan` `URL` rows 0.89 to 0.96, `LONG_SET` rows of
-  `BenchmarkTrinoScanPlan` and `BenchmarkRe2ScanPlan` 0.56 to 0.80, and
-  `BenchmarkTrinoScanPlan` `LONG_OPTIONAL` without dotAll 0.68 to 0.76. An RE2
-  run that excludes at most one ASCII byte, the common case, keeps a small
-  scan of its own, because a larger one stopped generated RE2 kernels from
-  inlining their run scan. These losses are accepted:
-  - On R8i, ClickBench `HTTP` with dotAll takes about 1.11 times its time,
-    35 ns against 31.5 ns. The loss tracks how C2 compiles the plan's matching
-    loop, but its cause is only partly explained, and moving the broadcasts
-    before the loop may still contribute. The row is still well under the
-    build without RE2 plans.
-  - Runs that end within a block pay for broadcasts they do not use:
-    `BenchmarkTrinoScanPlan` `ANCHORED_PREFIX` on R9g with generation off
-    takes 1.7 ns longer, 5.6%, and generated kernels 0.2 to 0.8 ns longer.
-    Skipping the broadcasts when fewer than 16 bytes remain traded these
-    losses rather than removing them.
-  - On R8i with generation off, `BenchmarkTrinoScanPlan` `RETRY_256`,
-    `RETRY_128`, and `OPTIONAL_MIXED` took 2.4 to 5.8 ns longer in some
-    measurements and were within noise in others.
-- An RE2 run's vector stop scan finds a stop with one signed compare per block,
-  on every platform. It stops at non-ASCII bytes and at up to four ASCII bytes
-  the run excludes, so a byte XORed with an excluded byte is zero where the two
-  are equal and negative where the byte is non-ASCII. The unsigned minimum of
-  those XORs keeps both properties, and a stop is a lane below 1, or below 0
-  for a run that excludes no ASCII byte. This replaces a compare for non-ASCII
-  bytes and one per excluded byte, joined by ORs. Against that form, on R9g
-  `BenchmarkRe2ScanPlan` `LONG_SET` takes 0.39 times the time and `LONG_PATH`
-  0.67 to 0.68, with `-XX:UseSVE=0` 0.95 and 0.90, and on R8i 0.76 to 0.78 and
-  0.87 to 0.88. Generated kernels move the same way, and the `URL`,
-  `URL_MALFORMED`, and `ANCHORED_HOST` rows stay within 0.95 to 1.01.
-- An RE2 run that holds every non-ASCII character and excludes at most one
-  ASCII byte reads that byte from a field, so its inlined scan loads no needle
-  array and, at an ASCII stop, reads no member table. At a non-ASCII byte with
-  at least 16 bytes left, it calls the out-of-line
-  [validating run skip](docs/reference/OPTIMIZATION_CATALOG.md#validating-run-skip),
-  which checks whole blocks by the lenient rule above, and then walks by
-  character from the boundary the skip returns to the exact stop. Without the
-  Vector API, the run reads as before. Before the skip, a mixed-script tail
-  restarted the stop scan at each non-ASCII stretch and read each character on
-  its own: a long mixed-script `(?s)^([^/]+)/.*$` row made about 441 character
-  reads and 294 scan restarts, and with the skip it makes about 2 of each.
-- The short boolean route to the DFA described in
-  [Trino Specialized Byte Scans](#trino-specialized-byte-scans) applies to an
-  RE2 plan whatever bytes it consumes, because an RE2 plan agrees with the
-  ordinary engine on every input. `OPTIONALS`, `OPTIONAL_RETRY`, and the forked
-  `OPTIONAL_MIXED` plans take it.
-- Java patterns select the same plans, with the same routing and memory
-  charge. The Java frontend compiles to the same byte ranges as RE2, so a Java
-  plan reads input by the RE2 rule and reports what the ordinary engine reports
-  on every input, which on valid UTF-8 is the JDK's result. A plan's end is the
-  end of input, or with `UNIX_LINES` `$` and `\Z` also the position before a
-  final LF. Java's default `$` and `\Z` end before one final LF, CR, CR LF,
-  U+0085, U+2028, or U+2029, never between a final CR and LF, and the plan
-  compares those exact bytes, which agrees with the ordinary engine's strict
-  decoding on malformed input. The JDK gives back run characters to reach that
-  position and a run does not, so a variable run that can reach a Java end
-  without consuming more input must admit none of LF, CR, U+0085, U+2028, and
-  U+2029, or every one and be unbounded; `^x([^\n]+)$`, `^x(\S+)$`, and
-  `(?s)^x(.{1,3})$` keep the ordinary engine. Java's default dot admits none of
-  them, so it reaches a plan, before `$` too, as do folds with a non-ASCII
-  member, such as `(?iu)k`, each as a set of some non-ASCII characters.
-  Multiline anchors, Java word boundaries, and reluctant runs keep the ordinary
-  engine, as they do in Trino. Java's `(?i)` without `UNICODE_CASE` folds each
-  letter as its ASCII pair, so a literal under it, such as `(?i)s` or `(?i)k`,
-  is ASCII-folded and declines the plan.
-- A Java plan must not be slower than the same pattern without it. On R9g and
-  R8i, the 95 rows of `BenchmarkJavaScanPlan` without dotAll, five matching
-  methods over the 19 workloads `URL`, `URL_SHORT`, `ANCHORED_HOST`,
-  `ANCHORED_QUERY`, `ANCHORED_WWW_HOST`, `UNANCHORED_URL`, `UNANCHORED_END`,
-  `UNANCHORED_TAIL_4096`, `OPTIONALS`, `OPTIONAL_RETRY`, `OPTIONAL_MIXED`,
-  `LONG_OPTIONAL`, `RETRY_64`, `LONG_RETRY`, `LONG_HOST`, `MIXED`,
-  `URL_NON_ASCII`, `URL_MALFORMED`, and `FOLDED_MIXED`, take a geometric mean of
-  0.217 and 0.218 times the ordinary engine's time, and a build without Java
-  plans takes the ordinary engine's time. Two workloads fail the bar, and both
-  are accepted as known exceptions because the RE2 plan loses on the same rows
-  and the other host gains on them. On R9g, `MIXED` `contains` and `count` take
-  1.055 to 1.064 times the ordinary engine's time, 60.3 ns against 57.1 ns and
-  62.8 ns against 59.4 ns; the RE2 plan takes 1.03 to 1.05 times there, and on
-  R8i the same rows take 0.90 times. On R8i, `UNANCHORED_END` `count` takes 1.06
-  times, 81.7 ns against 76.8 ns, in one build, while its identical rebuild is
-  within noise; the RE2 plan takes 1.095 times there, and on R9g the row takes
-  0.73 times. These Java rows end at `\z`. Adding Java plans left
-  `BenchmarkRe2ScanPlan` rows unchanged. The Java end step, which changed the
-  end check that Trino and RE2 plans share, moved no row beyond noise: against
-  plans without the Java end, 61 rows of the scan-plan benchmarks take a
-  geometric mean of 1.009 and 0.996 times their earlier time, and none is
-  slower beyond the spread between identical builds. Those rows are the
-  `BenchmarkTrinoScanPlan` workloads `URL`, `OPTIONALS`, `OPTIONAL_RETRY`,
-  `OPTIONAL_MIXED`, `RETRY_64`, `MIXED`, and `LONG_RETRY`; the
-  `BenchmarkRe2ScanPlan` workloads `URL`, `OPTIONALS`, `OPTIONAL_RETRY`,
-  `RETRY_64`, `MIXED`, `LONG_HOST`, and `ANCHORED_HOST`; the `\z` patterns of
-  the `BenchmarkJavaScanPlan` workloads `URL`, `OPTIONALS`, `MIXED`, and
-  `LONG_HOST`; and `BenchmarkTrinoScanProfiles` rows.
-- The Java end is timed on 10 workloads of `BenchmarkJavaScanPlan` with
-  `javaDollar=true` and dotAll: `URL`, `URL_SHORT`, `UNANCHORED_END`,
-  `OPTIONALS`, `OPTIONAL_RETRY`, `OPTIONAL_MIXED`, `RETRY_64`, `LONG_HOST`,
-  `MIXED`, and `URL_MALFORMED`. Without dotAll the patterns set `UNIX_LINES`,
-  so `$` ends only before a final LF, and every row ends at most in LF, so the
-  other terminators are not timed. On R9g and R8i their 50 matching rows take
-  a geometric mean of 0.131 and 0.114 times the ordinary engine's time, and
-  every row is faster than the ordinary engine. The plan costs about what the
-  `\z` plan costs, 0.997 and 1.072 times over the same rows; most of the larger
-  gain is the ordinary engine taking 2.5 to 3.1 times longer with `$` than with
-  `\z`. On R8i, `OPTIONAL_RETRY` and `OPTIONALS` `contains` are slower than
-  with `\z`, 87 ns against 52 ns and 77 ns against 66 ns, because the `\z`
-  pattern takes the short boolean route to the DFA described in
-  [Trino Specialized Byte Scans](#trino-specialized-byte-scans), and a Java end
-  cannot, since the DFA cannot evaluate it; they still take 0.14 to 0.16 times
-  the ordinary engine's time.
-- Rust patterns select the same plans, with the same routing and memory charge.
-  The Rust frontend compiles to the same byte ranges as RE2, so a Rust plan
-  reads input by the RE2 rule and reports what the ordinary engine reports on
-  every input, which on valid UTF-8 is the pinned crate's result, as it is on
-  any input in byte mode. Without multi-line mode Rust's `$` is the strict end,
-  and Rust's dot and `(?i)` match as RE2's do, so its dot reaches a plan
-  unchanged and an ASCII-folded literal declines one, as in RE2.
-  Byte mode keeps its plans, unlike RE2's Latin-1 patterns: a plan never matches
-  empty, so byte mode's one-byte advance past an empty match never applies, and
-  the analysis rejects every byte construct that can match a byte above 0x7F,
-  byte classes and literals by their Latin-1 node flag and the any-byte dot by
-  its kind, so a plan reads only constructs that byte mode reads as UTF-8 does.
-  Multiline anchors, CRLF ones included, word boundaries, including Rust's
-  start, end, and half word boundaries, and reluctant runs keep the ordinary
-  engine. Unicode Perl classes and folds with a non-ASCII member, such as `\w`
-  and `(?i)k`, reach a plan as sets of some non-ASCII characters.
-- A Rust range or matcher region keeps the whole input as assertion context, as
-  the crate's `Input::range` does, while a matcher's start-anchored plan reads
-  its region as the whole input. A Rust matcher therefore runs that plan
-  directly only over the whole input; a partial region takes the Rust search
-  route, where the plan answers only a region that ends at the input end, as for
-  a range.
-- A Rust plan must not be slower than the same pattern without it. On R9g and
-  R8i, the 125 rows of `BenchmarkRustScanPlan` without dotAll, five matching
-  methods over the 19 workloads of the Java measurement and the `NON_ASCII` and
-  `MALFORMED` variants of `UNANCHORED_URL`, `LONG_HOST`, and
-  `UNANCHORED_TAIL_4096`, take a geometric mean of 0.215 and 0.221 times the
-  ordinary engine's time. Over the Java measurement's 95 rows they take 0.215
-  and 0.219 times, and Java plans took 0.217 and 0.218. One row fails the bar
-  and is accepted as a known exception: on R8i, `OPTIONAL_RETRY` `contains`
-  takes 1.115 times the ordinary engine's time, 58.2 ns against 52.2 ns, in one
-  of two identical builds, and 1.031 times, 53.8 ns, in the other. It exceeds
-  R8i's A/A spread over rows with one mode, 8.2%, but not its spread over all
-  rows, 17.8%. The Java plan also takes 1.027 times there, and on R9g the row
-  takes 0.934 times. Adding Rust plans, with the matcher check that sends a
-  Rust partial region to the Rust search, moved no other language's row beyond
-  noise: against the build before Rust plans, 71 rows of the scan-plan
-  benchmarks take a geometric mean of 1.002 and 0.997 times their earlier
-  time, and none is slower beyond the spread between identical builds. Those
-  rows are the `BenchmarkTrinoScanPlan` workloads `URL`, `ANCHORED_HOST`,
-  `OPTIONALS`, `OPTIONAL_RETRY`, `RETRY_64`, and `MIXED`; the
-  `BenchmarkRe2ScanPlan` workloads `URL`, `ANCHORED_HOST`, `OPTIONALS`,
-  `OPTIONAL_RETRY`, `RETRY_64`, `LONG_HOST`, `MIXED`, and `URL_MALFORMED`; and
-  the `BenchmarkJavaScanPlan` workloads `URL`, `ANCHORED_HOST`, `OPTIONALS`,
-  `LONG_HOST`, and `URL_MALFORMED`.
-- A set of some non-ASCII characters reads a character by its lead byte's table
-  entry. The entry of a lead byte whose every encoding is a member, as most
-  leads of Java's default dot are, holds the range of its second byte, and the
-  remaining bytes need only be continuation bytes; other leads walk the trie.
-  The reader takes the width from the lead byte, so finding the next character
-  does not wait on the table read. Walking the trie for every lead made Java's
-  default dot slower than the ordinary engine: on R9g and R8i,
-  `BenchmarkJavaScanPlan` `URL_NON_ASCII` with `javaLineTerminators=true` took
-  1.31 and 1.23 times the ordinary engine's time for `contains` and 1.32 and
-  1.24 for `count`. With full lead entries and the lead-byte width, those rows
-  take 0.85 and 0.98 for `contains` and 0.91 and 1.08 for `count`, where 1.08 is
-  within noise, its forks bimodal. Over the measurement's 43 other rows, on
-  Java, Rust, and RE2 workloads with these sets, the reader takes a geometric
-  mean of 0.907 and 0.946 times the trie walk's time. With the trie walk, the
-  255 rows that plan only with these sets took a geometric mean of 0.161 and
-  0.138 times the ordinary engine's time. Compiling such a plan takes 1.6 to 1.9
-  times the ordinary engine's compilation, against 1.7 to 2.4 with the trie walk
-  in the same measurement; this cost is accepted. Two R8i rows, measured only
-  with the trie walk, took slightly longer than the ordinary engine, and both
-  are accepted: Java `OPTIONALS` `count` with `javaLineTerminators=true` took
-  1.046 times the ordinary engine's time, 68.3 ns against 65.3 ns, and RE2
-  `DEEP_REJECTIONS` `extractAll`, whose first pattern was then wholly
-  case-insensitive, 1.08 times, 300 ns against 278 ns, within the error of
-  either measurement.
-- Taking the width from the lead byte rather than the table slows two R8i
-  workloads relative to full lead entries alone; these losses are accepted
-  because both remain faster than the ordinary engine. Java
-  `UNANCHORED_TAIL_4096_NON_ASCII` `boundaries`, `count`, `extract`, and
-  `extractAll` take 1.31 to 1.37 times their time with full lead entries alone,
-  5.1 to 5.3 us against 3.8 to 4.0 us, where the trie walk took 6.0 to 6.1 us
-  and the ordinary engine takes 19 to 39 us. Rust `PERL_UNANCHORED`
-  `boundaries` with Unicode `\d` takes 43.6 ns, against 40.9 ns with full lead
-  entries alone, 41.3 ns with the trie walk, and 84 ns with the ordinary
-  engine.
-- The lead-byte width pays off where a run reads many multibyte members whose
-  lead byte is not a full entry. In a development probe of Rust's `\d(\d*)zz`,
-  an unanchored search led by one Unicode digit, over runs of two-byte
-  Arabic-Indic digits, the plan took 1.03 to 1.20 times the ordinary engine's
-  time at 1 and 4 KiB and 1.22 to 1.80 at 64 bytes on R9g and R8i, with the
-  trie walk for every lead or with full lead entries alone. With the lead-byte
-  width it takes 0.32 to 0.45 and 0.57 to 0.99.
-- Alternatives rejected for this reader:
-  - A reader for sets of every character except a few code points still took
-    1.08 to 1.10 times the ordinary engine's time on R9g `URL_NON_ASCII`
-    `contains` and `count` and 1.21 to 1.22 on R8i, and made R9g Java
-    `LONG_HOST_NON_ASCII` `extract` and `extractAll` take 1.53 to 1.54 times
-    the trie walk's time.
-  - Merging the interpreter's `RE2_RUN` and `RE2_SET_RUN` arms turned R9g Java
-    `URL_MALFORMED` `contains` from 0.94 to 1.03 times the ordinary engine's
-    time. It targeted R9g Java `URL_NON_ASCII` `extract` without
-    `javaLineTerminators`, an existing plan that seemed 1.13 to 1.19 times
-    slower with the second arm; over 8 forks per build the means are equal,
-    both builds spreading across several C2 register-allocation modes.
+**Character reads.** Runs that admit non-ASCII characters, including
+their minimum and bounded counts, and delimited captures follow RE2's
+compiled byte ranges. ASCII input keeps its byte and vector scans.
+
+- A set containing every non-ASCII character accepts leads `C2–DF`,
+  `E0–EF` and `F0–F4` with one, two and three continuation bytes
+  respectively. This admits overlong three- and four-byte forms,
+  encoded surrogates and values above U+10FFFF. Reject bare continuation
+  bytes, `C0`, `C1`, `F5–FF` and broken or truncated sequences.
+- A set containing only some non-ASCII characters accepts just its
+  members' exact encodings, including an encoded surrogate if present.
+  Build the trie from the compiler's range split. Merge identical nodes
+  as in RE2's rune cache, Daciuk et al. and the Rust regex crate.
+  A lead byte gets a full entry if the set holds every character starting
+  with it. For `ED`, the set may include all encoded surrogates or none.
+  The entry gives the allowed second-byte range. Check only continuation
+  bits thereafter. Other leads walk the trie. Derive width from the lead
+  byte so the next read need not wait for the table.
+
+An unanchored plan can start with one character of the second kind, as in
+`[éè]([a-z]+)=`. Scan for ASCII members and possible lead bytes, never
+continuation bytes, then verify the encoding. An unbounded run such as
+`([^/\x{85}]+)/` can also lead. It excludes just the following delimiter among
+ASCII bytes but can stop at a nonmember such as U+0085. Other variable leading
+runs such as Rust's `(\d+)zz` stay on the ordinary engine. See the [skip
+proofs](docs/benchmarks/SCAN_PLAN.md#re2-patterns).
+
+**Run scans.** Broadcast up to four ASCII members or excluded bytes
+before the loop. C2 does not hoist those broadcasts on aarch64 or x86.
+Scan short tails by byte. To stop on non-ASCII or an excluded byte, XOR with
+each exclusion and take the unsigned minimum. One signed comparison below 1
+detects a zero or negative result. With no exclusions, test below zero. This
+saves a comparison per exclusion and the ORs.
+
+For a run admitting all non-ASCII characters and excluding at most one ASCII
+byte, keep the stop byte in a field. This avoids needle-array and ASCII
+membership loads and keeps the generated scan small enough to inline. With
+vectors, a last-block check can resolve a non-ASCII stop. If that check cannot
+resolve it and at least 16 bytes remain, use the out-of-line [validating run
+skip](docs/reference/OPTIMIZATION_CATALOG.md#validating-run-skip) adapted from
+Keiser and Lemire, simdjson and simdutf. Walk by character to the exact stop.
+This avoids restarting at every non-ASCII stretch on mixed-script
+`(?s)^([^/]+)/.*$`. Without vectors, read ASCII by byte and non-ASCII by
+character.
+
+**Java.** Match the JDK on valid UTF-8. Outside full matches, `$` and
+`\Z` also accept the position before a final LF under `UNIX_LINES`.
+By default they accept one final LF, CR, CR LF, U+0085, U+2028 or U+2029,
+never the middle of CR LF. Compare exact bytes to preserve the ordinary
+engine's strict terminator check on malformed input. A matcher region
+starting on the LF of CR LF uses the NFA with the preceding CR when a
+Java end assertion needs that context and there is no required prefix.
+
+For `^x([^\n]+)$` on `xab\r\n` the JDK gives back the CR. A plan cannot.
+A variable run with a possibly empty path to the default Java end must
+exclude every terminator or admit them all and be unbounded. Thus
+`^x(\S+)$` and `(?s)^x(.{1,3})$` also decline. Default dot excludes
+all five characters. It and Unicode folds such as `(?iu)k` can use the
+trie. Without `UNICODE_CASE`, `(?i)s` and `(?i)k` are ASCII-folded
+literals and decline. Multiline anchors, word boundaries and reluctant
+runs keep the ordinary engine.
+
+**Rust.** Follow the pinned crate on valid UTF-8 and on all byte-mode inputs.
+Outside multiline mode `$` is strict. Dot and `(?i)` follow RE2. Unicode `\w`
+and folds such as `(?i)k` can use the trie. In `(?i)key=([^;]+);`, `k` is a
+set, but the ASCII-folded literals `e` and `y` rule out a plan. Exclude
+multiline anchors including CRLF mode, all word assertions including start,
+end and half boundaries, and reluctant runs.
+
+Byte mode can use plans. They cannot match empty, so byte advancement after
+empty matches is irrelevant. Reject byte literals and classes marked Latin-1
+and the any-byte dot, leaving only constructs that read as in UTF-8 mode. As
+with the crate's `Input::range`, ranges and matcher regions keep the whole
+input as assertion context. Use the direct start-anchored matcher shortcut
+only on the whole input. A partial region takes the Rust search, which can use
+the plan only for a region ending at the input end. A start anchor still
+requires the input start.
+
+**Costs against the ordinary engine.** On r9g and r8i the Java and Rust
+matching benchmarks without dotAll each run faster with plans by geometric
+mean. The aim is no slowdown on any row that selects a plan. The following
+losses qualify that rule.
+
+- On r8i, RE2 ClickBench `OPTIONAL_FALLBACK` `contains` without dotAll
+  retries `www.` and loses to the DFA, which never retries. With dotAll it
+  is within noise. Changing the retry would affect Trino too.
+- Without dotAll, Java `\z` and RE2 lose on r9g `MIXED` `contains` and `count`
+  and r8i `UNANCHORED_END` `count`. The Java rows gain on the other host. The
+  Java r8i loss was within noise on an identical rebuild.
+- r8i Rust `OPTIONAL_RETRY` `contains` without dotAll loses more in one build
+  than its identical twin. The larger loss exceeds r8i's A/A spread over rows
+  with one mode but stays within the spread over all rows. Java also loses
+  slightly there. Rust gains on r9g.
+- On r8i with dotAll, Java `OPTIONAL_RETRY` and `OPTIONALS` `contains` with
+  `javaDollar=true` lose to the corresponding `\z` plans because the DFA
+  cannot check the Java end. Both still beat the ordinary engine. The Java-end
+  benchmarks cover at most a final LF, so the other terminators are not timed.
+
+**Costs of the run reader.** Compiling partial non-ASCII sets costs more than
+ordinary compilation. The lead-byte width helps Rust `\d(\d*)zz` on two-byte
+Arabic-Indic digits.
+
+- In 2.0 development on r8i, deriving width from the lead byte took 1.31 to
+  1.37 times the time with full entries alone for Java
+  `UNANCHORED_TAIL_4096_NON_ASCII` `boundaries`, `count`, `extract` and
+  `extractAll`. Rust `PERL_UNANCHORED` `boundaries` with Unicode `\d` also
+  slowed. Both still beat the ordinary engine.
+- With full entries and lead-byte width, Java `URL_NON_ASCII` `count` with
+  `javaLineTerminators=true` on r8i is within noise, with two fork modes.
+
+**Rejected run readers.**
+
+- On Rust's Arabic-Indic digit run, walking every lead or just adding full entries
+  lost to the ordinary engine at 64 bytes, 1 KiB and 4 KiB on r9g and r8i.
+- Walking every lead lost on Java `URL_NON_ASCII` `contains` and `count` with
+  `javaLineTerminators=true` on r9g and r8i.
+- Measured only with the trie walk, r8i Java `OPTIONALS` `count` with
+  `javaLineTerminators=true` lost slightly, as did RE2 `DEEP_REJECTIONS`
+  `extractAll`, whose first pattern was then wholly case-insensitive. Both
+  were within measurement error.
+- A reader for almost universal sets still lost to the ordinary engine on
+  `URL_NON_ASCII` `contains` and `count` on r9g and r8i, and slowed r9g
+  Java `LONG_HOST_NON_ASCII` `extract` and `extractAll` against the trie
+  walk.
+- Merging `RE2_RUN` and `RE2_SET_RUN` slowed r9g Java `URL_MALFORMED`
+  `contains`. The apparent cost of separate arms on r9g Java
+  `URL_NON_ASCII` `extract` without `javaLineTerminators` disappeared
+  across C2 register-allocation modes.
+
+**Costs of vector setup.**
+
+- Scalar tails hurt RE2 `URL_MALFORMED` `contains` on Graviton when malformed
+  sequences stop runs every few bytes. The interpreted loss with hoisted
+  broadcasts is within noise on r9g. Generated code still loses there. The
+  small scan for runs excluding at most one ASCII byte lacks a direct
+  vector-tail comparison.
+- Hoisting slowed r8i ClickBench `HTTP` with dotAll, still ahead of the
+  ordinary engine. C2 loop layout explains only part of the cost.
+- Short runs can pay for unused broadcasts. r9g Trino `ANCHORED_PREFIX`
+  slowed with generation off and on. Skipping broadcasts below 16 bytes
+  traded losses. r8i interpreted Trino `RETRY_256`, `RETRY_128` and
+  `OPTIONAL_MIXED` slowed in some measurements and were flat in others.
 
 ### Generated RE2 Scan Kernels
 
-`Re2.Options.setGenerateBytecode` is an opt-in, disabled by default, that
-compiles the scan plan of an RE2 pattern with the generator of [Generated Trino
-Scan Kernels](#generated-trino-scan-kernels), under its rules: generation
-happens once at compilation, a pattern whose class cannot be generated or
-defined is silently interpreted, nothing generated loads without the option,
-generated code calls its own copies of the interpreter's helpers, per-pattern
-state on an entry's hot path is class data, each public entry stays within
-HotSpot's inline size, and the class is defined in Regulator's package and is
-not charged to the memory budget. RE2 runs and delimited captures call copies
-of the RE2 run reader and its vector stop scan, and runs of some non-ASCII
-characters also call a copy of their member reader, so a generated plan reports
-what the ordinary engine reports on every input, malformed UTF-8 included.
-`JavaRegexp.Options.setGenerateBytecode` and
-`RustRegexp.Options.setGenerateBytecode` apply these decisions to Java and Rust
-plans; the last bullets record the rules and measurements specific to each.
+`Re2`, `JavaRegexp` and `RustRegexp` opt into [the shared
+generator](#generated-trino-scan-kernels) with `Options.setGenerateBytecode`,
+off by default. Every plan qualifies, including Rust byte mode and plans
+whose count bypasses the plan. Plans never get a single-byte table or
+match empty. The generator checks nullability too, since count resumes
+at the previous end and generated Rust `find` skips the empty-match rule.
 
-- The class declares the plan's attempt method, an unanchored plan's search
-  methods, and full-Slice `find`, `count`, `matches`, and `lookingAt` entries.
-  The attempt and search methods return the plan's results. Each entry exists
-  only when that operation reaches the plan, and its route is fixed when the
-  class is generated: the attempt, the search, or the capture-free search before
-  the ordinary-engine handoff, and for count the search loop or the single
-  attempt. An operation answered without the plan, such as a `find` or `matches`
-  on a retained literal kernel, keeps the entry of the scan-plan shape the class
-  extends. Other operations that reach the plan go through the overridden
-  `matchInternal` hook, whose anchored or unanchored arm is also fixed at
-  generation, so `Re2`'s many public operations keep their routes without a
-  generated entry each; a matcher's start-anchored first search uses the
-  overridden `findWithStartAnchoredScanPlan` hook instead. A shared entry method
-  carries the branch profiles of every pattern that calls it; an entry per
-  generated class carries one pattern's.
-- `Re2`, `JavaRegexp`, and `RustRegexp` are sealed classes over a
-  package-private engine. Each permits its package-private [shape
-  classes](#boolean-partial-match-specializations). The scan-plan shape is
-  sealed too and permits only its package-private `CompiledScan…` class, which
-  is non-sealed so that the hidden class extends it. The pattern a caller holds
-  is the generated class, and a caller's call site that sees one pattern binds
-  its entries directly; callers still cannot extend the pattern classes. The
-  generated class adds no fields, so it keeps the scan-plan shape's 120-byte
-  layout.
-- Any pattern with a plan is eligible. Unlike Trino, a count that skips the
-  plan does not exclude a pattern, because only the calls that reach the plan
-  change. Route selection gives no pattern with a plan a single-byte table.
-- Short boolean calls that the interpreter hands to the DFA stay on the
-  generated class, as in Trino. Boolean calls of a plan run its full plan
-  rather than the save-free boolean plan: a capture save without groups is one
-  null check in generated code, not an operation dispatch.
-- No language exposes generated method handles; only
-  `usesGeneratedBytecode()` is public. A caller holding a constant pattern
-  binds the public method to the pattern, which reaches the generated entry.
-- With other generated patterns in the process, a generated class takes 0.81
-  times the time of the earlier executor design, in which a private `Re2`
-  subclass held the generated executor in a field and Java and Rust patterns
-  wrapped an `Re2`. That is the geometric mean of `find`, `count`, and
-  `matches` over the three scan-plan targets of `BenchmarkPatternDispatch` in
-  RE2, Java, and Rust on R9g short rows, with the other 13 patterns trained
-  first; R8i takes 0.83. Part of the gain is the generated `matches` entry,
-  which also speeds up a single pattern. With generation off, the geometric
-  means of the same benchmark and of the Trino and public API controls stay
-  within 0.97 to 1.01 of the earlier design.
-- The pooled measurements below are of the earlier executor design. On the
-  two exception workloads, the per-pattern classes changed no row: they take
-  0.99 to 1.01 times the earlier design's time, generated or not.
-- A generated plan must not be slower than the interpreted plan. Measured on
-  a build that looked the boolean plan up on every call, the matching rows of
-  `BenchmarkRe2ScanPlan` with `generateBytecode=true` on R9g, R8g, and R8i take
-  a geometric mean of 0.60, 0.58, and 0.60 times the interpreted plan's time
-  and 0.12, 0.12, and 0.13 times the ordinary engine's. The geometric means
-  pool 114 rows on R9g and 96 on R8g and R8i, whose runs dropped most
-  non-ASCII and malformed workloads and the `RETRY_128` and `RETRY_256`
-  workloads, and exclude compilation and the ASCII-folded `FOLDED_MIXED`
-  control. No matching row is slower than the ordinary engine.
-- One workload fails that bar and is accepted as a known exception. On R9g,
-  `UNANCHORED_TAIL_4096_NON_ASCII` `replace` takes 1.03 to 1.04 times the
-  interpreted time, about 3.0 us against 2.9 us, in both of two replicas, but
-  within the error of either; the earlier design took 1.04 to 1.10 times. On
-  R8i it takes 0.93 to 0.96 times. R8i `LONG_HOST`, the other recorded
-  exception, no longer reproduces: every method, with and without dotAll,
-  takes 0.89 to 0.97 times the interpreted time, on the earlier design and on
-  the per-pattern classes.
-- Compilation is reported separately from matching. With generation it takes
-  0.44 to 0.70 ms per pattern on R9g and 0.69 to 1.55 ms on R8g and R8i,
-  against 3.6 to 16 us for the interpreted plan, and up to about 353 times the
-  ordinary engine's compilation, on R8i `UNANCHORED_TAIL_4096`. With the option
-  off, sealing `Re2` changed no row on any host.
-- `JavaRegexp.Options.setGenerateBytecode` gives Java patterns the same
-  generated classes under the same rules. The Java end adds a generated end
-  check, and a Java-only rule on which runs may precede it decides whether a
-  plan exists; once a plan exists, the decision whether to generate it and the
-  routes are RE2's, and the generated class extends `CompiledScanJavaRegexp`,
-  which extends `JavaRegexp`'s scan-plan shape. On R9g and R8i, the 65 matching
-  rows of `BenchmarkJavaScanPlan` with `generateBytecode=true`, on the `URL`,
-  `URL_SHORT`, `ANCHORED_HOST`, `ANCHORED_QUERY`, `UNANCHORED_URL`,
-  `UNANCHORED_TAIL_4096`, `OPTIONALS`, `OPTIONAL_RETRY`, `OPTIONAL_MIXED`,
-  `RETRY_64`, `LONG_HOST`, `MIXED`, and `URL_MALFORMED` workloads, take a
-  geometric mean of 0.51 and 0.56 times the interpreted plan's time and 0.12 and
-  0.13 times the ordinary engine's, excluding compilation and the `FOLDED_MIXED`
-  control. No generated row is slower than the interpreted plan or the ordinary
-  engine, and R8i `LONG_HOST`, RE2's exception, is within noise for Java.
-  Compilation with generation takes 0.44 to 0.71 ms per pattern on R9g and 1.0
-  to 1.6 ms on R8i, against 3.9 to 15.1 us for the interpreted plan. Over the 50
-  Java end rows, generated classes take 0.489 and 0.507 times the interpreted
-  plan's time and 0.064 and 0.057 times the ordinary engine's; no row is slower
-  than the interpreted plan, and R8i `LONG_HOST` is within noise. Their
-  compilation takes 0.47 to 0.69 ms per pattern on R9g and 1.11 to 1.52 ms on
-  R8i.
-- `RustRegexp.Options.setGenerateBytecode` gives Rust patterns the same
-  generated classes under the same rules. A Rust plan is an RE2 plan, so the
-  emitter, eligibility, and routes are RE2's, and the generated class extends
-  `CompiledScanRustRegexp`, which extends `RustRegexp`'s scan-plan shape. A
-  generated `find` skips the Rust search's rule for empty matches, so generation
-  refuses a pattern that can match empty, which no plan accepts either.
-  Byte-mode patterns build plans and generated classes under the same rules. On
-  R9g and R8i, the 45 matching rows of `BenchmarkRustScanPlan` with
-  `generateBytecode=true`, on the `URL`, `ANCHORED_HOST`, `UNANCHORED_URL`,
-  `UNANCHORED_TAIL_4096`, `OPTIONALS`, `OPTIONAL_RETRY`, `LONG_HOST`,
-  `URL_MALFORMED`, and `UNANCHORED_URL_MALFORMED` workloads, take a geometric
-  mean of 0.536 and 0.597 times the interpreted plan's time and 0.113 and 0.123
-  times the ordinary engine's, excluding compilation. Over the 40 of those rows
-  that the Java measurement shares, Rust classes take 0.535 and 0.604 times and
-  Java classes took 0.530 and 0.606. No generated row is slower than the
-  interpreted plan or the ordinary engine beyond noise, and R8i `LONG_HOST`,
-  RE2's exception, is within noise for Rust. Compilation with generation takes
-  453 to 715 us per pattern on R9g and 1024 to 1602 us on R8i, against 4 to 13
-  us and 5 to 16 us for the interpreted plan and 3 to 11 us and 4 to 12 us for
-  the ordinary engine.
-- Generated classes read a set of some non-ASCII characters with a copy of the
-  interpreter's reader, full lead entries and lead-byte width included. With
-  the trie walk for every lead, generated Java `URL_NON_ASCII` `contains` and
-  `count` with `javaLineTerminators=true` took 0.93 to 0.94 times the ordinary
-  engine's time on R9g and 1.08 to 1.09 on R8i; with full lead entries and the
-  lead-byte width they take 0.60 and 0.85 to 0.87. With the trie walk, the
-  generated classes of the plans that need these sets took a geometric mean of
-  0.648 and 0.687 times the interpreted plan's time over 205 rows, and over the
-  43 other rows of the reader measurement in [RE2 Scan Plans](#re2-scan-plans),
-  the reader takes 0.892 and 0.949 times the trie walk's generated time. On
-  R8i, Rust `PERL_UNANCHORED` `contains` and `count` with Unicode `\d` take
-  1.06 to 1.07 times their time with full lead entries alone, 22.7 ns against
-  21.4 ns for `contains`, still 0.42 to 0.51 times the ordinary engine's; this
-  loss is accepted. The reader does not change compilation with generation.
+The generated pattern itself owns the entries. This follows Kawa,
+Jitrex and .NET's per-pattern subclasses and Trino's constant bindings.
+Each sealed language class permits package-private
+[shapes](#boolean-partial-match-specializations).
+Only its non-sealed `CompiledScanRe2`, `CompiledScanJavaRegexp` or
+`CompiledScanRustRegexp` extends its sealed scan-plan shape. The hidden
+class extends that package-private subclass without adding fields,
+keeping the shape's 120-byte layout on the measured JVM. Callers cannot
+subclass the pattern. They can bind its public method directly and
+check `usesGeneratedBytecode()`. No public generated handles are needed.
+
+Emit an attempt and, for unanchored plans, search methods. Override full-Slice
+`find`, `count`, `matches` and `lookingAt` only where they reach the plan. Fix
+each route at generation, including the search before an ordinary-engine
+handoff and single-attempt versus looping counts. Operations answered without
+the plan, such as those using a retained literal kernel, keep the scan-plan
+shape's entries. Other plan calls use `matchInternal` with a fixed anchored or
+unanchored path. The direct start-anchored matcher shortcut uses
+`findWithStartAnchoredScanPlan`.
+
+Short boolean calls stay generated even when the interpreter would
+switch to the DFA. Use the full plan because an unused save costs one
+null check. Copy the run, delimiter, vector and member readers, including
+full lead entries and lead-byte width. Generate Java's end check. The
+same eligibility proofs and malformed-input rules apply.
+
+**Costs.** Generation aims to beat interpretation. A field-held
+executor shares profiles across patterns. In 2.0 development on r9g,
+per-pattern classes took 0.81 times that design's
+time on short `BenchmarkPatternDispatch` rows after training the other
+13 patterns, the geometric mean of `find`, `count` and `matches` over
+three scan-plan targets in RE2, Java and Rust.
+
+- Generation adds compilation cost in all three languages, including
+  Java end checks. r8i RE2 `UNANCHORED_TAIL_4096` was especially costly.
+- Against interpretation, r9g RE2 `UNANCHORED_TAIL_4096_NON_ASCII` `replace`
+  lost in both replicas within error. r8i gained. On r8i the apparent RE2
+  `LONG_HOST` loss was unconfirmed both with and without dotAll. r8i Java and
+  Rust `LONG_HOST` were within noise, including Java end checks.
+- Walking the trie for every lead lost to the ordinary engine on r8i
+  generated Java `URL_NON_ASCII` `contains` and `count` with
+  `javaLineTerminators=true`. Full entries and lead-byte width avoid it.
+- r8i generated Rust `PERL_UNANCHORED` `contains` and `count` with
+  Unicode `\d` lose to full entries alone but beat the ordinary engine.
 
 ### Trino Specialized Byte Scans
 
-The Trino frontend may select a bounded scan plan for literals, deterministic
-character runs, optional bodies, and nested captures. A plan matches Joni on
-valid UTF-8 and the shared engine on malformed input, so a pattern answers alike
-on every route: plans read characters by the rule in
-[RE2 Scan Plans](#re2-scan-plans) and select the same plans as RE2, Java, and
-Rust, runs of sets of some non-ASCII characters included. Joni reads a lone
-malformed byte as one character, and following it would need byte-level reads
-in every engine and route, so Joni is not the authority there. Release 2.1's
-Trino plans read class runs a byte at a time and so could take a malformed byte
-the engine rejects. This does not authorize a public malformed-input opt-in.
-By default the plan performs no runtime code generation; an option may compile
-the plan into its own class, as described in
-[Generated Trino Scan Kernels](#generated-trino-scan-kernels). The ordinary
-semantic program remains the fallback. The
-[scan-plan guide](docs/benchmarks/SCAN_PLAN.md) describes candidate selection,
-resume rules, the executors, and optional-capture execution.
+Trino uses the same [scan plans](#re2-scan-plans) as RE2, Java and Rust.
+Follow Joni on valid UTF-8 subject to the [documented
+differences](#trino-compatibility-adapter). Match the ordinary engine on
+malformed input. Joni can consume a lone malformed byte as a character. Doing
+so here would require byte-level changes across every route. There is no
+public opt-in for that behavior. Keep the semantic program as fallback.
+Interpret plans unless [generation](#generated-trino-scan-kernels) is
+requested and succeeds.
 
-Plans may require the logical input start or perform unanchored search. An
-unanchored plan must begin, after capture saves, with a literal, an exact
-one-byte ASCII set, or an unbounded run of every byte except the one-byte
-case-sensitive literal that follows it, and must contain a capture and a
-variable run. A capture-free plan must contain a character run or a variable
-literal repeat. These rules keep capture-free, fixed-width, and literal-only
-patterns on their direct routes. A plan may also be led by a set of some
-non-ASCII characters, as [RE2 Scan Plans](#re2-scan-plans) records.
+**Admission.** Adapt ClickHouse's optional forks, limits and disjoint
+continuation proof. As with .NET's atomic loops and PCRE2's automatic
+possessification, a variable run must never need to give a character
+back. Check its member bytes against every possible next first byte,
+including both arms of each optional. Exact counts need no such proof.
+Finite run bounds count characters. Use RE2's expansion for finite
+repeats of fixed literal sequences.
 
-Other leading runs, such as `(\d+)zz`, `([0-9]+)a`, `(\w+)@(\w+)`, and
-`([a-z]+)-([0-9]+)`, keep the ordinary engine, plain or ASCII-folded, as do
-optional-leading shapes. Each candidate inside a run that fails to complete a
-match rescans the rest of that run, so the work depends on the input, and every
-measured search strategy for this family made some workloads slower than the
-ordinary engine. A run of every byte except the one-byte literal that follows
-it, such as `([^/]+)/`, `([^:]+):([0-9]+)`, or `([^,]{2,}),`, is admitted. Its
-scan stops only at the delimiter, which the literal then matches, and this
-shape measured faster than the ordinary engine with no loss.
+Allow nested captures and optional bodies. Reject nullable patterns,
+repeated captures, unbounded literal sequences, nested repeats and other
+repeated multi-operation bodies. A capture-free plan needs a run or
+variable literal repeat. Compact simple runs and delimited captures
+only in start-anchored plans with at most three captures and no forks.
+Keep explicit saves in richer plans.
 
-Character sets may be ASCII-only, have uniform non-ASCII membership, or hold
-some non-ASCII characters, as [RE2 Scan Plans](#re2-scan-plans) describes.
-Variable repetition requires a continuation disjoint from the repeated set
-across both arms of optional groups, so a run never gives characters back;
-exact counts need no such proof. Finite bounds count characters, not bytes.
-Exact and finite repetitions of a fixed literal sequence are admitted.
-Repeated captures, unbounded literal sequences, nested repetitions, other
-repeated multi-operation bodies, and whole-pattern nullable expressions keep
-the ordinary engine.
+A plan starts at the logical input start or searches unanchored.
+Unanchored plans need a capture and a variable run. Past initial capture
+saves, start with one of the following.
 
-Fixed budgets bound each plan's retained memory and each attempt's retries,
-and keep each search linear in its input:
+- A literal. For two or more bytes, verify the whole literal at each
+  probe-byte candidate.
+- One character of an ASCII set or a set containing some but not all
+  non-ASCII characters.
+- An unbounded run that admits some or all non-ASCII characters and every
+  ASCII byte except the one-byte case-sensitive literal that follows it.
+  Examples include `([^/]+)/`, `([^:]+):([0-9]+)` and `([^,]{2,}),`. A pattern
+  with a final-LF end assertion cannot use this lead. A malformed sequence or
+  a nonmember of a partial set can stop the run before the delimiter.
 
-- The complete plan and its literal storage are charged against the forward
-  DFA memory budget. A plan that does not fit keeps the ordinary route, so a
-  pattern's retained memory stays within the bound already applied to its DFA.
-- The member table of a set of some non-ASCII characters, which only RE2, Java,
-  and Rust plans admit, is built in place as a trie, and identical nodes are
-  merged after it is complete. The shape of UTF-8 bounds that trie at 17,406
-  masks and 277 blocks, however many pieces the compiler splits the set into,
-  so the trie needs no charge of its own, even for a set of hundreds of
-  thousands of ranges.
-- Optional literals, optional forks, and literal-repeat copies share four retry
-  checkpoints, as in ClickHouse, so an attempt explores at most sixteen
-  combinations and its retry state fits in two longs and an int without
-  allocation.
-- A plan has at most 32 operations plus one terminal operation, so operation
-  indices fit the retry stack's six-bit fields. Nesting depth is limited to
-  sixteen and explicit repeat counts to 1000, matching ClickHouse. A literal,
-  including a repeated literal sequence's mandatory copies, is limited to 256
-  bytes.
-- Every unanchored search continues on the ordinary engine, from the plan's
-  resume position and with the same context, once the bytes its failed
-  attempts examined exceed 2048 plus four times the distance the search has
-  advanced. Without this budget, inputs such as `x([^z]+)zq` over repeated `xa`
-  rescan the same run from every candidate, which is quadratic in one search.
-  The budget belongs to one search, so plans stay immutable.
-- Full-Slice boolean `find` on a run-leading plan whose consuming operations
-  accept only ASCII bytes hands off once to the ordinary engine after a group
-  of eight failed attempts that average fewer than 32 bytes apart, when at
-  least 256 bytes remain. Both engines make the same existence decision for
-  such a plan on any input. The plan answers sparse and early matches without
-  DFA setup, and the ordinary engine avoids trying each dense candidate.
-- Boolean `find` and `count` of a start-anchored plan with an optional fork and
-  no boolean tail run on the ordinary engine's DFA over inputs of at most 48
-  bytes, when both engines agree on every input and the pattern's boolean route
-  without a plan is the DFA. A boolean tail is a run whose continuation succeeds
-  on every suffix, so a boolean call succeeds once the run's minimum is
-  present. A fork retries its continuation, dispatching the continuation's
-  operations again even in the boolean plan without capture saves, and without
-  a boolean tail the attempt reads as far as the DFA, so on short rows the plan
-  only adds dispatch. On the plan, `OPTIONALS` and `OPTIONAL_RETRY` rows of up
-  to 40 bytes took 1.05 to 1.96 times the DFA's time, while 64-byte `RETRY_64`
-  rows were faster on Graviton and broke even on R8i. The 48-byte limit sits
-  between them. `OPTIONAL_MIXED` depended on the host: it took 1.84 to 2.37
-  times the DFA's time on R8i and 0.96 to 1.06 times on R8g, and was already
-  faster on R9g, at 0.88 to 0.98 times. On R9g, R8g, and R8i the routed
-  `OPTIONALS` and `OPTIONAL_RETRY` rows now take 0.99 to 1.03 times the DFA's
-  time, and against the plan they replace, `OPTIONAL_RETRY` takes 0.51 to 0.87
-  times its time, `OPTIONALS` 0.64 to 0.94, and `OPTIONAL_MIXED` 0.39 to 0.98.
-  No row of `BenchmarkRe2ScanPlan`, `BenchmarkTrinoScanPlan`,
-  `BenchmarkTrinoScanProfiles`, or `BenchmarkClickBenchRegexp` became slower on
-  any host, and `RETRY_64` and the longer retry rows, which keep the plan, are
-  unchanged. A Trino plan qualifies only when it has no final-line end, which
-  the DFA cannot evaluate, so no Trino benchmark plan takes this route. Calls
-  that report boundaries or captures run the plan.
-- A start-anchored plan with a fork and capture saves keeps a boolean plan, the
-  same operations without the saves, which the pattern resolves when it
-  compiles. Only full-Slice boolean `find` and the count of a start-anchored
-  plan, which makes one attempt, run it, through the same executors, so no
-  method that reports positions changes. On the four-optional retry rows an
-  attempt dispatches 28 operations instead of 50. On R9g, R8g, and R8i, RE2
-  `RETRY_64` `contains` takes 0.75 to 0.94 times its time with saves, where
-  R8i's 0.938 is within noise and a rebuild of the same source measured 0.913,
-  and Trino `OPTIONALS` `contains` 0.80 to 0.84 times. Trino `OPTIONAL_MIXED`
-  `contains` takes 0.59 times on R8i and 0.77 to 0.85 times, within noise, on
-  Graviton, and on R8i `BenchmarkTrinoScanProfiles` `contains` takes 0.53 to
-  0.66 times, which turns a 1.55 to 1.75 times loss against the rows without a
-  plan into 0.93 to 1.05 times; `GROUPED`, at 1.047 times, remains a loss.
-  Plans that are their own boolean plan are within noise: RE2 `ANCHORED_HOST`
-  `contains` takes 0.998, 0.998, and 1.013 times its time without the boolean
-  plan, ClickBench `HTTP` 0.990 to 1.000 times, and Trino `URL` 0.997 to 1.000
-  times; ClickBench `WWW` is bimodal and within noise. Running the count's
-  attempt as a boolean `find` keeps the RE2 `RETRY_64` `count` win, 0.77, 0.76,
-  and 0.93 times, and makes RE2 `ANCHORED_HOST` and `ANCHORED_QUERY` `count`
-  take 0.95 to 0.97 times.
-- An unanchored plan with capture saves keeps a boolean plan too, which only
-  full-Slice boolean `find` runs; the unanchored count loop keeps the full
-  plan. Its attempts start from the same candidates and reach the same run
-  ends, so resume positions after failures and the work budget are unchanged.
-  When an unanchored plan starts with a run of exactly one character that
-  writes no group and is not a boolean tail, the interpreter's executor starts
-  an attempt at an ASCII candidate after that character, because the candidate
-  scan finds exactly the run's member bytes; a lead-byte candidate still runs
-  the run, and generated kernels run every operation. In
-  `BenchmarkLanguageComparison`, `keyValue` `reusedContains` takes 0.715 times
-  its earlier time on R9g and 0.634 times on R8i. The one control that moved,
-  `quotedField` `reusedCount` on R8i, took 1.025 times, an accepted marginal
-  cost of about 0.75 ns per call.
+Optional leads and other leading runs, plain or folded, stay on the
+ordinary engine. Retrying inside `(\d+)zz`, `([0-9]+)a`, `(\w+)@(\w+)`
+or `([a-z]+)-([0-9]+)` can rescan the same run. Each search strategy
+considered for this family slowed some workloads.
 
-A handoff preserves the match sequence on every input, including malformed
-UTF-8. Every operation applies the same budget from the
-same search positions, and the density handoff, the short boolean route, and
-ranged boolean `find` use the ordinary engine only where both engines agree, so
-`find`, `count`, `extract`, `position`, `extractAll`, replacement, and split
-report one match sequence.
+**Bounds.** Charge the retained plan, literals, boolean copy and shared
+member tables to forward DFA memory, counting each table once. Omit a
+plan that does not fit. All four languages can build a partial non-ASCII
+set's trie in place. UTF-8 bounds the temporary trie at 17,406 masks
+and 277 blocks before node sharing, so it needs no separate reservation.
 
-Retain restricted ASCII case folding in runs when every Unicode fold cycle
-remains in ASCII and requires no full multi-character fold. An ASCII letter
-pair, such as `[Kk]` or a Java letter folded without `UNICODE_CASE`, matches
-only its two letters, as
-[Pinned Unicode Case Folding](#pinned-unicode-case-folding) states, so a run
-folds it as that pair even for `k` and `s`, whose cycles leave ASCII. The pair
-is the same tree in every language, so this holds for each of them.
+- Allow 32 operations plus a terminal, 16 capture groups, nesting depth 16
+  when emitting operations, explicit run bounds through 1000 and 256 bytes per
+  literal, including mandatory repeated copies.
+- Optional literals, forks and optional repeat copies share four retry
+  checkpoints, giving at most sixteen combinations. Store positions
+  in two longs and six-bit operation indices in one int, without allocation.
+- For each unanchored search, sum the distances scanned by failed attempts.
+  Above 2048 bytes plus four times the distance advanced, continue on the
+  ordinary engine at the resume position with unchanged context. This prevents
+  quadratic rescans of `x([^z]+)zq` on repeated `xa`. The budget belongs to
+  one search, so the plan stays immutable.
 
-A pattern with an ASCII-folded literal, such as `(?i)abc` or an ASCII letter
-pair like `[Kk]`, declines its plan and runs the ordinary engine. Such plans
-needed separate folded executors, about 800 lines, and no benchmark report row
-ran on them. The ordinary engine gives the same answers, on malformed Trino
-input too, since Trino plans read characters as the engine does.
+When a one-character lead is followed, past any capture saves, by an unbounded
+run with minimum zero whose set contains the lead's, a failed attempt can
+resume at that run's end. Every intervening candidate fails or reaches the
+same end. After the first failure of a run-led search, check once for a
+required literal where available. See the [scan-plan
+guide](docs/benchmarks/SCAN_PLAN.md) and [bounded plan
+origins](docs/reference/OPTIMIZATION_CATALOG.md#bounded-scan-plan).
 
-That gives up what earlier R9g measurements in `BenchmarkTrinoScanPlan` showed
-for the folded plans. Matching on the folded anchored, optional, unanchored,
-run, and mixed workloads took 0.20 to 1.10 times the ordinary engine's time for
-`contains`, extraction, and replacement, with a geometric mean of 0.38; the
-accepted matching cost was folded optional boolean matching, at about 1.10
-times. Compiling an unanchored folded pattern took about 1.19 times the ordinary
-engine's time, an accepted compilation cost. `FOLDED_RUN` folds only a character
-class, which becomes an ordinary set, so it keeps its plan. The removal's effect
-on the other folded workloads was not measured, since no benchmark report row
-runs them.
+**Boolean calls.** As in RE2, the Rust crate and .NET, avoid capture work for
+existence checks. Resolve a save-free plan at compile time for unanchored
+plans and forked start-anchored plans with saves. Use it for full-Slice
+boolean `find` and single-attempt anchored count. Unanchored count keeps the
+full plan. Omitting saves preserves candidates, run ends, resume positions and
+work limits. In an unanchored search the interpreter can skip an initial
+one-character run at an ASCII candidate if it writes no group and is not a
+boolean tail. At a non-ASCII lead byte the interpreter still executes the run.
+Generated attempts always execute the leading operation.
 
-Eligible scan plans intentionally add bounded cold compilation work and retained
-state. Accept that cost only while warm public operations materially improve on
-all target architectures and protected routes remain stable. Short-lived pattern
-workloads must keep compilation visible when deciding whether to extend coverage.
-Bounded literal repeats and unanchored byte-set scans meet this bar. On all three
-target hosts, focused before/after measurements improved every `LITERAL_REPEATS`
-operation, and every `UNANCHORED_SET` operation except `count`, which was
-unchanged. The protected controls stayed stable except for one accepted cost:
-unanchored byte-set plans make short key-value `contains` calls, such as
-`([A-Za-z_][A-Za-z0-9_]*)=([^ ]+)` over `status=200`, take 1.08 to 1.16 times
-the ordinary engine's time on R9g and R8i. This was accepted because those calls
-remain about ten times faster than Joni. The boolean plan for unanchored plans
-with capture saves, recorded in the bullets above, supersedes this cost.
+- For an unanchored run-led plan consuming only ASCII, ranged boolean
+  `find` can use the ordinary engine directly. Full-Slice boolean `find`
+  starts on the plan. Every eight failures, hand off if progress since
+  search start averages under 32 bytes per failure and at least 256
+  bytes remain. Sparse or early successes avoid DFA setup.
+- For start-anchored plans with a fork, interpreted boolean `find` and
+  single-attempt count can use the DFA through 48 bytes. Require the ordinary
+  general DFA route and no boolean tail, a run whose minimum suffices because
+  its continuation accepts every suffix. Without that tail, a short attempt
+  can read as far as the DFA and pay extra dispatch at the fork. Non-ASCII
+  runs qualify too, because plans agree with the ordinary engine on every
+  input. RE2's `OPTIONALS`, `OPTIONAL_RETRY` and forked `OPTIONAL_MIXED` take
+  this route. A Trino final-line or Java final-terminator end keeps the plan
+  because the DFA cannot check it. Calls reporting positions keep the plan
+  too.
 
-Rejected development alternatives are recorded to prevent repeating them
-without new evidence:
+These handoffs preserve the match sequence for find, count, boundaries,
+extract, position, extract-all, replacements and split on every input.
 
-- Separate boolean operation arrays regressed the URL and mixed controls. A
-  save-free boolean array for forked start-anchored plans, chosen inside the
-  shared executors, was re-measured in 2026-10. Its boolean wins were real,
-  but it again slowed calls that report positions: RE2 `OPTIONAL_MIXED`
-  extraction took 1.37 to 1.38 times its time on Graviton, Trino URL
-  extraction 1.13 times on R8g, and Trino `OPTIONAL_RETRY` `count` 1.42 times
-  on R8i. With the separate boolean plan adopted above, measured on a build
-  that looked it up on every call, those rows take 0.96 to 1.02, 0.985 to
-  1.01, and 1.015 times their time, within noise.
-- Looking the boolean plan up on every call made short `contains` rows of
-  start-anchored plans that are their own boolean plan, RE2 `ANCHORED_HOST`,
-  ClickBench `HTTP` and `WWW`, and Trino `URL`, take 1 to 2.5 ns longer, so
-  the pattern resolves it when it compiles.
-- Selecting the ordinary boolean route by optional count and short input length
-  regressed the targeted retry workload, the four-optional `OPTIONAL_RETRY` and
-  `RETRY_*` rows. The narrower form above, selected by forks without a boolean
-  tail and limited to 48 bytes, is adopted instead: on all three target hosts
-  it made the routed rows as fast as the DFA, slowed no row, and left
-  `RETRY_64` and the longer retry rows unchanged.
-- Fusing captured runs in richer plans improved isolated cases but regressed
-  the representative interleaved mix on all three target hosts. Keep explicit
-  capture saves outside compacted linear plans.
-- A distinct captured-run opcode regressed individual and grouped workloads.
-- Saving capture start before scanning regressed mixed capture and extraction.
-- Compacting tails and delimiter captures in richer builder plans improved
-  dot-all mixes but more than doubled normal-dot mixed boolean time on Arm.
-  Keep those representations unchanged until measured as a separate optimization.
-- A byte opcode removed a native dependent load but regressed core URL operations;
-  retain enum dispatch until a measured alternative justifies changing it.
-- Routing every eligible unanchored boolean call to the ordinary engine
-  regressed dense inputs whose first candidates match; the plan answers those
-  without DFA setup.
-- Handing off after the first failed attempt regressed sparse and miss-heavy
-  inputs, and handing off with little input remaining regressed short inputs.
-- Counting eligible plans with the DFA regressed dense counts, and the
-  required-literal check already ends counts over inputs without the literal.
-- Checking a required literal for literal-leading plans regressed sparse URL
-  and header workloads, because the candidate scan already finds the literal.
+**Folding.** Keep ASCII folds in runs when the cycles stay in ASCII
+and need no multi-character fold. An explicit pair such as `[Kk]` in
+a run means just those two letters even when the full cycle leaves
+ASCII, as for `k` and `s`. This holds across languages and for Java
+without `UNICODE_CASE`. See [pinned folding](#pinned-unicode-case-folding).
+An ASCII-folded literal such as `(?i)abc` rules out the plan. So does a
+standalone pair such as `[Kk]` that parses as an ASCII-folded literal.
+Separate folded executors would add code for shapes absent from the benchmark
+report.
 
-Other protected controls retain unresolved differences. These are not accepted
-release trade-offs and require qualification before broad adoption. The
-development campaign evidence is in the private archive; see the
-[archive index](docs/benchmarks/trino-scan-plan-archives.json).
+**Costs.** Plans add bounded compilation work and retained state, a
+cost for short-lived patterns. The trade depends on warm public operations
+improving across targets without slowing protected routes.
+
+- Without the save-free plan, short key-value `contains` such as
+  `([A-Za-z_][A-Za-z0-9_]*)=([^ ]+)` on `status=200` lost to the ordinary
+  engine on r9g and r8i but beat Joni.
+- In 2.1 development on r8i, `BenchmarkLanguageComparison` `keyValue`
+  `reusedContains` with the initial one-character run skipped at an ASCII
+  candidate took 0.634 times its earlier time. r8i `quotedField` `reusedCount`
+  slowed marginally.
+- On the RE2 plan, `OPTIONALS` and `OPTIONAL_RETRY` up to 40 bytes lost
+  to the DFA on r9g, r8g and r8i without short-call routing.
+  `OPTIONAL_MIXED` lost on r8i, was mixed on r8g and gained on r9g. At
+  64 bytes `RETRY_64` gained on Graviton and broke even on r8i. No
+  `BenchmarkTrinoScanPlan` pattern qualifies for the short route.
+- r8i `BenchmarkTrinoScanProfiles` `contains` lost without the save-free plan.
+  `GROUPED` still lost against no plan in that comparison.
+- Declining folded literals gives up the r9g gains folded plans showed on
+  `BenchmarkTrinoScanPlan`. With those plans, `FOLDED_OPTIONAL` boolean
+  matching and `FOLDED_UNANCHORED` compilation lost to the ordinary engine.
+  `FOLDED_RUN` keeps its class plan. The cost of foregoing folded executors on
+  `FOLDED_ANCHORED`, `FOLDED_OPTIONAL`, `FOLDED_UNANCHORED` and `FOLDED_MIXED`
+  is unmeasured.
+- The [archive index](docs/benchmarks/trino-scan-plan-archives.json) covers
+  other protected controls with unexplained differences. These differences are
+  outside the accepted trade-offs and need qualification before broad
+  adoption.
+
+**Rejected alternatives.**
+
+- Selecting separate boolean arrays inside the executor hurt URL and
+  mixed controls, RE2 `OPTIONAL_MIXED` extraction on Graviton, Trino
+  URL extraction on r8g and Trino `OPTIONAL_RETRY` count on r8i.
+- Looking up the boolean plan on every call slowed short `contains` on RE2
+  `ANCHORED_HOST`, ClickBench `HTTP` and `WWW` and Trino `URL`.
+- Routing by optional count and length hurt four-optional
+  `OPTIONAL_RETRY` and `RETRY_*`.
+- Fusing captured runs in richer plans hurt interleaved mixes on r9g,
+  r8g and r8i.
+- A captured-run opcode slowed individual and grouped workloads.
+- Saving starts before scanning slowed mixed capture and extraction.
+- Compacting richer tails and delimiter captures helped dotAll but hurt
+  normal-dot mixed boolean calls on Arm.
+- Byte opcodes slowed core URL operations despite saving a dependent
+  load. Keep enum dispatch.
+- Sending every eligible unanchored boolean call to the ordinary engine
+  hurt dense inputs with early hits.
+- Handing off at the first miss hurt sparse and miss-heavy inputs.
+- Handing off near the end hurt short inputs.
+- DFA counting hurt dense counts. The required literal already rules
+  out many misses.
+- Checking a required literal in literal-led plans duplicated their candidate
+  scan and hurt sparse URL and header workloads.
 
 ### Generated Trino Scan Kernels
 
-`TrinoRegexp.Options.setGenerateBytecode` is an opt-in, disabled by default,
-that compiles the scan plan of an eligible pattern into its own hidden class.
-The class holds the plan's attempt loop as straight-line code, with literals,
-their lengths, and branch targets as constants; a run step passes its run to a
-copied run scanner that reads the run's bounds and members. The class also
-holds the candidate search of an unanchored plan, with its limits as constants,
-and a public entry for each Trino operation that reaches the plan. A hot
-pattern therefore shares neither the interpreter's operation dispatch nor its
-profiles with other plans. Its results, retries, captures, and search handoffs
-are those of the interpreter, which differential tests check operation by
-operation.
+`TrinoRegexp.Options.setGenerateBytecode` opts into a hidden class per
+pattern. By default the interpreter runs alone. Generate only for a
+pattern that would use the base `TrinoRegexp` and whose plan serves
+every operation except possibly `contains`. A specialized pattern or a
+count that skips the plan disqualifies it. Reject empty matches because
+each loop resumes at the previous match end.
 
-- An eligible pattern compiles to its generated class, which extends a
-  package-private non-sealed `TrinoRegexp` subclass, as the RE2 class extends
-  `CompiledScanRe2`, a subclass of its [scan-plan
-  shape](#generated-re2-scan-kernels). Each operation keeps the route it has
-  without the option, fixed when the class is generated: an operation that
-  would run the plan runs the generated class, and one that would run other
-  Java, such as a retained literal kernel for `contains`, still runs that Java.
-  Short boolean calls that the interpreter hands to the ordinary engine still
-  run the generated class, which has no operation dispatch for that route to
-  avoid.
-- A pattern is eligible when it would compile to the base `TrinoRegexp` class
-  with a plan that every operation but `contains` reaches, and cannot match
-  empty, which no pattern with a plan can: each generated match loop resumes
-  its search at the previous match end. Any other pattern compiles exactly as
-  it does without the option.
-- Generation happens once, when the pattern is compiled, never on first match.
-  A pattern whose class cannot be generated or defined is silently
-  interpreted; generation never makes compilation fail and has no mandatory
-  mode.
-- The interpreter never references generated code. Without the option no
-  scan-plan, matcher, or `TrinoRegexp` path checks for it, and neither the
-  subclass nor any generated class is loaded.
-- An interpreted plan, with or without generated neighbors, must not be slower
-  than the same pattern without its scan plan.
-- Generated code calls its own copies of the interpreter's scan helpers, such
-  as the run, byte, literal, and candidate scans and UTF-8 decoding, rather than
-  sharing them. A shared helper is compiled from every caller's profile: with
-  generated neighbors running first, the interpreter's run scanners compiled
-  larger and stopped inlining into its attempt methods, which slowed
-  interpreted patterns. Code outside the scan loops, such as the
-  ordinary-engine handoff and result assembly, and trivial accessors stay
-  shared.
-- The pattern a caller holds is the generated class, and each operation that
-  reaches the plan is the class's own public entry, with the argument checks of
-  the public method. A caller holding a constant pattern binds the public
-  method to the pattern, and the call reaches that pattern's entry directly,
-  with no dispatch, where C2 can inline it. An earlier design kept a private
-  subclass that called the generated class through an interface held in a
-  field; HotSpot does not fold final fields of ordinary classes, so that call
-  shared one profile across patterns, went megamorphic with more than two of
-  them, and never inlined, and public `generated*` accessors returned the
-  entries as method handles to work around it.
-- Per-pattern state an entry reads on its hot path is a class-data constant of
-  the generated class, never a field of the hand-written base, for the same
-  reason. Base fields are read only on cold paths, such as the ordinary-engine
-  handoff, and for the replacement-template cache, which is mutable.
-- Each public entry stays within HotSpot's 325-byte inline size, calling the
-  class's own static attempt and search methods, which may be too large to
-  inline but are direct calls.
-- `TrinoRegexpMatcher` is sealed rather than final, so the matcher of a
-  compiled pattern can run its generated search through a package-private
-  hook of the generated class. Callers still cannot extend it.
-- The class is defined in Regulator's package through a hidden-class lookup,
-  so it reaches package-private helpers without widening the public API, and
-  becomes unreachable with its pattern.
-- The class is not charged to the pattern's memory budget. That budget bounds
-  retained heap, and the class lives in metaspace and the code cache, which the
-  heap estimate cannot measure. A caller compiling many distinct patterns with
-  the option bounds that cost by bounding the patterns it retains.
-- There is no size guard. A method longer than HotSpot's 8,000-byte
-  huge-method limit is never JIT-compiled, but the plan's operation and
-  optional limits hold the attempt, the only generated method that grows with
-  the plan, far below it, in this class and in the RE2, Java, and Rust classes.
-  `TestScanKernel` pins the largest plans of each operation kind below the
-  limit.
+Following ClickHouse's regexp JIT, emit straight-line attempts with
+constant literals, lengths and branch targets. Pass each run to a copied
+scanner for its bounds and members. Emit an unanchored candidate search
+with constant limits where needed. Keep the interpreter's retries,
+captures, results and handoffs. Keep a retained literal `contains`
+kernel, but run short boolean calls on the generated plan because there
+is no interpreter dispatch to avoid.
+
+**Shared generation rules.** These also apply to
+[RE2, Java and Rust](#generated-re2-scan-kernels).
+
+- Generate once at compilation. A runtime exception or linkage failure during
+  generation or definition silently leaves the pattern interpreted. There is
+  no mandatory mode, first-match compilation or interpreter check for
+  generation. With the option off, compilation skips generation entirely.
+- Define the class in Regulator's package by hidden-class lookup. The class
+  can use package-private helpers and become unreachable with the pattern. The
+  pattern budget excludes metaspace and the code cache. Callers can limit
+  those costs by bounding how many distinct generated patterns they retain.
+- Give each routed operation its own public entry with argument checks.
+  Bind the public method to a constant pattern for direct calls. A
+  field-held interface shared profiles, went megamorphic above two
+  patterns and prevented inlining. HotSpot cannot generally fold an
+  ordinary object's final fields.
+- Keep hot per-pattern state in class-data constants. Reserve base-field
+  reads for cold paths such as handoff and for the mutable replacement
+  template cache.
+- Isolate generated scan helpers from interpreter profiles, following
+  Trino's class isolation and Truffle's call-target splitting. Sharing
+  run, byte, literal, candidate and UTF-8 helpers let generated neighbors
+  enlarge interpreter scanners and prevent inlining. Share trivial
+  accessors, result assembly and ordinary-engine handoff.
+- Keep public entries within HotSpot's default 325-byte inline limit.
+  Call private static attempt and search methods directly even if too
+  large to inline. Plan and retry bounds keep attempts below HotSpot's
+  default 8,000-byte huge-method limit without a size guard.
+  `TestScanKernel` checks maximum-size examples in RE2, Java and Trino. Rust
+  shares RE2's emitter.
+  See the [code generation
+  origins](docs/reference/OPTIMIZATION_CATALOG.md#straight-line-attempt-code).
+
+Trino's generated class extends the package-private, non-sealed
+`CompiledScanTrinoRegexp`. A sealed `TrinoRegexpMatcher` uses a
+package-private hook for generated search. Neither public class admits
+caller subclasses. Interpreted plans must retain their performance
+against the ordinary engine even alongside generated patterns.
 
 ### Generated Trino LIKE Kernels
 
-`TrinoLikePattern.Options.setGenerateBytecode` is an opt-in,
-disabled by default, that compiles a LIKE pattern into its own hidden class
-with the same rules as generated Trino scan kernels: generation happens once
-at compilation, a pattern whose class cannot be generated or defined is
-silently interpreted, the interpreter never references generated code,
-generated code calls its own copies of the interpreter's helpers, per-pattern
-state on the entry's hot path belongs to the generated class rather than the
-hand-written base, and the entry stays within HotSpot's inline size. Every plan
-has a class, because each is one call per row and the interpreter dispatches
-every plan through the same `matches`, so a hot pattern of any plan otherwise
-shares that dispatch and its profile with every other pattern. The generated
-`matches` gives the interpreter's result on every input, including malformed
-UTF-8, which differential tests check over the corpus and seeded patterns.
+`TrinoLikePattern.Options.setGenerateBytecode` is off by default.
+Every LIKE strategy is eligible. Its only entry, `matches`, checks the
+whole input, so even `%`, `%%` and the empty pattern qualify. Giving
+each hot pattern its own entry isolates its profile from the shared
+strategy switch. Preserve the interpreter's result even on malformed
+UTF-8.
 
-- Each class checks the plan's length bounds and compares its anchored prefix
-  and suffix as constants: a literal of up to sixteen bytes in at most two
-  overlapping little-endian reads, a longer one with one array comparison.
-  The empty pattern and the exact, prefix, and suffix plans need nothing more.
-- Contained and ordered literals search with a copy of the literal search for
-  each literal: the first-and-last-byte word scan, or the two-word scan of a
-  single byte, with the literal's bytes and KMP shifts as constants, and the
-  same KMP handoff rule. Ordered
-  literals search one after another, as the interpreter does. Generated
-  contains specializes its literal with this search, as interpreted contains
-  does with the kernel's contains search for a literal of two or more bytes.
-- Each search of a literal of two or more bytes splits that loop as the
-  interpreter's searches do: a call-free word scan finds the first candidate
-  and calls a separate generated method that verifies candidates from there,
-  with the KMP handoff counted from where the search started. Verifying in
-  line kept the word loop from being innermost, because C2 never inlined the
-  rarely run check, so the loop was never unrolled. Both loops read the SWAR
-  constant from a static field that is not final, so on aarch64 C2 keeps it in
-  a register. On aarch64 only, they also read the literal's front and back
-  broadcasts from such fields; elsewhere the broadcasts are constants. On the
-  normative rows gate the split took 0.775x the time of verifying in line on
-  r8i and 0.799x on r9g, and turned no win against Trino's LIKE into a loss.
-  r8i accepts 1.06x on TPC-H Q13 and 1.19x on Russian `mid-selective`, 22.41
-  to 26.76 ns per row; r9g accepts 1.07x on Q13, 1.06x on `WILDCARD_CHAIN`,
-  and 1.13x on Apache `high-none`, 40.81 to 46.06 ns per row. The
-  `WILDCARD_CHAIN` loss is the residue left after the broadcast fields, and
-  its cause is not established; like the interpreted contains edge losses, it
-  is an accepted exception on a synthetic input filled with one byte.
-- The broadcast fields are a measured platform trade. With constant
-  broadcasts, r9g lost on synthetic inputs filled with `x` except for one late
-  match: `CONTAINS_LATE` 1.46x (2,570 to 3,762 ns per 32 KiB),
-  `WILDCARD_CHAIN` 1.24x, `ORDERED_LATE` 1.20x, and `MIXED_LATE` 1.21x. The
-  fields bring these to 0.99x, 1.06x, 0.99x, and 1.01x, and the r9g grid from
-  0.882x to 0.799x. On r8i the fields left the grid at 0.775x but lost 10
-  cells to constants and won 7, and took GH Archive `"PullRequestEvent"` from
-  549 ns per row with constant broadcasts to 726 ns (1.32x), 1.27x the 573 ns
-  of verifying in line, so x86-64 keeps constants. The reason is inferred, not
-  seen in assembly: aarch64 cannot encode most of these 64-bit constants as
-  immediates and has 31 registers to hold them, while x86-64 has 16, so
-  holding the broadcasts in registers costs it more than the `movabs`
-  constants they replace.
-- A literal-gap plan searches for its first literal with the same generated
-  search, steps each gap a character at a time by the interpreter's character
-  width, inline for ASCII, compares each later literal as a constant, and
-  retries from the next candidate exactly where the interpreter does.
-- Any other wildcard plan runs a bit-parallel shift-and automaton over the
-  interpreter's states. A switch over the pattern's distinct code points
-  selects which positions the character advances, with `_` positions in every
-  mask and in the default, so a malformed character, which has no code point,
-  advances only `_` positions. States that loop on `%` stay set. The match
-  fails once no state remains and succeeds as soon as the accepting state is
-  reached, or at the end of the middle for an exact pattern, which is the
-  interpreter's state-set automaton step for step. Patterns of sixty-four or
-  more positions use several state words with a carry between them, so there
-  is no position limit.
-- The size guard is HotSpot's: a method longer than its 8,000-byte
-  huge-method limit is never JIT-compiled, so a pattern any of whose generated
-  methods would exceed it, such as a wildcard of hundreds of distinct code
-  points, is interpreted instead. Building a class costs time and memory that
-  grow with the pattern, so a lower bound on the method size, from the counts
-  of literals, gaps, state words, and distinct code points, rejects a pattern
-  certain to exceed the limit before its class is built.
-- The copied helpers, character width, code-point decoding, candidate prefix
-  comparison, and KMP search, live in one LIKE kernel support class, separate
-  from the scan-kernel copies.
-- `TrinoLikePattern` is sealed rather than final, and permits a
-  package-private non-sealed subclass that the generated class extends, so the
-  pattern a caller holds is the generated class and its public `matches` is
-  the class's own entry, as for [Trino scan kernels](#generated-trino-scan-kernels).
-  A caller holding a constant pattern binds `matches` to it. Callers still
-  cannot extend it.
-- Unlike the regular-expression classes, a LIKE class has no empty-match
-  refusal: its only entry is a full match, so `%`, `%%`, and the empty pattern
-  have classes.
+Use the [Trino generation rules](#generated-trino-scan-kernels) for
+compile-time generation, silent fallback, hidden classes, hot constants
+and inline size. The generated class extends a package-private non-sealed
+subclass of sealed `TrinoLikePattern`. Callers can bind `matches` to the
+pattern but cannot subclass it. Keep copies of character width, decoding,
+candidate comparison and KMP in `TrinoLikeKernelSupport`, separate from
+regex scans.
+
+**Plan code.** Follow Spark SQL's shape selection and Trino's length
+bounds and anchored ends. Test the prefix and suffix as constants.
+Through 16 bytes use at most two possibly overlapping little-endian
+loads, as in [short literal comparisons](#short-like-literal-comparisons).
+Use one array comparison for longer literals. Empty, exact, prefix and
+suffix plans need no other test.
+
+- Contains and ordered literals get one specialized search per literal,
+  in order. Scan two words at a time for a single byte. For longer
+  literals use the [first-and-last-byte word
+  scan](docs/reference/OPTIMIZATION_CATALOG.md#call-free-pair-word-scan)
+  with a separate generated verifier. In-line verification kept C2 from
+  unrolling the scan because the rare check failed to inline. Count
+  comparisons from the original search start for the [Knuth–Morris–Pratt
+  handoff](docs/reference/OPTIMIZATION_CATALOG.md#kmp-handoff-for-dense-false-candidates).
+  Literal bytes and shifts are constants.
+- For gaps, follow PostgreSQL. Search for the first literal, step each
+  gap by character with ASCII inline, compare later literals in place
+  and retry at the next candidate as the interpreter does.
+- An exact run of `_` steps by character, unrolled through four.
+- Other wildcards use Baeza-Yates and Gonnet's Shift-And over Trino's
+  states. Switch on the code point to select advancing positions.
+  Include `_` in every mask and the default, so malformed characters
+  advance only `_`. Keep `%` loops live. Fail when no state remains.
+  Accept on reaching the final state, or require it at the middle's
+  end for exact matches. From 64 positions carry between words.
+
+**Size.** Unlike bounded regex plans, LIKE can have arbitrarily many
+positions. Following Spark SQL's huge-method fallback, interpret if any
+method exceeds HotSpot's default 8,000-byte limit for JIT compilation.
+Before building a class, reject certain overflows using a lower bound from
+literal, gap, state-word and distinct-code-point counts. An exact run of `_`
+adds loop code whose size does not grow with a state table.
+
+**Word constants and costs.** Both loops of the multi-byte literal search read
+the zero-byte test constant from a non-final static field so on aarch64 C2 can
+keep it in a register. Only aarch64 also reads the first and last byte
+broadcasts from such fields. Other platforms use constants.
+See the [register
+technique](docs/reference/OPTIMIZATION_CATALOG.md#swar-constants-held-in-registers)
+from `klauspost/compress#1230` and `golang/go#81755`.
+
+In 2.0 development on r9g, splitting verification into its own method took
+0.799x the time of verifying in line on the normative rows gate. No win over
+Trino LIKE reversed. It slowed TPC-H Q13 on r8i and r9g, Russian
+`mid-selective` on r8i and Apache `high-none` and `WILDCARD_CHAIN` on r9g. The
+last loss on a synthetic single-byte fill persists with fields and remains
+unexplained.
+
+- Constant broadcasts lost on r9g `CONTAINS_LATE`, `WILDCARD_CHAIN`,
+  `ORDERED_LATE` and `MIXED_LATE` filled with `x` except for one late
+  match. Fields reduced those losses, with `MIXED_LATE` still slightly
+  behind in-line verification.
+- Fields were flat overall on r8i but lost more rows than they won,
+  especially GH Archive `"PullRequestEvent"` against both constants and
+  in-line verification. The register explanation is inferred. Aarch64
+  has 31 registers and cannot encode most broadcasts as immediates.
+  On x86-64, with 16 registers, keeping broadcasts live may cost more
+  than `movabs`.

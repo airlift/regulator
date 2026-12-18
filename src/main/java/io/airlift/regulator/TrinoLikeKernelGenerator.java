@@ -915,8 +915,8 @@ final class TrinoLikeKernelGenerator
 
         /// Returns `value` in every byte, for a first-and-last-byte search to compare words
         /// with. On aarch64 the search reads it once from a static field into a local named
-        /// `name`, as it reads LOW_BITS; elsewhere it is a constant. REGULATOR_DECISIONS.md
-        /// records the measurements behind this platform trade.
+        /// `name`, as it reads LOW_BITS. Elsewhere it is a constant. "Generated Trino LIKE
+        /// Kernels" in REGULATOR_DECISIONS.md explains the trade-off on each architecture.
         private BytecodeExpression broadcastOperand(CodeBlock.Builder body, String name, byte value)
         {
             if (!aarch64) {
