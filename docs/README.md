@@ -63,9 +63,11 @@ and intermediate benchmark reports are not kept here.
 
 ## Documentation rules
 
-- Record only implemented, intentional design decisions in `REGULATOR_DECISIONS.md`.
+- Record only implemented, intentional design decisions in `REGULATOR_DECISIONS.md`,
+  with the evidence its introduction asks for and no campaign history.
 - Describe current behavior in language and API docs, not the history of its implementation.
-- Do not commit intermediate benchmark results, campaign notebooks, raw profiles, or rejected experiments.
+- Do not commit intermediate benchmark results, campaign notebooks, raw profiles,
+  or logs of rejected experiments.
 - Commit one reproducible user-facing benchmark data set for a frozen review or
   release candidate. Its public download must contain the same published rows,
   not the hidden campaign rows or internal diagnostics.

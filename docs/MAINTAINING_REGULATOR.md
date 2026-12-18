@@ -243,9 +243,10 @@ percentage can also hide an important per-byte or per-match cost, so check how
 the difference grows with input size.
 
 Do not use an aggregate win to excuse a regression that grows with the workload.
-Record the reason for each accepted trade-off in a protected path in
-`REGULATOR_DECISIONS.md`. Include the measured cause and tested alternatives
-when they explain why maintainers should not repeat a rejected experiment.
+Record each accepted trade-off in a protected path in
+[`REGULATOR_DECISIONS.md`](../REGULATOR_DECISIONS.md), keeping the evidence its
+introduction asks for: one representative measurement, one line per rejected
+alternative, the source of the idea, and every known case where Regulator loses.
 
 [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) defines the measurement
 protocol. Broad routing, representation, or execution-loop changes require the
@@ -330,8 +331,9 @@ is a separate decision, not the default development loop.
 6. Compare absolute and normalized cost, ratios,
    allocation, scaling, and host variation using the performance gate above.
    List wins and losses separately for ordinary workloads and stress cases.
-   Record accepted trade-offs in `REGULATOR_DECISIONS.md`, retain raw evidence,
-   and verify cloud cleanup. Stop at the agreed decision or round limit.
+   Record accepted trade-offs in `REGULATOR_DECISIONS.md` as described in the
+   [performance gate](#performance-gate). Retain raw evidence and verify cloud
+   cleanup. Stop at the agreed decision or round limit.
 
 For example, this plans two baseline shards on both platforms without
 launching machines. Choose shards based on the changed path, not this example:

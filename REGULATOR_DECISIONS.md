@@ -1,10 +1,16 @@
 # Regulator design decisions
 
-This file records accepted design decisions, each language's authority, and
-intentional differences from those authorities. Describe the current design,
-not the sequence of experiments that led to it. Keep measurements or
-generated-code evidence when they explain a performance trade-off or why a
-tested alternative was rejected.
+This file records implemented design decisions, each language's authority, and
+intentional differences from those authorities.
+
+State what Regulator does and why. If performance drove the decision, include
+at most one representative measurement and name the host and release. Give
+each rejected alternative one line. Always credit the source of the idea and
+list every known case where Regulator loses or runs slower as a result.
+
+Leave campaign history, per-host result tables, sequences of experiments, and
+plans for future work in Git history. Keep the wording of headings named in
+`AGENTS.md`.
 
 For RE2 and the shared matching engines, the default rule is to preserve
 upstream RE2 behavior; the other languages follow their own authorities, as
