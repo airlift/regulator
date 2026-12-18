@@ -108,172 +108,111 @@ fallback semantics.
 
 ### Language Authorities
 
-Each language has one authority, and they differ in how much they leave to
-judgment:
+Each language has its own authority. Follow it for supported patterns except
+where this file records a difference.
 
-- Java: the code of the current JDK release is the specification. A
-  supported Java pattern gives that release's results, computed with the JDK's
-  own code, such as `Pattern`'s `CharPredicates` and the `Character`
-  predicates, applied to the pinned Unicode database. Match positions are byte
-  offsets, a `find()` after a failure resumes at the last match end, and
-  malformed input has no promised result, all recorded under
-  [Java Regular-Subset Frontend](#java-regular-subset-frontend), and
-  [Differences from the JDK](docs/integrations/UNICODE.md#differences-from-the-jdk)
-  lists the other exceptions. Where `Pattern`'s javadoc and the JDK's code
-  disagree, the code wins.
-  A Java property is computed as the JDK computes it even where the database
-  stores a Unicode property of the same name with the same members today,
-  such as White_Space or Alphabetic.
-- RE2: pinned upstream RE2, through its code and the goldens generated from
-  it. Regulator departs from it only where this file records a decision.
-- Rust: the pinned `regex` crate, through the goldens generated from it.
-  Regulator departs from it only where Rust Frontend records a decision.
-- Trino: Trino's Joni fork. Unlike the others, it is old and has known bugs,
-  so deciding whether a fork behavior is a bug or Trino's intent is a
-  judgment, made per case and recorded in this file and
-  [`TRINO_REGEXP.md`](docs/reference/languages/TRINO_REGEXP.md). That judgment
-  does not extend to the other languages.
-- Trino LIKE: Trino's `LikeMatcher` with optimization disabled. Regulator
-  departs from it only where Trino LIKE Frontend records a decision.
+- **RE2** follows pinned upstream C++ RE2 and its goldens.
+- **Rust** follows the pinned `regex` crate and its goldens, subject to the
+  decisions in [Rust Frontend](#rust-frontend).
+- **Java** follows the current JDK release's code. It takes precedence over
+  the `Pattern` Javadoc. Compute properties as `Pattern` and `Character` do,
+  even when a Unicode property happens to have the same members. See
+  [Java Regular-Subset Frontend](#java-regular-subset-frontend) and
+  [Differences from the JDK](docs/integrations/UNICODE.md#differences-from-the-jdk).
+- **Trino regexp** follows Trino's Joni fork. Only Trino requires a
+  case-by-case judgment of whether a fork behavior is a bug or Trino's intent.
+  Record each decision in this file and in the [Trino
+  reference](docs/reference/languages/TRINO_REGEXP.md).
+- **Trino LIKE** follows Trino's `LikeMatcher` with optimization disabled,
+  subject to [Trino LIKE Frontend](#trino-like-frontend).
 
-Every language reads the pinned Unicode 18.0 database instead of its
-authority's Unicode data, as Pinned Unicode Properties describes.
+The four regex languages apply their rules to
+[pinned Unicode data](#pinned-unicode-properties). LIKE needs no such tables.
 
 ### Byte-Oriented Java API
 
-- Public patterns, inputs, captures, and rewrite results use `Slice`.
-  Convenience overloads that silently convert `byte[]` or `String` are
-  intentionally absent. Parser, compiler, AST metadata, and execution engines
-  also use `Slice` directly.
-- Execution engines represent a search window as the original context `Slice`
-  plus explicit start and end offsets. This avoids wrapper allocation and
-  preserves surrounding context for zero-length windows, which must not be
-  collapsed to `Slices.EMPTY_SLICE` when evaluating boundary assertions.
-- Compiling copies the usually small pattern bytes. This prevents later mutation
-  of the caller's Slice from changing the compiled pattern or `pattern()` result.
-- `replaceFirst`, `replaceAll`, and `extract` return new byte-backed values instead
-  of resizing an input string in place.
-- `findInto`, `lookingAtInto`, and `matchesInto` accept caller-owned
-  `[start,end,...]` capture storage for the allocation-sensitive API.
-  `MatchResult` provides the ordinary Java result API, including named captures
-  and numeric conversion.
-- `RegexpMatcher` owns one reusable capture buffer for repeated matching.
-  Callers may retain only group zero and a requested prefix of explicit captures
-  when complete capture extraction is unnecessary. It advances empty UTF-8
-  matches by one code point, permits one terminal empty match, and exposes
-  zero-copy Slice group views. A Rust pattern follows the crate instead and
-  skips only an empty match that ends where the previous match ended or, outside
-  byte mode, inside a character; see [Rust Frontend](#rust-frontend). An RE2
-  pattern can opt into each of those skips separately: one option skips an
-  empty match that ends where the previous match ended, and another, in UTF-8
-  mode, one that splits a valid character; see
-  [RE2 Empty-Match Options](#re2-empty-match-options). All public
-  offsets are relative to the complete logical input Slice, including matchers
-  restricted to a region. Matchers are mutable and not thread-safe; compiled
-  `Re2` instances remain thread-safe.
-- No-match is represented by `false` or `null`, depending on the method. Numeric
-  conversion failures use `NumberFormatException`.
+Regulator takes `Slice` patterns and inputs throughout so callers control
+encoding and avoid implicit copies. Compiling copies the pattern to protect
+it from caller mutation. Matching borrows the input. Capture views can keep
+its storage alive and reflect later writes. RE2 rewrites leave the input
+alone and can return it unchanged on a miss.
 
-These choices replace C++ pointer and out-parameter APIs without changing match
-semantics.
+Like the JDK, Regulator separates shareable compiled patterns from mutable,
+single-threaded matchers. In place of C++ output parameters, callers can
+keep a `MatchResult` snapshot, supply an `int[]` or reuse a matcher's buffer
+for group zero and just the leading captures they need. Match offsets count
+bytes from the start of the logical input, even in a region. Trino's
+`position` operation, like SQL, counts code points from one. See the
+[matching APIs](docs/reference/REGULATOR_API.md#matching-apis).
 
 ### Exceptions At API Boundaries
 
-- Invalid patterns throw `RegexpParseException` with a typed parse error code,
-  invalid pattern segment, and byte offset when known.
-- Program compilation failures throw `RegexpCompileException`;
-  `RegexpCompileMemoryLimitException` identifies an insufficient compile budget.
-- An `Re2Set` that built never fails a search for memory. `Re2Set.Builder.build`
-  refuses a set whose many-match DFA, after its initial tables, has no room for
-  three of the largest states it can reach, counting every match ID, plus the
-  state hash table a reset keeps (`resetReserve` in the many-match DFA's
-  initialization): reset recovery restores at most the start state, current
-  state, and next transition state. Upstream `RE2::Set` has no such check and
-  can report out of memory. As in upstream `RE2::Set`, both `matchesAny` and
-  `matchingPatternIds` continue through cache thrashing rather than bail as an
-  ordinary search does when it resets too often. Their
-  `RegexpMatchMemoryLimitException` remains as a defensive check. It reports an
-  internal invariant failure, never a budget outcome. Exhaustion is not reported
-  as no match, and `matchingPatternIds` never returns partial IDs. Tests cover
-  default and 64 KiB budgets, the uap-core browser atom set and a set of 2,000
-  match IDs at their least budgets, repeated reset/restore, end-text
-  transitions, and a 512-ID match payload.
-- A filtered collection whose atom search with its many-match DFA exceeds its
-  budget drops the DFA and searches its atoms with the NFA alone, over the same
-  set program, compiled once within the same budget. An atom search whose
-  program alone exceeds the budget or the compiler's instruction limit is left
-  out. Such a collection's `matchingPatternIds(input)` and
-  `firstMatchResult(input)` throw `IllegalStateException` rather than report no
-  match, naming the budget needed, when one is known, and its methods taking
-  found atom IDs still work. Every atom search that built, with its DFA or
-  without, never fails a search for memory.
-- Lazy reverse-program compilation still treats an insufficient reverse budget as
-  an execution fallback and runs the submatch engines without a reverse DFA,
-  matching upstream behavior.
-- Invalid rewrites throw `RegexpRewriteException`. No-match is no longer
-  conflated with invalid rewrite syntax through a C++-style boolean result.
+A failed compile leaves no invalid pattern to inspect. Regex syntax errors
+throw `RegexpParseException` with a code and, when available, the offending
+bytes and byte offset. `RegexpCompileMemoryLimitException` distinguishes budget
+failures from other `RegexpCompileException`s. Invalid RE2 rewrites and failed
+numeric conversions throw `RegexpRewriteException` and `NumberFormatException`
+respectively, so callers can distinguish errors from a miss.
 
-Regulator does not retain invalid `Re2` instances or C++-style success flags after
-construction fails.
+If a lazy reverse program exceeds its budget, searches use the submatch
+engines without a reverse DFA, as in RE2.
+A public `Re2Set` instead must be able to finish a search and report all
+matching IDs. Upstream `RE2::Set` can report exhaustion during a search.
+Regulator refuses the build unless the many-match DFA has room after its
+initial tables to restore its start, current and next states after a reset. It
+reserves space for three maximum-size states including all match IDs, plus the
+retained hash table. As in upstream RE2, searches continue through repeated
+resets. They never return partial IDs. A `RegexpMatchMemoryLimitException`
+signals an invariant failure.
 
 ### Allocation-Free Matcher Regions
 
-`RegexpMatcher.reset(input, start, end)` binds a logical region of an existing
-Slice without constructing a Slice view. Public matcher and snapshot offsets
-remain relative to the complete logical Slice, consistent with Java Matcher and
-the one-shot APIs. DFA start-state analysis and end-of-text transitions treat
-the region boundaries exactly like the boundaries of an actual Slice view. This
-is required for anchors, empty matches, word boundaries, and malformed or split
-UTF-8 input. Rust patterns are one exception; see
-[Rust Frontend](#rust-frontend). Java patterns are another: a Java region is the
-context, except that, as in the JDK, `$` and `\Z` do not match at the start of a
-nonempty region that splits a CR LF (without `(?d)`). Such a rare region runs
-the pattern on the NFA, which is told the CR precedes it; see
-[Java Regular-Subset Frontend](#java-regular-subset-frontend).
+Keep the original `Slice` and explicit bounds. Even an empty search window
+can need neighboring bytes for assertions. `RegexpMatcher.reset` binds a
+region without a view, and a DFA miss needs none. Submatch engines can take
+a view lazily. Snapshots retain the input and adjust offsets back to it.
 
-The region is represented only in matcher and DFA setup state, plus an NFA flag
-for the Java CR case; protected DFA transition loops remain unchanged. A real
-Slice view is constructed lazily only when execution reaches a capture engine; a
-line rejected by DFA constructs no view. `MatchResult` retains the caller's
-original Slice and stores absolute logical offsets.
+Range overloads keep the entire input as context. Matcher regions normally
+act like separate inputs, including at split UTF-8 characters.
+[Rust](#rust-frontend) keeps the entire context. In
+[Java](#java-regular-subset-frontend) without `(?d)`, `$` and `\Z` cannot
+match at the start of a nonempty region that splits CRLF. The NFA tracks the
+preceding CR with a flag so the DFA loop needs no extra check.
 
 ### Immutable Multi-Pattern APIs
 
-`Re2Set` and the filtered collections use builders for pattern collection and
-return immutable compiled objects. This removes public add/compile/match state
-machines and makes empty collections fully usable. High-level match results use
-primitive pattern-ID arrays instead of caller-mutated boxed lists. A
-`FilteredRe2` collection uses one encoding and exposes its immutable canonical
-atom list. Callers scan `canonicalizeText(input)` and pass primitive atom IDs
-from the external scanner; mixed UTF-8 and Latin-1 patterns are rejected by the
-builder. Upstream's `FilteredRE2` leaves the atom search to its caller by
-design. A filtered collection also builds one, an `Re2Set` of the quoted atoms,
-so `matchingPatternIds(input)` and `firstMatchResult(input)` answer in one call.
-For a candidate with capturing groups that qualifies for an anchored capture
-search, `firstMatchResult` first runs the pattern's boolean `find`. A miss rules
-the candidate out; a match runs a second search for the captures, which can skip
-the DFA when the text fits OnePass or BitState. That `find` usually runs on the
-DFA, but it backtracks itself where the DFA cannot answer, such as for an
-assertion the DFA does not support or a DFA out of memory. An atom search whose
-many-match DFA exceeds its budget keeps its program alone, within the same
-budget, searched with the NFA, which finds the same atoms. Its work at each text byte grows with the atom
-count, and each search allocates working memory sized to the atom program, where
-the DFA takes one cached step per byte. An atom search whose program alone
-exceeds the budget is left out, so the collection still builds as it did before
-it had one: the methods taking found atom IDs keep working, and the input-only
-methods throw. A budget of one byte opts out of the atom search. Building a
-pattern's prefilter stops after upstream's 100,000 visits of the simplified
-regexp, and such a pattern is left unfiltered, always a candidate, as upstream
-does. Each pattern's compile budget also bounds its prefilter's expansion; a
-pattern past it is left unfiltered and considered for every text.
+Builders let even empty collections expose only an immutable, ready-to-search
+object. Primitive ID arrays avoid boxed output lists. `FilteredRe2` requires
+one encoding so all atoms and text share one canonicalization.
+
+Upstream `FilteredRE2` requires an external atom scanner. Regulator supports
+that API and also builds a `Re2Set` of quoted atoms for one-step matching.
+When a capture search could skip the DFA, `firstMatchResult` first tests the
+candidate with `find` (`contains` for Trino). Misses avoid capture work at the
+cost of a second search on hits.
+
+The fallback depends on which limit the collection reaches.
+
+- When building a pattern's prefilter would exceed upstream's 100,000 visits
+  to the simplified expression or the pattern's expansion budget, check the
+  pattern on every input.
+- If only the atom DFA exceeds budget, search the same program with the NFA.
+  Work per byte grows with the atom count and each call allocates workspace.
+  With or without a DFA, a built atom search cannot exhaust its search budget.
+- If the atom program exceeds the budget or instruction limit, methods taking
+  found atom IDs still work. `matchingPatternIds(input)` and
+  `firstMatchResult(input)` throw `IllegalStateException` when they need that
+  search. A one-byte budget rules out any nonempty atom program. The builder
+  still tries compilation and records any available budget diagnostic.
+
+See [multi-pattern matching](docs/reference/REGULATOR_API.md#multi-pattern-matching)
+for the two APIs and budget diagnostics.
 
 ### Java Representation Adaptations
 
-The implementation uses garbage collection, Java collections and arrays, integer
-sentinels where C++ uses distinguished pointers, and unsigned-byte masking with
-`& 0xFF`. C++ logging and debug-only assertions are not part of the public Java
-contract. These representation changes are acceptable only when tests establish
-the same externally observable behavior as pinned upstream RE2.
+Java collections, arrays, garbage collection, integer sentinels in place of
+special pointers and unsigned byte reads (`& 0xFF`) must preserve observable
+RE2 behavior in tests. C++ logging and debug assertions are outside the API.
 
 ## Unicode
 
