@@ -16,12 +16,11 @@ or one character past an empty match, so their total can be quadratic when
 each search reads far past its match, as `a+b|a` does over a long run of `a`.
 RE2 and the Rust crate behave the same way.
 
-With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, the engine runs again
-one byte past an empty match that splits a UTF-8 character. Repeated retries
-can make a single one-shot search or `RegexpMatcher.find()` call quadratic.
-
-In Rust string mode, [ASCII `\B` or a pair of ASCII half boundaries](RUST_REGEXP.md#when-one-search-can-take-quadratic-time)
-can also trigger enough retries to make a single `find` call quadratic.
+With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, an unanchored search
+runs the engine again one byte past an empty match that splits a UTF-8
+character. Only for a pattern whose compiled program contains `\C`, which the
+default `setAnyByteEscape(true)` allows, can repeated retries make a single
+one-shot search or `RegexpMatcher.find()` call quadratic.
 
 `Re2`, `TrinoRegexp`, `JavaRegexp`, and `RustRegexp` reject recognized
 unsupported constructs at compilation. They do not retry with another language

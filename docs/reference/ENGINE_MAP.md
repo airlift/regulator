@@ -324,10 +324,13 @@ surface there, and appends a match marker with its ID. In a UTF-8 `FIND` set
 with `setUtf8EmptyMatchBoundaries(true)`, it also rejects a pattern whose parse
 can match empty (`MatchLength`), since the set's matches have no spans to
 filter. `Re2Set.Builder.build` compiles the alternation of all of them as one
-program (`Compiler.compileSet`) in the whole budget; captures are off. Its
-many-match DFA gets what the program leaves and must initialize with room for
-what a cache reset restores (`Prog.markManyMatchResetReserveRequired`), or the
-build throws. An empty set builds no program.
+program (`Compiler.compileSet`) in the whole budget; captures are off. In UTF-8
+with that option, a set whose program has no `\C` keeps `\B` on character
+boundaries as `Re2` does, so its many-match DFA can have at most one more byte
+class ([Lazy DFA](#lazy-dfa)), and a build needs a little more budget when it
+does. The many-match DFA gets what the program leaves and must initialize with
+room for what a cache reset restores (`Prog.markManyMatchResetReserveRequired`),
+or the build throws. An empty set builds no program.
 
 A filtered collection's builder parses each pattern it adds with its language's
 parser, compiles the pattern from that parse with its own budget, and builds the
@@ -950,7 +953,15 @@ and kind, shared by every thread searching the pattern.
 - **Word assertions:** a program with a Rust Unicode word assertion or a Java
   or Trino word boundary decodes characters on the DFA and quits only on
   malformed UTF-8 it has claimed as a character. Rust includes word start,
-  word end and their half boundaries. A quit is never cached.
+  word end and their half boundaries. A quit is never cached. A program whose
+  ASCII `\B`, `\b{end-half}`, `\b{end}` or `\>` stays on character
+  boundaries (Rust outside byte mode, RE2 UTF-8 with
+  `setUtf8EmptyMatchBoundaries` and no `\C`) gives the continuation bytes a
+  byte class of their own, at most one more class, which its state rows and DFA
+  admission pay for. Its reverse DFA
+  marks a consumed continuation byte in a state bit, except a reverse DFA with
+  decoding word assertions, which reads that byte from the text. See
+  [Empty Assertions On Character Boundaries](../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries).
 - **Concurrency:** searches read one published table generation without a
   lock; one that needs a missing state reruns holding the cache lock.
 - **Catalog:** [Object rows with an integer sidecar](OPTIMIZATION_CATALOG.md#object-rows-with-an-integer-sidecar),
@@ -1173,7 +1184,11 @@ anchored searches only.
   The charge uses eight bytes per action, up to half the allowance. The tables
   of a one-pass program with a final-line end are released
   and restored if they yield (the final-line OnePass row of
-  [Analysis](#analysis-buildwithprogram)).
+  [Analysis](#analysis-buildwithprogram)). A program whose assertions stay on
+  character boundaries builds its tables from the byte classes without the
+  DFA's continuation class, sharing the program's map when the two coincide,
+  and checks its marked assertions against the input byte, so its node limit,
+  charge and eligibility are those of the program without the rule.
 - **Chosen:** first in `CompiledPattern.runSubmatchEngine` for an anchored search whose
   capture slots it supports: up to 4 explicit groups in RE2's packed form, up
   to 31 with extended masks. The ordinary engine skips the anchored DFA for it

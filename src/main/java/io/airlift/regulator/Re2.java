@@ -282,9 +282,11 @@ public sealed class Re2
             return this;
         }
 
-        boolean utf8EmptyMatchBoundaries()
+        /// Whether [#setUtf8EmptyMatchBoundaries(boolean)] applies: it is enabled, and the
+        /// encoding is UTF-8, since it has no effect in Latin-1.
+        boolean appliesUtf8EmptyMatchBoundaries()
         {
-            return utf8EmptyMatchBoundaries;
+            return utf8EmptyMatchBoundaries && encoding == Encoding.UTF8;
         }
 
         /// Controls whether empty matches in UTF-8 mode must fall on character boundaries. When
@@ -298,14 +300,30 @@ public sealed class Re2
         /// boundaries must not start or end a region inside a character. Has no effect in Latin-1
         /// mode.
         ///
-        /// A search that finds an empty match splitting a character searches again one byte
-        /// later, so for a pattern that can match empty, a single one-shot search or
-        /// [RegexpMatcher#find()] call can take time quadratic in its input. A one-shot search of
-        /// such a pattern that is given no capture array, such as `find(Slice)`, allocates a
-        /// two-element span array unless it is anchored at a character boundary. A UTF-8
-        /// [Re2Set] in [Re2Set.MatchMode#FIND] mode cannot filter its matches, so it rejects a
-        /// pattern whose structure allows an empty match when this is enabled. Disabled by default
-        /// for upstream RE2 compatibility.
+        /// The option also keeps `\B` on character boundaries: `\B` holds before a continuation
+        /// byte only at an edge of the search context, the whole Slice for a one-shot search and
+        /// the region for a [RegexpMatcher]. So a search selects an empty `\B` that splits a
+        /// character only at a region edge inside one, never at a [RegexpMatcher#find(int)]
+        /// start. On malformed UTF-8 the same holds before a continuation byte that continues no
+        /// character: `\B` on the lone byte `0x80` matches at both of its edges, but on `a`
+        /// followed by two such bytes only at the end, and `é\B` does not match `é` followed by
+        /// one. A pattern whose compiled program contains `\C` leaves `\B` as upstream defines
+        /// it, and relies on the filter alone.
+        ///
+        /// An unanchored search that finds an empty match splitting a character searches again
+        /// one byte later. With `\B` on character boundaries, the search stays linear. For a
+        /// pattern whose compiled program contains `\C`, those retries can make a single one-shot
+        /// search or [RegexpMatcher#find()] call take time quadratic in its input.
+        ///
+        /// A one-shot search of a pattern that can match empty that is given no capture array,
+        /// such as `find(Slice)`, allocates a two-element span array unless it is anchored at a
+        /// character boundary.
+        ///
+        /// A UTF-8 [Re2Set] with this enabled keeps `\B` on character boundaries too, unless the
+        /// set's compiled program contains `\C`, which leaves `\B` as upstream defines it for
+        /// every pattern in the set. In [Re2Set.MatchMode#FIND] mode a set cannot filter its
+        /// matches, so it rejects a pattern whose structure allows an empty match. Disabled by
+        /// default for upstream RE2 compatibility.
         public Options setUtf8EmptyMatchBoundaries(boolean utf8EmptyMatchBoundaries)
         {
             this.utf8EmptyMatchBoundaries = utf8EmptyMatchBoundaries;
@@ -528,7 +546,10 @@ public sealed class Re2
     private static Re2 compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
     {
         CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.syntaxOptions(), options.emptyMatchOptions(), options.longestMatch(), options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode), inputs);
+        // A UTF-8 search with setUtf8EmptyMatchBoundaries skips an empty match that splits a
+        // character, so the assertions that could select one stay on character boundaries.
+        boolean emptyAssertionsStayOnCharacterBoundaries = options.appliesUtf8EmptyMatchBoundaries();
+        Re2 compiled = create(build(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), inputs.longestMatch(), Compiler.Dialect.RE2, scanPlanMode, emptyAssertionsStayOnCharacterBoundaries), inputs);
         if (inputs.generateBytecode()) {
             Re2 generated = CompiledScanRe2.create(compiled);
             if (generated != null) {
@@ -773,7 +794,7 @@ public sealed class Re2
     {
         requireNonNull(pattern, "pattern is null");
         ParseResult parsed = RegexpParser.parse(pattern, flags);
-        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
+        return create(build(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, Compiler.Dialect.RE2, scanPlanMode, false), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, longestMatch, maxMemory, byteFrequencies, false, scanPlanMode));
     }
 
     /// The caller passes a private snapshot that it never mutates.
@@ -791,7 +812,7 @@ public sealed class Re2
     /// The caller passes a private snapshot that it never mutates.
     static Re2 compileParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies)
     {
-        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
+        return create(analyzeParsed(pattern, parsed, flags, maxMemory, byteFrequencies, Compiler.Dialect.RE2, ScanPlanMode.DISABLED, false), new CompileInputs(pattern, flags, (byte) 0, (byte) 0, false, maxMemory, byteFrequencies, false, ScanPlanMode.DISABLED));
     }
 
     private static boolean rewrite(DynamicSliceOutput out, Slice rewrite, Slice text, int[] groupOffsets, int captureSlotCount)

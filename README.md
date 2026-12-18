@@ -12,7 +12,9 @@ languages: compilers for the Rust `regex` crate, RE2, the regular subset of Java
 Trino SQL `LIKE` has its own matcher. For a fixed regex, each engine run takes
 linear time and uses bounded memory. A single call can run the engine more
 than once. See the [execution contract](docs/reference/languages/UNSUPPORTED_FEATURES.md#current-execution-contract)
-for cases where retries or iteration can take quadratic time.
+for when iterating over matches can take quadratic time, and when a single
+search can, which needs an opt-in RE2 empty-match option and a pattern with
+`\C`.
 
 ## Installation
 

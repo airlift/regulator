@@ -156,8 +156,8 @@ public class TestCompilerDominatorElision
 
         Prog.FlattenStructure controlStructure = control.flattenForTesting();
         Prog.FlattenStructure candidateStructure = candidate.flattenForTesting(true);
-        control.computeByteMap();
-        candidate.computeByteMap();
+        control.computeByteMap(true);
+        candidate.computeByteMap(true);
 
         assertThat(controlStructure.finalRootCount())
                 .as(pattern.toStringUtf8())

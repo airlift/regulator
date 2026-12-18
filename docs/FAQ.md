@@ -98,13 +98,11 @@ A single API call can run the engine several times.
   can take quadratic time in total, as in RE2 and the Rust crate. Searches
   can read far past each match before restarting at its end or advancing
   past an empty match.
-- With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, an empty match
-  inside a UTF-8 character restarts the search one byte later. Even a single
-  one-shot search or `RegexpMatcher.find()` call can then take quadratic time.
-- In Rust string mode, ASCII `\B` or a pair of ASCII half boundaries can
-  match empty inside a multibyte character. Regulator retries one byte later,
-  so a single `find` call can take quadratic time. See
-  [When one search can take quadratic time](reference/languages/RUST_REGEXP.md#when-one-search-can-take-quadratic-time).
+- With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, an unanchored search
+  restarts one byte past an empty match inside a UTF-8 character. Only for a
+  pattern whose compiled program contains `\C`, which the default
+  `setAnyByteEscape(true)` allows, can those restarts make a single one-shot
+  search or `RegexpMatcher.find()` call take quadratic time.
 
 Compile-time hash tables mix
 [MurmurHash3's fmix64](https://github.com/aappleby/smhasher/blob/61a0530f28277f2e850bfc39600ce61d02b518de/src/MurmurHash3.cpp#L81-L90)

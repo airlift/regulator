@@ -1048,7 +1048,9 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   character, and every reverse transition beside non-ASCII leave the byte slot
   uncomputed and decode the neighbors from the text with the language's
   `EmptyOp` rule, caching the destination in a side table keyed by state,
-  neighbor kinds, and byte class. The side table is allocated only when such a
+  neighbor kinds, and byte class, and, in a reverse DFA with the
+  [character-boundary rule](../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries),
+  whether the byte after the position is a continuation byte. The side table is allocated only when such a
   program meets non-ASCII text and is charged to the DFA's memory budget. A
   claimed lead whose transition would end the search or report a match is
   refused the byte slot and decided from the text, with its result cached

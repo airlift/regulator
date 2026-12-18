@@ -70,30 +70,33 @@ DFA uses the lead byte when it determines the word class and otherwise decodes
 the text. If malformed UTF-8 forces the DFA to quit, the search reruns on
 OnePass, BitState or the NFA.
 
-### When one search can take quadratic time
+### Empty assertions inside characters
 
-Outside byte mode, ASCII `\B` (`(?-u:\B)` or `\B` with `setUnicode(false)`) and
-the ASCII half-boundary pair `(?-u:\b{start-half}\b{end-half})` can match empty
-inside a multibyte UTF-8 character. Both Regulator and the `regex` crate
-reject that match and can repeat the scan. Regulator restarts one byte past
-the rejected match. The crate's forward search advances its previous search
-start by one byte. The default Unicode `\B` and `\b` are unaffected, as is
-byte mode.
+Outside byte mode, ASCII `\B` (`(?-u:\B)` or `\B` with `setUnicode(false)`)
+and the ASCII half-boundary pair `(?-u:\b{start-half}\b{end-half})` can hold
+inside a multibyte UTF-8 character while failing at the boundaries around it.
+The `regex` crate skips such an empty match and searches again one byte past
+its previous search start, so on repeated `a☃` a single crate `find` of
+`(?-u:\B)|.+z` can rescan the rest of the text for `.+z` repeatedly and take
+quadratic time. Regulator keeps
+[these assertions on character boundaries](../../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries):
+ASCII `\B`, and the ASCII non-word side after the position that
+`\b{end-half}`, `\b{end}` and `\>` read, hold before a continuation byte only
+at the start or end of the text. Every Regulator search stays linear. The
+default Unicode `\B` and `\b` never match inside a character, and byte mode
+reports such matches.
 
-For example, on repeated `a☃`, the `\B` in `(?-u:\B)|.+z` matches inside each
-`☃`. To rule out a match starting earlier, the search can read to the end
-looking for the `z` in `.+z` once per `☃`. A single `find`, `findInto`,
-`findResult`, matcher `find()`, or candidate check in `FilteredRustRegexp` can
-therefore take time quadratic in the remaining text.
+On valid UTF-8 this changes one result, as a fix: a failed `find(int)` leaves
+the next `find()` searching from the start of the input, because `find(int)`
+[resets the matcher](../REGULATOR_API.md#findint-and-post-failure-state). For `(?-u:\B)` on `aaéa`, `find(2)` fails and the next `find()` returns `1-1`.
+Before, the skipped empty match inside `é` moved the retry position, and that
+`find()` found nothing.
 
-When `count` or `forEachMatch` uses a matcher that tracks only group zero,
-a [linear reverse pass](../ENGINE_MAP.md#match-start-set) can record match
-starts in the remaining text. The matcher decides once, when its forward
-DFA finds its 64th match. Rejected empty matches count toward this threshold
-but never appear in the result. The pass requires an average advance of at
-most 64 bytes per find, at least 4 KiB left at that match's end, a pattern
-the pass supports, and enough memory. If it cannot run or fails, retries
-can still take quadratic time.
+Results on malformed input are not specified. Currently, no match ends before
+a stray continuation byte through one of these assertions: `é(?-u:\B)` does
+not match `é` followed by the stray byte `80`, and `a(?-u:\b{end})` does not
+match `a` followed by it, while byte mode matches both. The rule gives such a
+pattern's DFA at most one more byte class than in byte mode.
 
 ### Byte mode
 

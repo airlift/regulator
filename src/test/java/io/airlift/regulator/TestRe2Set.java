@@ -305,13 +305,15 @@ public class TestRe2Set
         assertThat(extended.matchingPatternIds(toSlice("\u0378"))).containsExactly(0);
         assertThat(buildSet(Re2.Options.defaults().setExtendedUnicodeProperties(true), Re2Set.MatchMode.FIND, "\\p{White_Space}").matchingPatternIds(toSlice("a\u00A0b"))).containsExactly(0);
 
-        // The empty-match options decide only which patterns a set accepts, so they take no part
+        // A set ignores setEmptyMatchAfterMatch, so that option takes no part, but
+        // setUtf8EmptyMatchBoundaries keeps a UTF-8 set's \B on character boundaries, so it does
         Re2Set skipsEmptyMatchAfterMatch = buildSet(Re2.Options.defaults().setEmptyMatchAfterMatch(false), Re2Set.MatchMode.FIND, "foo", "ba+r");
         assertThat(skipsEmptyMatchAfterMatch).isEqualTo(set).hasSameHashCodeAs(set);
+        assertThat(buildSet(Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true), Re2Set.MatchMode.FIND, "foo", "ba+r")).isNotEqualTo(set);
     }
 
     @Test
-    public void testUtf8EmptyMatchBoundariesDecideWhichPatternsSetsAccept()
+    public void testUtf8EmptyMatchBoundariesInSets()
     {
         Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
         Slice aAcuteA = toSlice("a\u00E9a");
@@ -338,9 +340,18 @@ public class TestRe2Set
         Re2Set lookingAtSet = buildSet(options, Re2Set.MatchMode.LOOKING_AT, "\\B");
         assertThat(lookingAtSet.matchesAny(aAcuteA)).isFalse();
         assertThat(lookingAtSet.matchesAny(acute)).isTrue();
-        assertThat(lookingAtSet).isEqualTo(buildSet(Re2.Options.defaults(), Re2Set.MatchMode.LOOKING_AT, "\\B"));
         assertThat(buildSet(options, Re2Set.MatchMode.FULL, "a*").matchesAny(toSlice(""))).isTrue();
         assertThat(buildSet(Re2.Options.latin1().setUtf8EmptyMatchBoundaries(true), Re2Set.MatchMode.FIND, "\\B").matchesAny(aAcuteA)).isTrue();
+
+        // A UTF-8 set keeps \B on character boundaries as Re2 does, so on malformed input no
+        // match of é\B ends before a stray continuation byte, in a set or in Re2
+        Slice acuteThenContinuation = Slices.wrappedBuffer((byte) 0xC3, (byte) 0xA9, (byte) 0x80);
+        assertThat(Re2.compile(toSlice("\u00E9\\B"), options).lookingAt(acuteThenContinuation)).isFalse();
+        assertThat(buildSet(options, Re2Set.MatchMode.FIND, "\u00E9\\B").matchesAny(acuteThenContinuation)).isFalse();
+        assertThat(buildSet(options, Re2Set.MatchMode.LOOKING_AT, "\u00E9\\B").matchesAny(acuteThenContinuation)).isFalse();
+        // A set whose compiled program contains \C leaves \B as upstream defines it for every
+        // pattern in the set, so there é\B matches before the stray continuation byte
+        assertThat(buildSet(options, Re2Set.MatchMode.FIND, "\u00E9\\B", "\\Cz").matchingPatternIds(acuteThenContinuation)).containsExactly(0);
     }
 
     @Test

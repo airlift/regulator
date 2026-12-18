@@ -77,6 +77,17 @@ final class EmptyOp
     static final int RUST_WORD_ASSERTIONS = RUST_WORD_SIDES | RUST_UNICODE_WORD_ASSERTIONS;
     static final int RUST_ASSERTIONS = RUST_CRLF_LINE | RUST_WORD_ASSERTIONS;
 
+    // The assertions that a program whose empty assertions stay on character boundaries (see
+    // Prog#emptyAssertionsStayOnCharacterBoundaries) holds only where the byte at the position is
+    // not a continuation byte, or at an edge of the context: the ASCII \B, which can hold inside a
+    // character while failing at the boundaries around it, and the ASCII non-word side that reads
+    // the byte at the position, which \b{end-half}, \b{end} and \> check. Paired with
+    // \b{start-half}, that side too can hold inside a character while failing around it. These
+    // are the forward program's bits, and the ones contextFlags reads; a reversed program reads
+    // that byte before its position, so its side is EMPTY_RUST_NON_WORD_BEFORE.
+    static final int CHARACTER_BOUNDARY_ASSERTIONS = EMPTY_NO_WORD_BOUNDARY | EMPTY_RUST_NON_WORD_AFTER;
+    static final int REVERSED_CHARACTER_BOUNDARY_ASSERTIONS = EMPTY_NO_WORD_BOUNDARY | EMPTY_RUST_NON_WORD_BEFORE;
+
     // The JDK's Dollar assertions: $, multiline $, and \Z.
     static final int JAVA_END_ASSERTIONS = EMPTY_JAVA_END_LINE | EMPTY_JAVA_END_TEXT_OR_FINAL_TERMINATOR;
     private static final int JAVA_WORD_BOUNDARIES = EMPTY_JAVA_WORD_BOUNDARY | EMPTY_JAVA_NO_WORD_BOUNDARY;
@@ -176,6 +187,26 @@ final class EmptyOp
         }
         int characterClass = UnicodeGroups.wordCharacterClass(Utf8.decodedCodePoint(decoded), wordRules);
         return ((start + width - position) << 2) | characterClass;
+    }
+
+    /// Returns the bits of [#CHARACTER_BOUNDARY_ASSERTIONS] that the rule of a program whose empty
+    /// assertions stay on character boundaries clears at `position`: all of them when the byte at
+    /// `position` is a continuation byte and `position` is strictly inside the context from
+    /// `begin` to `end`, and none otherwise. The context's start counts as a boundary, as RE2's
+    /// empty-match filter treats a matcher region's start, though the byte there may continue a
+    /// character.
+    static int assertionsFailingInsideCharacter(byte[] bytes, int begin, int end, int position)
+    {
+        return position > begin && position < end && (bytes[position] & 0xC0) == 0x80 ? CHARACTER_BOUNDARY_ASSERTIONS : 0;
+    }
+
+    /// As [#assertionsFailingInsideCharacter(byte[],int,int,int)], for `position` in the backing
+    /// array of `context`, the whole context. Unlike [#contextFlags(Slice,int)], it checks neither:
+    /// its callers have already passed both to `contextFlags`, which does.
+    static int assertionsFailingInsideCharacter(Slice context, int position)
+    {
+        int begin = context.byteArrayOffset();
+        return assertionsFailingInsideCharacter(context.byteArray(), begin, begin + context.length(), position);
     }
 
     static int contextFlags(Slice text, int position)

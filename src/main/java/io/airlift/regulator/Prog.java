@@ -432,6 +432,9 @@ final class Prog
     /// @see io.airlift.regulator.Dfa#search for search execution
     private boolean reversed;
 
+    // See emptyAssertionsStayOnCharacterBoundaries().
+    private boolean emptyAssertionsStayOnCharacterBoundaries;
+
     // Enables a full-match shortcut only when invalid UTF-8 is also accepted.
     private boolean matchesAnyByteString;
 
@@ -439,10 +442,11 @@ final class Prog
     private boolean onePassPrepared;
     private int onePassStateCount;
     private int[] onePassMatchCond;
-    // Flattened [stateCount * bytemapRange] steps. The low 32 bits hold the action, encoded like
-    // upstream; the high 32 bits hold its next state times bytemapRange, the offset of that state's
-    // steps, so one load gives the action and the offset, and the loops chain a load, a shift and
-    // an add per byte instead of a multiply.
+    // Flattened [stateCount * classCount] steps, where classCount is the number of OnePass byte
+    // classes (see onePassBytemap). The low 32 bits hold the action, encoded like upstream; the
+    // high 32 bits hold its next state times classCount, the offset of that state's steps, so one
+    // load gives the action and the offset, and the loops chain a load, a shift and an add per
+    // byte instead of a multiply.
     private long[] onePassStep;
     // Only programs exceeding upstream's capture-bit capacity allocate these parallel masks.
     private long[] onePassMatchCapture;
@@ -472,8 +476,15 @@ final class Prog
 
     private int bytemapRange;
     private final byte[] bytemap = new byte[256];
+    // The byte classes OnePass builds its tables from and reads in its searches: the bytemap,
+    // except in a program whose empty assertions stay on character boundaries and whose bytemap
+    // gives the continuation bytes a class of their own. OnePass checks the rule against the byte
+    // in the text, so these are the classes before the continuation split, and its tables are the
+    // size of the same program's without the rule. Retained size counts the map only when it is
+    // not the bytemap, and its class count is counted when OnePass is prepared or charged.
+    private byte[] onePassBytemap = bytemap;
 
-    // Set by computeByteMap(): the bytes that can begin a match of a start-anchored program. Null
+    // Set by computeByteMap: the bytes that can begin a match of a start-anchored program. Null
     // when the program is reversed or not start-anchored, can match empty, never matches
     // (start() == 0), or reaches an assertion first, and when no byte or every byte can begin a
     // match.
@@ -775,7 +786,7 @@ final class Prog
 
     /// Returns whether any instruction is an empty-width assertion, such as `\b` or `(?m)^`. An
     /// anchor the compiler records in [#anchorStart()] or [#anchorEnd()] leaves none. Set by
-    /// [#computeByteMap()].
+    /// [#computeByteMap(boolean)].
     public boolean hasEmptyWidthAssertions()
     {
         return hasEmptyWidthAssertions;
@@ -862,6 +873,28 @@ final class Prog
         this.reversed = reversed;
     }
 
+    /// Returns whether this program's ASCII `\B` and ASCII non-word side after the position,
+    /// [EmptyOp#CHARACTER_BOUNDARY_ASSERTIONS] (the side before it in a reversed program), hold
+    /// only where the byte after the position is not a continuation byte, or at an edge of the
+    /// context. On valid UTF-8 that keeps every empty match they allow on a character boundary,
+    /// which a search that skips an empty match that splits a character needs: those assertions
+    /// alone can hold inside a character while failing at the boundaries around it, so without
+    /// the rule each skipped match is searched again, and one search can be quadratic. A Rust
+    /// program outside byte mode, and a UTF-8 [Re2] or [Re2Set] program with
+    /// [Re2.Options#setUtf8EmptyMatchBoundaries(boolean)] and no `\C`, have the rule; it is
+    /// recorded only when the program holds one of the assertions. Set by the compiler before
+    /// [#computeByteMap(boolean)], which then keeps the continuation bytes out of every class of
+    /// the bytemap that holds another byte, but not out of the classes OnePass uses.
+    public boolean emptyAssertionsStayOnCharacterBoundaries()
+    {
+        return emptyAssertionsStayOnCharacterBoundaries;
+    }
+
+    void setEmptyAssertionsStayOnCharacterBoundaries(boolean emptyAssertionsStayOnCharacterBoundaries)
+    {
+        this.emptyAssertionsStayOnCharacterBoundaries = emptyAssertionsStayOnCharacterBoundaries;
+    }
+
     /// Returns whether this pattern matches every byte sequence, including invalid UTF-8.
     public boolean matchesAnyByteString()
     {
@@ -885,7 +918,10 @@ final class Prog
             return;
         }
         onePassPrepared = true;
-        computeOnePass();
+        if (!computeOnePass()) {
+            // Only OnePass reads its own map.
+            onePassBytemap = bytemap;
+        }
     }
 
     public int onePassStateCount()
@@ -922,6 +958,7 @@ final class Prog
                 SizeOf.sizeOf(words) +
                 SizeOf.sizeOf(instCount) +
                 SizeOf.sizeOf(bytemap) +
+                (onePassBytemap == bytemap ? 0 : SizeOf.sizeOf(onePassBytemap)) +
                 SizeOf.sizeOf(outputLists) +
                 SizeOf.sizeOf(onePassMatchCond) +
                 SizeOf.sizeOf(onePassStep) +
@@ -970,7 +1007,7 @@ final class Prog
         if (!isOnePass()) {
             return 0;
         }
-        return onePassStateCount * onePassStateSize(ONEPASS_ACTION_BYTES, onePassActionCapture != null, onePassActionAssertions != null);
+        return onePassStateCount * onePassStateSize(onePassBytemapRange(), ONEPASS_ACTION_BYTES, onePassActionCapture != null, onePassActionAssertions != null);
     }
 
     /// Whether this program is one-pass only because OnePass evaluates Java's `$` and `\Z` and
@@ -1031,15 +1068,16 @@ final class Prog
             int[] actionAssertions,
             long retainedSize) {}
 
-    /// Returns the bytes one one-pass state retains when each action takes `actionBytes`.
-    private long onePassStateSize(int actionBytes, boolean extendedCaptures, boolean extendedAssertions)
+    /// Returns the bytes one one-pass state over `byteClassCount` byte classes retains when each
+    /// action takes `actionBytes`.
+    private static long onePassStateSize(int byteClassCount, int actionBytes, boolean extendedCaptures, boolean extendedAssertions)
     {
-        long stateSize = Integer.BYTES + ((long) bytemapRange() * actionBytes);
+        long stateSize = Integer.BYTES + ((long) byteClassCount * actionBytes);
         if (extendedCaptures) {
-            stateSize += Long.BYTES + ((long) bytemapRange() * Long.BYTES);
+            stateSize += Long.BYTES + ((long) byteClassCount * Long.BYTES);
         }
         if (extendedAssertions) {
-            stateSize += Integer.BYTES + ((long) bytemapRange() * Integer.BYTES);
+            stateSize += Integer.BYTES + ((long) byteClassCount * Integer.BYTES);
         }
         return stateSize;
     }
@@ -1145,7 +1183,7 @@ final class Prog
 
     /// Returns a 256-entry table that is nonzero for each byte that can begin a match of this
     /// start-anchored program, or null. An anchored search cannot match when its first byte has a
-    /// zero entry. Set by [#computeByteMap()].
+    /// zero entry. Set by [#computeByteMap(boolean)].
     byte[] anchoredStartBytes()
     {
         return anchoredStartBytes;
@@ -3399,6 +3437,26 @@ final class Prog
         return bytemap;
     }
 
+    /// Returns the byte classes of this program's OnePass tables; see [#onePassBytemapRange()].
+    byte[] onePassBytemapArray()
+    {
+        return onePassBytemap;
+    }
+
+    /// Returns the number of byte classes in [#onePassBytemapArray()]. Read only while OnePass
+    /// is prepared or charged, so a map of its own is counted here.
+    private int onePassBytemapRange()
+    {
+        if (onePassBytemap == bytemap) {
+            return bytemapRange;
+        }
+        int range = 0;
+        for (byte byteClass : onePassBytemap) {
+            range = Math.max(range, (byteClass & 0xFF) + 1);
+        }
+        return range;
+    }
+
     /// Appends the packed instruction `word` and returns its id.
     public int add(long word)
     {
@@ -3468,7 +3526,9 @@ final class Prog
         return builder.toString();
     }
 
-    public void computeByteMap()
+    /// Computes the byte classes, with those OnePass reads when `runsOnePass` and the program is
+    /// not reversed; see [#onePassBytemapArray()].
+    void computeByteMap(boolean runsOnePass)
     {
         // Fill in bytemap with byte classes for the program.
         // Ranges of bytes that are treated indistinguishably
@@ -3479,6 +3539,7 @@ final class Prog
         boolean markedWordBoundaries = false;
         boolean markedCarriageReturn = false;
         boolean markedNonAscii = false;
+        int emptyAssertions = 0;
 
         for (int id = 0; id < size(); id++) {
             long instruction = words[id];
@@ -3515,6 +3576,7 @@ final class Prog
             else if (instOpcode(instruction) == InstOp.EMPTY_WIDTH) {
                 hasEmptyWidthAssertions = true;
                 int empty = instEmpty(instruction);
+                emptyAssertions |= empty;
                 if ((empty & EmptyOp.TEXT_DEPENDENT) != 0) {
                     textDependentAssertions |= empty & EmptyOp.TEXT_DEPENDENT;
                 }
@@ -3552,6 +3614,11 @@ final class Prog
                     markedWordBoundaries = true;
                 }
             }
+        }
+
+        int characterBoundaryAssertions = reversed ? EmptyOp.REVERSED_CHARACTER_BOUNDARY_ASSERTIONS : EmptyOp.CHARACTER_BOUNDARY_ASSERTIONS;
+        if ((emptyAssertions & characterBoundaryAssertions) == 0) {
+            emptyAssertionsStayOnCharacterBoundaries = false;
         }
 
         // A forward DFA that decides a decoding word assertion caches one transition for each byte
@@ -3592,8 +3659,26 @@ final class Prog
         }
 
         int[] outRange = new int[1];
+        // A DFA decides an assertion that stays on character boundaries from whether the byte at
+        // its position is a continuation byte, and caches that per byte class, so those bytes
+        // share no class with another byte. The UTF-8 compiler splits no byte range across their
+        // edges, so the continuation bytes that share a class with other bytes all share the
+        // same one, and this adds at most one class. OnePass reads the rule from the text and
+        // keeps the classes without that split, so the split costs its tables nothing. Classes
+        // are numbered by first appearance, so when the split adds no class both maps are equal.
+        if (emptyAssertionsStayOnCharacterBoundaries) {
+            if (runsOnePass && !reversed) {
+                onePassBytemap = new byte[256];
+                builder.build(onePassBytemap, outRange);
+            }
+            builder.mark(0x80, 0xBF);
+            builder.merge();
+        }
         builder.build(bytemap, outRange);
         bytemapRange = outRange[0];
+        if (onePassBytemap != bytemap && Arrays.equals(onePassBytemap, bytemap)) {
+            onePassBytemap = bytemap;
+        }
 
         anchoredStartBytes = anchorStart && !reversed ? boundaryBytes() : null;
     }
@@ -3973,6 +4058,16 @@ final class Prog
     // see isOnePassOnlyForFinalLineEnds.
     private static final int ONEPASS_FINAL_LINE_END_ASSERTIONS = EmptyOp.EMPTY_JAVA_END_TEXT_OR_FINAL_TERMINATOR | EmptyOp.EMPTY_END_TEXT_OR_FINAL_NEWLINE;
     private static final int ONEPASS_EXTENDED_ASSERTIONS = EmptyOp.EMPTY_BEGIN_TEXT;
+    // The marks of the conditions and full EmptyOp masks that need one of
+    // EmptyOp.CHARACTER_BOUNDARY_ASSERTIONS, the assertions the rule changes, in a program whose
+    // empty assertions stay on character boundaries; see markOnePassCharacterBoundaries. OnePass
+    // mirrors them. A condition's mark is the bit above its capture bits, below
+    // ONEPASS_INDEX_SHIFT, which the upstream layout leaves unused. A mask's mark reuses
+    // EMPTY_TRINO_END_LINE, which no one-pass program holds: computeOnePass declines Trino's line
+    // assertions at its first check, and markOnePassCharacterBoundaries throws on them as a guard.
+    // Neither mark is read as a capture or empty-width bit.
+    private static final int ONEPASS_CHARACTER_BOUNDARY_CONDITION = 1 << (ONEPASS_CAP_SHIFT + ONEPASS_MAX_CAP);
+    private static final int ONEPASS_CHARACTER_BOUNDARY_NEED = EmptyOp.EMPTY_TRINO_END_LINE;
     // The bytes each action retains: one step, the action packed with its next-state offset.
     private static final int ONEPASS_ACTION_BYTES = Long.BYTES;
     // Action entries allocated before one-pass analysis starts growing node storage.
@@ -4001,7 +4096,8 @@ final class Prog
         if (start() == 0) {
             return false;
         }
-        if (bytemapRange() <= 0) {
+        int byteClassCount = onePassBytemapRange();
+        if (byteClassCount <= 0) {
             return false;
         }
 
@@ -4030,11 +4126,11 @@ final class Prog
         // same programs are one-pass and the charge never exceeds half the budget.
         int maximumNodeCount = 2 + byteRangeCount;
         boolean hasExtendedCaptures = maximumCaptureSlot >= ONEPASS_MAX_CAP && maximumCaptureSlot < Long.SIZE;
-        long upstreamStateSize = onePassStateSize(Integer.BYTES, hasExtendedCaptures, hasExtendedAssertions);
+        long upstreamStateSize = onePassStateSize(byteClassCount, Integer.BYTES, hasExtendedCaptures, hasExtendedAssertions);
         if (maximumNodeCount >= 65000 || dfaMemory / 4 / upstreamStateSize < maximumNodeCount) {
             return false;
         }
-        long stateSize = onePassStateSize(ONEPASS_ACTION_BYTES, hasExtendedCaptures, hasExtendedAssertions);
+        long stateSize = onePassStateSize(byteClassCount, ONEPASS_ACTION_BYTES, hasExtendedCaptures, hasExtendedAssertions);
 
         int maximumStackSize = captureCount + emptyWidthCount + noOpCount + 1; // +1 for start instruction
         int[] stackInstructionIds = new int[Math.max(8, maximumStackSize)];
@@ -4067,7 +4163,6 @@ final class Prog
         // limit would, and a one-pass program ends exactly at the bound with no trimming copy;
         // only the step table is then packed from the finished actions, once. Small tables are
         // allocated at their bound, because growing them costs more than zeroing them.
-        int byteClassCount = bytemapRange();
         int nodeCapacity = Math.min(nodeBound, onePassInitialNodeCapacity(byteClassCount));
         int[] nodeMatchCondition = new int[nodeCapacity];
         int[] nodeAction = new int[nodeCapacity * byteClassCount];
@@ -4161,8 +4256,8 @@ final class Prog
                             int lo = instLo(instruction);
                             int hi = instHi(instruction);
                             for (int c = lo; c <= hi; c++) {
-                                int byteClass = bytemap(c);
-                                while (c < 255 && bytemap(c + 1) == byteClass) {
+                                int byteClass = onePassBytemap[c] & 0xFF;
+                                while (c < 255 && (onePassBytemap[c + 1] & 0xFF) == byteClass) {
                                     c++;
                                 }
                                 int action = nodeAction[actionBase + byteClass];
@@ -4190,8 +4285,8 @@ final class Prog
                                 int uppercaseLow = Math.max(lo, 'a') + ('A' - 'a');
                                 int uppercaseHigh = Math.min(hi, 'z') + ('A' - 'a');
                                 for (int c = uppercaseLow; c <= uppercaseHigh; c++) {
-                                    int byteClass = bytemap(c);
-                                    while (c < 255 && bytemap(c + 1) == byteClass) {
+                                    int byteClass = onePassBytemap[c] & 0xFF;
+                                    while (c < 255 && (onePassBytemap[c + 1] & 0xFF) == byteClass) {
                                         c++;
                                     }
                                     int action = nodeAction[actionBase + byteClass];
@@ -4315,6 +4410,9 @@ final class Prog
                 nodeActionAssertions = Arrays.copyOf(nodeActionAssertions, allocatedNodeCount * byteClassCount);
             }
         }
+        if (emptyAssertionsStayOnCharacterBoundaries) {
+            markOnePassCharacterBoundaries(nodeMatchCondition, nodeAction, nodeMatchAssertions, nodeActionAssertions);
+        }
         onePassStateCount = allocatedNodeCount;
         onePassMatchCond = nodeMatchCondition;
         // Each step packs the action's next-state row offset above the action; see onePassStep.
@@ -4330,6 +4428,51 @@ final class Prog
         onePassActionAssertions = nodeActionAssertions;
         dfaMemory -= allocatedNodeCount * stateSize;
         return true;
+    }
+
+    /// Marks, in the finished OnePass tables of a program whose empty assertions stay on character
+    /// boundaries, each condition that needs one of [EmptyOp#CHARACTER_BOUNDARY_ASSERTIONS], so
+    /// OnePass tests the rule only in the empty-width checks those conditions already send it to,
+    /// and its search loops are those of every other program. A program with the parallel
+    /// assertion arrays keeps the mark in their full EmptyOp masks, which those checks read in
+    /// place of the condition. Only a condition that needs both `\b` and `\B`
+    /// (`ONEPASS_IMPOSSIBLE`), which never holds, stays unmarked. The tables are marked once they
+    /// are complete, so the mark decides nothing about whether the program is one-pass, its node
+    /// count, or its charge.
+    private void markOnePassCharacterBoundaries(int[] matchConditions, int[] actions, int[] matchAssertions, int[] actionAssertions)
+    {
+        // Rust and RE2 programs alone have the rule, and only Trino's have its line assertions.
+        if ((textDependentAssertions & (EmptyOp.EMPTY_TRINO_BEGIN_LINE | EmptyOp.EMPTY_TRINO_END_LINE)) != 0) {
+            throw new IllegalStateException("character boundary rule in a program with Trino line assertions");
+        }
+        if (actionAssertions != null) {
+            markOnePassCharacterBoundaryNeeds(matchAssertions);
+            markOnePassCharacterBoundaryNeeds(actionAssertions);
+            return;
+        }
+        // Without the arrays, the ASCII \B is the only one of those assertions a condition can
+        // hold: the non-word side is text dependent, and holding it gives the program the arrays.
+        markOnePassCharacterBoundaryConditions(matchConditions);
+        markOnePassCharacterBoundaryConditions(actions);
+    }
+
+    private static void markOnePassCharacterBoundaryConditions(int[] conditions)
+    {
+        for (int index = 0; index < conditions.length; index++) {
+            if ((conditions[index] & ONEPASS_IMPOSSIBLE) == EmptyOp.EMPTY_NO_WORD_BOUNDARY) {
+                conditions[index] |= ONEPASS_CHARACTER_BOUNDARY_CONDITION;
+            }
+        }
+    }
+
+    private static void markOnePassCharacterBoundaryNeeds(int[] needs)
+    {
+        for (int index = 0; index < needs.length; index++) {
+            int need = needs[index];
+            if ((need & EmptyOp.CHARACTER_BOUNDARY_ASSERTIONS) != 0 && (need & ONEPASS_IMPOSSIBLE) != ONEPASS_IMPOSSIBLE) {
+                needs[index] = need | ONEPASS_CHARACTER_BOUNDARY_NEED;
+            }
+        }
     }
 
     private static boolean addOnePassQueue(SparseSet queue, int id)

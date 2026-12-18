@@ -39,6 +39,8 @@ public class TestRustRegexp
     private static final List<String> DFA_ROUTE_PATTERNS = List.of(
             "\\bfoo\\b",
             "\\B",
+            "(?-u:\\B)",
+            "(?-u:\\b{start-half}\\b{end-half})",
             "(?mR)^\\w+$",
             "\\b{start}\\w+\\b{end}",
             "\\b{start-half}",
@@ -225,6 +227,14 @@ public class TestRustRegexp
         assertThat(matcher.find()).isTrue();
         assertThat(matcher.start()).isEqualTo(4);
         assertThat(matcher.find()).isFalse();
+
+        // From offset 2, the lead byte of é, an ASCII \B holds nowhere, since the rule keeps it
+        // off the split inside é. So find(2) fails without moving the retry position, and the
+        // next find() searches from the start of the input, where \B holds between the a's.
+        RegexpMatcher retrying = RustRegexp.compile(utf8Slice("(?-u:\\B)")).matcher(utf8Slice("aaéa"));
+        assertThat(retrying.find(2)).isFalse();
+        assertThat(retrying.find()).isTrue();
+        assertThat(retrying.start() + "-" + retrying.end()).isEqualTo("1-1");
     }
 
     @Test
@@ -349,6 +359,9 @@ public class TestRustRegexp
         // that evaluates the line start must quit before it needs the boundary; \b(?mR)$ does the
         // same in the reverse program.
         patterns.addAll(List.of("a\\b", "(?mR)^\\b", "\\b(?mR)$", "(?mR)$", "(?mR)^"));
+        // Outside byte mode, a program that decodes the text for its Unicode \b also reads from
+        // the text whether a byte continues a character, for its ASCII \B.
+        patterns.add("\\b|(?-u:\\B)");
 
         for (boolean bytes : new boolean[] {false, true}) {
             RustRegexp.Options options = RustRegexp.Options.defaults().setBytes(bytes);
@@ -393,6 +406,19 @@ public class TestRustRegexp
             assertDfaSpans(entry.getKey(), forward, reverse, utf8Slice(entry.getValue().get(0)), spans);
         }
 
+        // Without the rule, the ASCII \B and the half-boundary pair would hold inside ☃, and a
+        // forward DFA that ended a match there would make the search skip it and rescan what .+z
+        // keeps reading. The reverse DFA finds the start of the match at the end.
+        for (String pattern : List.of("(?-u:\\B)|.+z", "(?-u:\\b{start-half}\\b{end-half})|.+z")) {
+            RustRegexp compiled = RustRegexp.compile(utf8Slice(pattern));
+            Slice text = utf8Slice("a☃");
+            assertThat(spans(compiled, text)).as(pattern).containsExactly("4-4");
+            assertThat(Dfa.search(compiled.forwardProgramForDiagnostics(), text, false, Prog.MatchKind.FIRST_MATCH, true)).as(pattern).isEqualTo(4);
+            Prog reverse = compiled.reverseProgramIfComputedForDiagnostics();
+            assertThat(reverse).as(pattern).isNotNull();
+            assertThat(Dfa.search(reverse, text, 0, 4, true, Prog.MatchKind.LONGEST_MATCH, true)).as(pattern).isEqualTo(4);
+        }
+
         // Malformed bytes are not word characters; a lead whose character never arrives quits the
         // forward DFA, and the search reruns without it.
         Prog words = compileRustProgram("\\b\\w+\\b", RustRegexp.Options.defaults(), false);
@@ -402,6 +428,18 @@ public class TestRustRegexp
         assertDfaSpans("\\b\\w+\\b", words, reverseWords, Slices.wrappedBuffer((byte) 0xD0, (byte) 0xB6, (byte) 0xB6), List.of("0-2"));
         assertDfaSpans("\\b\\w+\\b", words, reverseWords, utf8Slice("\uFFFDa"), List.of("3-4"));
         assertDfaSpans("\\B", compileRustProgram("\\B", RustRegexp.Options.defaults(), false), compileRustProgram("\\B", RustRegexp.Options.defaults(), true), Slices.wrappedBuffer((byte) 0xFF, (byte) 0xFF), List.of());
+        // Outside byte mode, an ASCII \B and the non-word side of an ASCII end boundary hold
+        // before a stray continuation byte only at the edge of the text, so no match ends before
+        // one.
+        Slice strayContinuation = Slices.wrappedBuffer((byte) 0xC3, (byte) 0xA9, (byte) 0x80);
+        assertThat(spans(RustRegexp.compile(utf8Slice("é(?-u:\\B)")), strayContinuation)).isEmpty();
+        assertThat(spans(RustRegexp.compile(utf8Slice("é(?-u:\\B)"), RustRegexp.Options.bytes()), strayContinuation)).containsExactly("0-2");
+        // At the start of the text \B still holds before a stray continuation byte, but the
+        // search skips the empty match there, which is not a character boundary
+        assertThat(spans(RustRegexp.compile(utf8Slice("(?-u:\\B)")), Slices.wrappedBuffer((byte) 0x80))).containsExactly("1-1");
+        Slice wordThenContinuation = Slices.wrappedBuffer((byte) 0x61, (byte) 0x80);
+        assertThat(spans(RustRegexp.compile(utf8Slice("a(?-u:\\b{end})")), wordThenContinuation)).isEmpty();
+        assertThat(spans(RustRegexp.compile(utf8Slice("a(?-u:\\b{end})"), RustRegexp.Options.bytes()), wordThenContinuation)).containsExactly("0-1");
         Slice truncated = truncatedLeads("#a");
         assertThat(Dfa.search(words, truncated, false, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(Dfa.SEARCH_FAILED);
         assertThat(Dfa.countMatches(words, truncated, Prog.MatchKind.FIRST_MATCH)).isEqualTo(Dfa.COUNT_UNSUPPORTED);
@@ -542,6 +580,7 @@ public class TestRustRegexp
                 "(a)\\b{end}( )?",
                 "\\<(a)( ?)\\>",
                 "(?mR)^(a*)$(\\r\\n|\\n)?",
+                "(?-u:(a\\b{end-half}|\\B))",
                 "(\\b)(a)(\\B)(a?)(\\b{end-half})( ?)");
 
         for (boolean bytes : new boolean[] {false, true}) {
@@ -611,7 +650,7 @@ public class TestRustRegexp
     {
         ParseResult parsed = RustRegexpParser.parse(utf8Slice(pattern), options.syntaxFlags(), options.nestLimit());
         Regexp regexp = Simplifier.simplify(parsed.regexp(), parsed.caseFolding());
-        return Compiler.compileNormalized(regexp, reversed, 1 << 20, Compiler.Dialect.RE2, parsed.caseFolding());
+        return Compiler.compileNormalized(regexp, reversed, 1 << 20, Compiler.Dialect.RE2, parsed.caseFolding(), (options.compileFlags() & Regexp.LATIN1) == 0);
     }
 
     private static void assertBoundedEngines(String pattern, String text, int start, int end)
@@ -650,6 +689,11 @@ public class TestRustRegexp
         // before it: here the word boundary at the end of each word.
         Slice words = utf8Slice("ab cd ".repeat(16 * 1024 / 6).strip());
         TestRegexpMatcher.assertMatchStartSet(RustRegexp.compile(utf8Slice("(?-u:\\b)[a-z]*")), words, 0, words.length(), 1);
+        // An ASCII \B outside byte mode reads whether a byte continues a character from the byte
+        // itself, so the reverse pass keeps the split inside é off its starts without decoding
+        // neighboring characters, and runs to the end of ASCII words followed by aéaa.
+        Slice wordsThenAcute = utf8Slice("aa ".repeat(4096) + "aéaa");
+        TestRegexpMatcher.assertMatchStartSet(RustRegexp.compile(utf8Slice("(?-u:\\B)[a-z]*")), wordsThenAcute, 0, wordsThenAcute.length(), 1);
 
         // A Unicode \\b beside text outside ASCII is decided from the text, which the reverse pass
         // does not read: the pass ends at its first such step, near the end, and a count, a
