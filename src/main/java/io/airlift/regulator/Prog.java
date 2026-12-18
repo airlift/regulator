@@ -426,7 +426,7 @@ final class Prog
     /// 1. Forward program (`reversed=false`) finds match end
     /// 2. Reverse program (`reversed=true`) finds match start by searching backward
     ///
-    /// See `REVERSE_DFA.md` for usage examples and complete documentation.
+    /// See `REVERSE_DFA.md` for match boundaries and reverse compilation.
     ///
     /// @see io.airlift.regulator.Compiler#compile for reverse compilation
     /// @see io.airlift.regulator.Dfa#search for search execution

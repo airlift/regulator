@@ -1,88 +1,48 @@
 # Reverse DFA
 
-A forward DFA finds where a match ends. When the caller also needs the start,
-RE2 can search backward from that end with a reverse-compiled program. The
-reverse DFA finds the original match start. Searches already using an NFA-style
-engine for captures do not need this extra step.
+When a caller needs the start of a match, a reverse DFA can search
+backward from the end the forward DFA found.
+
+For `[0-9]+` in `abc123xyz`, the forward DFA finds the end just after
+`3`. Several matches end there, including `3`, `23` and `123`. An anchored
+reverse DFA searches backward from that end for the longest match. It
+reaches the leftmost possible start, the digit `1` at byte offset `3`.
 
 ## Public search flow
 
-For an ordinary unanchored search, `CompiledPattern.matchOnOrdinaryEngine` performs:
+In a two-pass search, `CompiledPattern.matchOnOrdinaryEngine` uses the
+forward match policy to select the end. The reverse pass fixes that end
+and uses `LONGEST_MATCH` even for a leftmost-first pattern. A capture
+engine can then fill in the groups inside that range.
 
-1. A forward DFA search to find the selected match end.
-2. A reverse DFA search over the prefix ending at that boundary to find the
-   selected match start.
-3. A capture engine only when the caller requested captures not already known
-   from the two boundaries.
-
-Some searches skip the reverse pass:
-
-- When every match has the same byte length, the start is the end minus that
-  length. A search for group zero alone whose match is empty at the search
-  start knows that start.
-- When the pattern allows it, a matcher that asks only for group zero runs a
-  forward cursor. Besides those cases, a nullable pattern with no assertions
-  starts its match where the search started, and a one-character match that
-  ends in a valid UTF-8 character starts at that character's lead byte. A dense
-  all-match operation, such as a count or `forEachMatch`, may instead take its
-  starts from one reverse pass over the rest of its region
-  ([match start set](../../REGULATOR_DECISIONS.md#match-start-set-for-dense-all-match-searches)).
-  Other cursor matches still run the reverse pass.
-- A leftmost-first unanchored search through a matcher that asks for groups
-  beyond group zero runs one BitState pass instead of the forward, reverse, and
-  capture passes, when OnePass cannot run the program and the search window is
-  at least 4 KiB and within the program's unanchored BitState text limit.
-
-A pattern with an inner literal search, in a search window of at least that
-search's
-[minimum](../../REGULATOR_DECISIONS.md#minimum-inner-literal-search-window),
-first scans for the literal, skips a hit whose neighboring bytes no match can
-hold, runs a reverse DFA of the prefix anchored at each other hit, and confirms
-forward, except that a count whose matches all end at the literal's end
-[stops there](../../REGULATOR_DECISIONS.md#inner-literal-counts-to-the-literal-end)
-once the reverse DFA finds any start; it falls back to steps 1–3. A shorter
-window runs steps 1–3, except that a gated one-byte search first checks a find
-window for a hit that passes its gates, reporting no match without one.
-
-End-anchored programs can start with an anchored reverse search. This quickly
-rejects text whose suffix cannot match and avoids scanning every possible start
-position from the left.
-
-A pattern whose only assertions the DFA cannot run are final-line ends (Trino's
-`$`, or Java's `$` or `\Z` under `UNIX_LINES`), each the last element of every
-alternative and none left anywhere else, has a reverse program that lowers that
-final-line end to `\n?\z`
-([final-line reverse search](ENGINE_MAP.md#the-ordinary-engine)). An
-unanchored search whose window ends its context starts with that program's
-anchored reverse search from the window end, which rejects the window, answers a
-boolean call, or finds the match start. Group zero of a pattern that cannot
-consume a line feed ends at the window end or before its final line feed; other
-calls run a capture engine anchored at that start.
-
-If either DFA cannot be created, exhausts its cache without making progress, or
-quits on text it cannot evaluate, the public matcher falls back to OnePass,
-BitState, the position automaton, or the Pike NFA, in that order of preference,
-as [the engine map](ENGINE_MAP.md#when-the-dfa-fails) describes.
-A DFA failure means "try another engine," not "no match."
+See [the ordinary engine](ENGINE_MAP.md#the-ordinary-engine) for when a
+search already knows a boundary or goes straight to a capture engine.
+[Matcher iteration](ENGINE_MAP.md#matcher-iteration) can also recover
+starts without a reverse search per match. If the reverse program is
+unavailable or its DFA fails, the [fallback engines](ENGINE_MAP.md#when-the-dfa-fails)
+can still find a match.
 
 ## Boundary semantics
 
-`Dfa.search` returns a packed `long` containing the boundary and search status.
-The boundary's meaning depends on direction:
+With `wantMatchBoundary` set, `Dfa.search` returns a byte offset from the
+start of its search window on success. The forward result is the exclusive
+end and the reverse result is the inclusive start.
 
-- forward search: exclusive match end relative to the searched Slice window
-- reverse search: inclusive match start relative to the searched Slice window
+| Search for `[0-9]+` | Forward result | Reverse window | Reverse result |
+|---|---|---|---|
+| `[0, 9)` | `6` | `[0, 6)` | `3` |
+| `[2, 9)` | `4` | `[2, 6)` | `1` |
 
-The reverse search must retain the complete original text as context. Beginning
-and end assertions, line boundaries, and word boundaries can depend on bytes just
-outside the searched prefix or window.
-
-For a match `[3, 6)` in `abc123xyz`, the forward search returns `6`. The reverse
-search scans the prefix `[0, 6)` and returns `3`.
+Both searches find `[3, 6)` in `abc123xyz`. Add the window start to each
+result to get the corresponding position in the input. Keep the same
+assertion context in both passes. It can be a matcher region or the whole
+input. Text, line and word boundaries can depend on bytes outside the
+search window but inside that context.
 
 ## Reverse compilation
 
-Reverse compilation reverses instruction order and swaps directional assertions:
+The compiler joins concatenated fragments in reverse order, swaps the
+program's start and end anchors, and reverses directional assertions.
 
 | Forward assertion | Reverse assertion |
 |---|---|
@@ -100,41 +60,33 @@ not change.
 
 ## Lifetime and memory
 
-The reverse program is compiled lazily, on first use, because boolean and
-capture-engine paths do not always need it; the final-line reverse search
-compiles it on its first search. `Re2` keeps the simplified required-prefix
-suffix, or that suffix with its final-line end lowered, as that program's input
-only when it fits the reverse share by itself, and releases it after the first
-compile attempt; a pattern that keeps no input has no reverse program. An inner
-literal search's reverse prefix program is compiled eagerly with the pattern.
+The pattern can retain the normalized suffix for reverse compilation.
+For a [final-line reverse search](ENGINE_MAP.md#reverse-program), it
+retains the suffix with its terminal final-line assertions lowered.
+`CompiledPattern.reverseProg` compiles this expression on first use,
+caches the program or the failure and releases the expression either way.
+An [inner literal search](ENGINE_MAP.md#inner-literal-search) compiles
+its separate reverse prefix program when the pattern is built.
 
-Following upstream RE2:
-
-- the forward program receives two thirds of `Options.maxMemory`
-- the reverse program receives one third, less what an inner or window literal
-  search retains from it
-- a reverse longest-match DFA receives its program's complete remaining DFA
-  allowance
-
-While a dense all-match operation holds a match start set, the set's bitset is
-reserved from the reverse longest-match DFA's free state memory, and the set's
-many-match DFA borrows up to half of what is left and gives it back before the
-longest-match DFA would refuse a state of its own.
-
-An insufficient reverse compile budget is not fatal to an already valid `Re2`;
-the current match falls back to another linear-time engine.
+See the [reverse program](ENGINE_MAP.md#reverse-program) for eligibility,
+the [engine map](ENGINE_MAP.md#memory-budget) for how the programs share
+the [memory budget](MEMORY_USAGE.md#the-memory-budget).
 
 ## Correct use
 
-- Run reverse matching only after a forward end boundary is known, unless using
-  the explicit end-anchored shortcut, the final-line reverse search from the end
-  of a window that ends its context, or an inner literal search, whose reverse
-  prefix search is anchored at a literal hit.
-- Search the exact prefix ending at the forward boundary, not the complete input.
-- Preserve the complete context slice when the search window is a subrange.
-- Treat `Dfa.SEARCH_FAILED` separately from no match.
-- Keep positions as byte offsets; no conversion to Unicode code-point indices is
-  performed.
+- Start a reverse pass only from a known forward end, except for the
+  searches below. In a two-pass search, anchor the reverse pass at that
+  end and search only the prefix of the window up to it.
+- An [end anchor](ENGINE_MAP.md#reverse-program) fixes the end at the
+  window end. A lowered final-line search starts there when the window
+  ends at the context end. An inner literal search anchors its reverse
+  prefix search at a literal hit. A [match start set](ENGINE_MAP.md#match-start-set)
+  uses an unanchored reverse pass to collect multiple starts.
+- Request a boundary when the exact start matters. An earliest-match
+  search can stop as soon as it proves that a start exists.
+- Check for `Dfa.SEARCH_NO_MATCH` (a miss) and `Dfa.SEARCH_FAILED` (no
+  answer) before using the result as an offset. Keep offsets in bytes.
+  The search never converts them to Unicode code-point indices.
 
 ## Tests
 

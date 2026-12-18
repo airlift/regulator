@@ -128,19 +128,11 @@ final class Compiler
     /// (begin-text) becomes the end anchor in a reversed program because when scanning right-to-left,
     /// the "beginning" of the text is reached at the end of the backward scan.
     ///
-    /// **Usage in Two-Phase Search:**
-    /// ```java
-    /// // Compile both directions with appropriate memory budgets
-    /// Prog forward = Compiler.compile(regexp, false, maxMemory * 2/3);  // Normal left-to-right
-    /// Prog reverse = Compiler.compile(regexp, true, maxMemory / 3);     // Reverse right-to-left
-    /// // Phase 1: Forward finds match end
-    /// long matchEnd = Dfa.search(forward, text, text, false, Prog.MatchKind.FIRST_MATCH, true);
-    /// // Phase 2: Reverse finds match start
-    /// Slice prefix = Slices.wrappedBuffer(text.byteArray(), 0, (int) matchEnd);
-    /// long matchStart = Dfa.search(reverse, prefix, text, true, Prog.MatchKind.LONGEST_MATCH, true);
-    /// ```
+    /// In a two-pass search, search the original context over `[start, end)`. On success,
+    /// the forward boundary is relative to `start`. Anchor the reverse longest-match search
+    /// over `[start, start + forwardBoundary)` in the same context.
     ///
-    /// See `REVERSE_DFA.md` for complete documentation.
+    /// See `REVERSE_DFA.md` for boundary examples and failure results.
     ///
     /// @param regexp the parsed regexp to compile
     /// @param reversed if true, compile for reverse (right-to-left) search
