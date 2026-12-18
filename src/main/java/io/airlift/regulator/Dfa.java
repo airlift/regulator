@@ -254,7 +254,7 @@ final class Dfa
     // That rule normally ends the doubling there: a stretch that long continues only when its scans
     // skipped at least as many bytes as it stepped, which also starts the doubling over.
     // COUNT_SELF_LOOP_MAX_REARM_BYTES only bounds the rare stretch the stepper cuts short. "Count
-    // Self-Loop Exit-Byte Scan" in REGULATOR_DECISIONS.md records the settings tried and rejected.
+    // Self-Loop Exit-Byte Scan" in REGULATOR_DECISIONS.md explains these thresholds.
     private static final int COUNT_SELF_LOOP_REARM_BYTES = 256;
     private static final int COUNT_SELF_LOOP_RECENT_REARM_BYTES = 8 * 1024;
     private static final int COUNT_SELF_LOOP_MAX_REARM_BYTES = 1 << 24;

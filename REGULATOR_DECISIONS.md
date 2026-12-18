@@ -1708,1000 +1708,542 @@ stacks.
 
 ### Bounded Paired DFA Transitions
 
-Long generic forward searches may use an immutable depth-two transition table
-for small DFA graphs. The table is demand-built only after a search of at least
-256 bytes, is published under the existing exclusive cache mutation protocol,
-and is charged against the DFA state budget. Normal state allocation discards
-the table before reporting budget exhaustion.
+Generic forward searches from a non-matching start with at least 256 bytes
+can request a table that takes two byte classes per step. This adapts
+Brodie, Taylor and Cytron's multi-stride DFA. Hyperscan's McClellan wide
+states similarly collapse linear chains. At exclusive search exit, the
+DFA composes cached object transitions and publishes immutable rows. Each
+row holds the destination rows followed by its own state. Reverse and
+many-match DFAs never pair.
 
-Each selected state has an object row holding the row each pair of byte classes
-reaches and then the state, on every platform. aarch64 once held the rows in one
-flat table of byte offsets instead. It bought only rebar's Sherlock
-`word-ending-n` rows on Graviton, which take 1.08 to 1.12 times as long on
-object rows, while the other 35 paired rows read 0.97 to 1.03, so it was
-removed, and both platforms now use object rows.
+Charge headers and eight-byte references to the state budget, up to 64 KiB
+regardless of budget size. Pair the whole graph if it fits. Otherwise
+consider cached entry states first, then states with observed self-loops.
+Accept exactly two selected rows within 16 KiB. At least one pair must
+reach a selected row. Release the table if its refund funds a new state and
+any required growth. Otherwise reset on exhaustion.
 
-Object rows are charged a retained-size estimate with eight-byte references that
-includes each row's header, capped at 64 KiB. This cap and the partial cap below
-are absolute, independent of the configured memory budget: larger budgets must
-not enable cache-hostile global transition expansion. When the complete graph
-does not fit, partial pairing is limited to exactly two selected rows and 16 KiB
-of object rows. Selection considers cached forward entry states before states
-with observed self-loops. Broader and larger partial tables remain on the
-compact path to bound retained memory and avoid cache-hostile global transition
-expansion.
+- Larger partial tables cost cache space without consistent gains.
+- Flat offsets on AArch64 helped only Sherlock's `word-ending-n` rows. In 2.2
+  development on Graviton those rows took 1.08 to 1.12 times as long with the
+  simpler object rows used on all platforms.
 
-The paired loop decodes already-computed normal, dead, full-match, and match
-transitions directly. After a first-match candidate, it preserves the candidate
-while continuing through paired rows and switches to the compact loop at the
-same state and byte boundary when a row or transition is unavailable. Cache
-exhaustion and every uncomputed transition retain the compact path's reset and
-fallback behavior.
+On a missing pair, inspect the edges before advancing. A first-match
+search with no end or earliest-match constraint can decode cached normal,
+dead, full-match and match edges directly. Preserve the candidate after a
+match, [skip matching self-loops](#self-loop-exit-byte-skips-outside-counting)
+and leave the exceptional byte for the decoder. When pairing cannot
+continue, resume the compact loop at the same state and byte boundary,
+with its usual reset and fallback rules.
 
-After a match transition enters a matching self-loop, the continuation reads
-the authoritative primitive transition row directly until a byte changes the
-state or stops matching: it steps the first 32 bytes, then may finish the run
-with a [vector scan for the state's exit bytes](#self-loop-exit-byte-skips-outside-counting).
-It records the match boundary the consumed bytes imply and leaves the first
-exceptional byte to the existing paired decoder. This avoids repeatedly
-decoding a deliberately missing paired transition without adding another
-transition representation.
+**Short matches.** Entry and terminal work can outweigh the saving. Reject
+pairing after 16 paired first matches ending fewer than 16 bytes from their
+search starts. A paired first match ending 16 or more bytes from its search
+start clears the streak.
+Other outcomes leave it alone. Keep the triggering result. The next paired
+or pointer request releases the charge under the lock and disables pairing
+until reset.
 
-The reverse search and the inner literal search's anchored confirmation scan a
-matching self-loop the same way, since their object rows hold no match
-transitions either. A reverse search probes for one after a match transition
-only when its program has a repetition loop or can match empty. A program
-without a loop that cannot match empty, such as one built only from counted
-repetitions like the reversed `\s[a-zA-Z]{0,12}` of `\s[a-zA-Z]{0,12}ing\s`,
-has none to find. Probing it after each match transition cost
-`ing-suffix-limited-space` about 2.7%, measured on the exploration build.
-
-Some eligible expressions produce repeated matches before pairing can amortize
-its entry and terminal handling. After 16 paired matches that end fewer than
-16 bytes from where their search started, with no paired match ending 16 or
-more bytes from its start between them, the DFA rejects the paired table. The
-search that observes the threshold keeps its result; the next search that
-requests paired transitions or a pointer table releases the paired table's
-complete memory charge under the existing exclusive cache protocol, and paired
-transitions stay disabled until the next cache reset. The observation counter
-is a best-effort performance hint shared by concurrent readers; races may
-change when rejection occurs but cannot change matching behavior. A DFA count
-keeps its own copy for the whole count: it reads the counter when it starts,
-counts its own searches, rejects the paired table the moment its copy reaches
-the threshold, and stores its copy back once when it ends. A count whose
-searches alternate short and long would otherwise store to the shared counter
-at nearly every match, and concurrent counts of one pattern would trade its
-cache line; one thread alone sees the same counts and the same rejection
-either way. A cache reset clears the rejection and the counter, a count's copy
-included, and enables paired transitions for the new cache generation only
-when the DFA holds no pointer table, has none withheld, and has not given one
-back.
+The streak is a racy hint. A count reads it once, rejects immediately at
+the threshold and writes a change back once at exit to avoid cache-line
+traffic on alternating lengths. After a reset it discards the old streak
+and reloads on the next paired match. Reset clears rejection and enables
+pairing only without a held, withheld or permanently released pointer table.
 
 ### DFA Row Index Without A Divide
 
-A DFA finds a state's row from its offset with a shift and a multiply. Each DFA
-precomputes the shift of the row width's power-of-two factor and the inverse of
-its odd part, which is exact because every state offset is a multiple of the row
-width. The signed divide this replaces ran on every byte of a dense match on
-object rows, where each match transition takes the sidecar step: `.*`
-count-spans took about 634k such steps per operation.
+Decided (Dain, 2026-11-06): keep the shift and multiply. An untagged state
+offset is a multiple of the row width. Shift out the width's power of two,
+then multiply by the inverse of its odd part modulo 2^32. Precompute both
+constants per DFA. This applies Granlund and Montgomery's exact division
+to the premultiplied offsets used by regex-automata alongside RE2-style
+object rows.
 
-The change trades an object-row gain for a small pointer-table cost. The
-original comparison predates the heap pointer table, so safe memory mode,
-without `--enable-native-access`, measured object rows, and native mode measured
-the native pointer table. On AWS r9g and r8i with JDK 25, against main:
+A dense match such as `.*` can need an integer transition on every byte
+of an object-row search. In 2.1 development on r8i with JDK 25, the build
+without the signed divide sped up `everything-greedy` count-spans on
+object rows by 20%.
 
-- Safe mode is faster: everything-greedy count-spans by 10–11% on r9g and 20% on
-  r8i, and any-one count by 2–3% on r9g and 7–8% on r8i.
-- Native mode is 4–6% slower on six rows: Rust twain-insensitive (1.049) and
-  Rust the-lower (1.038) on r9g, and Java quotes (1.038), RE2 quotes (1.041),
-  Rust quotes (1.062) and Rust capitals (1.037) on r8i. Measured on the same
-  rows, the divide removal alone accounts for 1.023–1.053, and the inner literal
-  pair registration alone stayed within 0.977–1.016.
-- No added work explains those costs. With a pointer table the row index runs
-  only at DFA entry and match restarts, under 16k times per operation, and no
-  changed method crosses an inline limit. The only differences between the
-  builds are layout: the DFA instance grows 8 bytes, which shifts field offsets,
-  and one cold-call stub grows from 192 to 256 bytes. Rust the-lower moves the
-  other way on r8i (0.932).
-
-The trade-off is decided: the divide removal is kept (Dain, 2026-11-06).
+Native pointer searches slowed on Rust `twain-insensitive` and `the-lower`
+on r9g, and on Java, RE2 and Rust `quotes` and Rust `capitals` on r8i. Rust
+`the-lower` improved on r8i. With a pointer table, indexing runs only at entry
+and match restarts. Neither extra work nor an inline-limit change explains the
+losses. Field and cold-call layout changed, but the cause is uncertain.
 
 ### Bounded DFA Pointer Transition Table
 
-Eligible one-byte DFA searches, forward and longest-match reverse, may use a
-private table of 64-bit pointer transition entries after the existing
-paired-table selection does not produce a usable route. With native access the
-table is native memory whose entries are the absolute addresses of rows;
-without it the table is a Java `long[]` whose entries are the byte offsets of
-rows in the array. Neither form executes native code, loads a JNI library,
-creates a file, or exposes a pointer through the public API. Long searches
-request it immediately when pairing is unavailable. Short searches request it
-after 16 repeated calls, so one isolated short search does not prevent the
-same DFA instance from later selecting a paired table. The observation count
-is only a performance hint; races can change promotion timing but not matching
-behavior. A requested table is allocated when the exclusive search that
-requests it ends. The first allocation waits once while the DFA could still
-build paired rows and has computed no transition, so a search that ends before
-computing one, such as a word boundary at a byte-order mark, does not decide
-between paired rows and the table. Waiting only once keeps a DFA that never
-computes a transition from retrying every search exclusively. A finite-budget
-DFA initially allocates a small row-rounded table and geometrically enlarges it
-as the graph grows. Each allocation is limited so that the remaining budget can
-still hold the minimum Java state behind every additional pointer row and the
-state tables' next growth when that growth funds more rows. State tables that
-start smaller than one row per instruction have not yet paid for growing toward
-it, so the sizing reserves the tables' next growth. That growth is sized by the
-rule for state tables in [Memory Budgets And DFA
-Caching](#memory-budgets-and-dfa-caching), from the budget left beside the
-pointer rows in use, with a pointer row for each new row, and is at most one row
-per instruction, so the reserve covers the growth that will happen rather than a
-doubling the budget could not fill. The sizing reserves it only when the grown
-tables' rows would hold more states beside the table than the current ones,
-counting the minimum state behind each pointer row, and each pointer-table
-growth computes the reserve again. Each allocation at most doubles the table, so
-reserving a farther growth would change no table: once the next growth's rows
-are not all funded, a larger reserve funds fewer. Reserving the whole growth to
-one row per instruction left memory that a smaller budget could not use idle at
-every reset: 1.6 of 7.9 MB of state budget for one Trino URL pattern at 24 MiB.
-Without the reservation, a pointer table sized while the state tables are small
-would take the budget their growth needs, and a budget that holds the whole
-graph could reset on every pass or withhold the pointer table. The integer and
-object transition tables remain authoritative, and every zero entry delegates to
-the unchanged object continuation.
+A private 64-bit table lets a one-byte step follow the next row and record
+a match without leaving the loop. It combines RE2's pointer rows and
+sentinels, Hyperscan's McClellan flags and regex-automata's tagged row
+offsets. The Java integer and object tables remain authoritative.
 
-One process-wide choice, fixed when the DFA class initializes, selects the
-form: native memory when the containing module has native access enabled, the
-Java heap otherwise. A DFA never mixes forms, so each pointer loop reads one
-kind of segment in a process, and a failed native allocation falls back to
-object rows, never to a heap table. The restricted everything segment that
-native entries are read through is initialized only with native access;
-otherwise no native allocation, warning, or initialization failure occurs. A
-heap table is read through its array's heap segment, whose base address is
-zero, so the same loops and tags serve both forms; offset zero is a reserved
-row before the first state, so zero still means uncomputed. A heap segment
-access checks its bounds, so a wrong entry would throw rather than read outside
-the array. A native table's automatic arena is reachable through each raw
-traversal, and a heap table's array through the root that holds it.
-Allocation, backfill, incremental writes, publication, and reset use the
-existing exclusive DFA cache mutation protocol.
+**Selection.** Eligible forward searches with no usable paired route and
+reverse longest-match searches can request the table. Reverse use requires
+a non-matching start, no byte limit, no required end match and no request for
+the earliest match. Many-match and explicitly unlimited DFAs never allocate one.
 
-The current allocation is charged to the `DfaInstance` budget: a native table
-its bytes, a heap table the real size of its array, header included, and of its
-class offsets array, described below. Growth copies and rebases the table into
-a new one and publishes it with a new cache generation, as [Shared DFA
-Concurrency](#shared-dfa-concurrency) describes; a reader still using the old
-generation keeps the superseded table reachable until it returns. A reset
-publishes an empty table of the same size and keeps its charge, unless the
-table was given back, as below, or the cap below or a failed allocation
-withholds it. A superseded heap table is ordinary garbage, like the superseded
-Java tables, and is neither counted nor capped. The DFA counts each superseded
-native segment's bytes until the collector finds it unreachable; the JDK frees
-the segment later, on its common cleaner. The count is released when the cap
-check next runs, so it may briefly over-count. A growth at most doubles the
-segment, and the budget can clamp it to less; a reset adds a whole segment; so
-without a cap, superseded segments could accumulate without bound within one
-collection cycle. A reset or growth therefore allocates a new native segment
-only while the counted superseded segments, including the one it replaces,
-total at most twice the new one. This cap, not the growth factor, keeps a DFA's
-counted native memory, live and superseded, within three times its newest
-segment, which its allowance bounds; the native memory actually held exceeds
-that only by segments the common cleaner has not yet freed. A growth allocates
-its table after its Java arrays and state, and a reset after its Java tables,
-so only small objects follow the table. If allocating one of those objects
-throws `OutOfMemoryError`, the new table is abandoned uncounted; the collection
-that precedes that error makes any earlier abandoned segment collectable.
+An eligible search of at least 256 bytes can request it immediately.
+Short searches promote on the 16th eligible call unless pairing has been
+requested. This racy hint leaves pairing a chance after an isolated short
+search. At exclusive search exit, try requested paired rows first. If
+pairing is still possible but no transition was computed, defer the first
+allocation once. A first-byte quit then cannot settle the choice, and
+repeated quits cannot force endless exclusive retries.
 
-When a new table cannot be allocated, because superseded native segments fill
-the cap or the allocation fails, the tables are published without the pointer
-table, any charge it held is returned, and searches use object rows. This
-applies to a reset, a growth, and the table's first allocation, in both forms.
-The table stays requested (it is not given up as it is for a DFA that cannot
-hold it), a warm cache may stay on object rows until its next exclusive search
-or reset, and paired transitions stay disabled, because the condition is
-transient. After a cap withhold, a later exclusive search allocates the table
-again, sized for the current graph, once collection brings the superseded
-segments under the cap. After a failed allocation, none is attempted again until
-the next reset, so a memory shortage costs at most one failed allocation, and
-the JDK's forced collection and retries, per reset. Failure to fund the next
-geometric expansion from the budget remains ordinary DFA budget exhaustion,
-which the budget rule below weighs before the existing reset and
-matcher-fallback policy applies. Apart from a withheld table, once an instance
-selects this pointer table, it does not switch to object rows as the DFA grows;
-it can only give the table back, below.
+**Representation and safety.** Decided (Dain, 2026-11-06): use tagged
+heap offsets without native access. The containing module's native access
+at class initialization selects one form for the JVM. Neither runs native
+code, uses JNI, creates files or exposes addresses through the API.
 
-A state the budget cannot hold weighs the table, whether the state tables or
-the pointer table would have to grow for it or the state alone does not fit.
-This budget rule compares the bytes of the pointer rows in use, reserved row
-zero included, with a quarter of the generation's retained Java state memory,
-which leaves out the pointer and paired-row charges. When the
-rows reach that cutoff and the table's refunded charge can hold the state, the
-DFA gives the table back instead of resetting: it publishes the tables without
-the table, as a withheld growth does, refunds its charge, keeps every state,
-and adds the state on object rows. A withheld table has no charge left to
-refund, and a held one's refund may not hold the state; then the DFA resets and
-records that the rule held. If the next state the budget cannot hold comes
-before any other reset and meets the same case, the DFA gives the table back
-and the next reset drops it; any other reset invalidates the record. Below the
-cutoff, the budget is exhausted as before and the DFA resets with its table.
-The table stays given back, as for a search that resets too often, below.
+- With access, allocate in `Arena.ofAuto()`. Absolute addresses avoid a
+  base add. Only this mode initializes the restricted address-space segment.
+  Keep the table reachable through each raw traversal with a reachability
+  fence. JDK 25 C2 on AArch64 retains a dependent address operation and a
+  range comparison that x86 eliminates.
+- Otherwise, use byte offsets into a movable `long[]` through its zero-based
+  heap segment. Access checks bounds and adds the base. Precompute the
+  class byte offset for each byte in a per-DFA `long[]` to keep scaling off
+  the dependency chain. Native loops scale the class as they go.
+- Reserve row zero. Zero means uncomputed. Eight-byte alignment leaves low
+  bits for match, dead and full-match tags at no extra charge. Writers
+  zero, backfill and publish under the mutation lock and fill empty entries
+  once. Normal edges stay aligned within the same table. Check the starting
+  row and the exit state against the captured generation. Missing or
+  out-of-capacity transitions resume on that generation's Java rows.
+- Java permits a plain `long` to tear. Both forms and the self-loop slots
+  rely on 64-bit HotSpot reading and writing an aligned long in one access.
+  A reader therefore sees zero or the final value. Plain heap access lets
+  C2 hoist segment checks except for a predicted bounds comparison.
 
-State tables grow only by rows the budget can fill, as [Memory Budgets And DFA
-Caching](#memory-budgets-and-dfa-caching) describes. At the funding edge, where
-a new state needs a growth or a charge the budget cannot hold, that sizing comes
-first and the budget rule second:
+**Allocation.** Charge native bytes or both heap arrays including headers.
+Size the first table for at least the current rows and at most twice as many.
+Grow at most twofold, copying and rebasing into a fresh table. Each sizing
+leaves room for a minimum Java state per extra row. Below one row per
+instruction, also reserve the [next funded growth](#memory-budgets-and-dfa-caching)
+of the Java tables, pricing a pointer row per new row. Reserve it only
+when this increases how many states fit beside the pointer table. Recheck
+on each growth. The doubling limit makes a farther reservation unnecessary.
 
-- A DFA that holds the table sizes a growth with a pointer row for each new row
-  past the table's rows. When the budget funds at least the floor, the tables
-  grow and the table stays: Trino's URL search at 24 MiB grows from 4,096 to
-  4,836 rows, row zero included, for its 4,186 states, and RE2's URL search at
-  16 MiB from 4,096 to 4,342 rows for its 4,175, where both used to give the
-  table back.
-- A growth the budget does not fund is a state the budget cannot hold, so the
-  rule weighs the table as for any other. When it gives the table back, the
-  growth is sized again from the budget with the refund, on object rows, and the
-  state takes it without a reset: Trino's URL search at 16 MiB fills 3,073 rows
-  beside the table, gives it back, grows to 5,495 rows, and holds all 4,186
-  states, where it used to reset once per count.
-- When the rule keeps the table or has none to give back, or the refund does not
-  fund the floor either, the DFA resets; where the rows reach the cutoff, the
-  rule records the reset as above. Paired rows, which exclude the table, use the
-  same refund-and-resize test: the growth is sized again with their refund, and
-  the DFA releases them when that refund holds the state, or resets.
+Reset normally replaces the table at the same size and charge. Old readers
+retain their generation. Old heap tables are uncapped garbage. To bound
+accumulation between collections, allocate native memory only if counted
+superseded segments, including the one being replaced, total at most twice
+the new allocation. This bounds counted memory to three times the newest
+segment. The next cap check subtracts segments found unreachable, possibly
+overcounting until then. Actual freeing can lag as
+[Shared DFA Concurrency](#shared-dfa-concurrency) explains.
 
-The rule reads only the graph, the rows in use and the generation's Java
-states, and weighs a table the cap or a failed allocation withholds as one
-held, so the heap and native forms make the same decision for the same graph.
-They need not reach the same graphs, below. A DFA that only requested a table,
-such as one on paired rows, has none to weigh and keeps pairing. Every reset
-the budget forces follows a state it cannot hold, so no rule weighs the table
-at the reset itself. A DFA whose state tables already hold the most states its
-budget can address resets without weighing the table, since giving the table
-back would make no room for another state.
+Growth allocates Java arrays and state first. Reset also builds its Java
+tables first. Only small objects follow the segment. If one throws
+`OutOfMemoryError`, the abandoned segment is uncounted. The collection
+preceding that error makes an earlier abandoned segment eligible for
+reclamation.
 
-The trade is plain: a pattern whose input shifts once, to states the generation
-cannot hold beside its table, now runs on object rows for good where it used to
-pay one reset and keep the table, unless the refund cannot hold the state, when
-it still does, and a pattern that thrashes resets less. Counter runs with tables
-that doubled, which count resets and states and time nothing, showed both.
-Trino's URL search over its benchmark text at 24 MiB, a program of 9,515
-instructions whose generation holds about 4,100 states beside the table but all
-4,186 it needs on object rows, reset 12 times in 9 counts with a heap table and
-once or twice with a native one, when the cap happened to withhold the table;
-with the rule, both forms gave the table back at state 4,096 and never reset. At
-16 MiB both reset 9 times, where they had reset 44 and 13 times. Funded growth
-changed both results: the search now keeps the table at 24 MiB, and at 16 MiB
-gives it back and holds every state. uap-core, the user-agent patterns shared by
-the ua-parser projects, has a crawler rule that no longer resets at 16 MiB over
-its user-agent tests.
+**Withholding.** A first request that cannot fit the graph makes the table
+unavailable. A native cap refusal or a failed heap or native allocation at
+setup, growth or reset instead withholds it. Refund any charge, publish
+without it and use object rows. Keep the request and disable pairing. Never switch from
+native to heap on failure.
 
-Object rows also pay for the state tables' growth, so what giving the table back
-gains depends on where the growth falls. These counter runs had tables that
-doubled. On either side of the cutoff, object rows from the start held 32-44%
-more states per generation than the table did. A DFA whose rows cost less keeps
-the table, though object rows would hold more of its states. Where the rows cost
-up to about an eighth of its Java states, as over a few byte classes, object
-rows held 8-14% more states per generation. From about a sixth to a quarter,
-they held 11% to 40% more, the most on word lists over alphabets of 12 to 14
-byte classes, and no lower cutoff parts the small gains from the large: a latin1
-pattern whose rows cost 22% of its Java states gained 11%, while a word list
-whose rows cost the same gained 40%.
+- After a cap refusal, an exclusive search can retry once collection allows
+  it. A warm cache can stay on object rows until such a search or reset.
+  If the current graph leaves too little budget, wait for a reset.
+- After an allocation failure, wait for the next reset to avoid repeated
+  forced collections and retries during a memory shortage.
 
-A table the budget rule keeps still leaves room for fewer states per reset than
-object rows, and whether a reset keeps or withholds a native table depends on
-whether a collection has already found the superseded segments, so the same
-search could reset often enough to fall back with the table and keep going
-without it. Two rules give up for resetting too often: a search whose reset
-follows the previous one too closely, and a count that resets twice during a
-rejected byte scan. While the DFA holds the table or has it withheld, either
-rule gives the table back instead and the search or count goes on. The next
-reset publishes tables without it, and the count's two resets are counted after
-that reset. A search whose state the budget rule has just given the table back
-for, with the reset that drops it still to come, goes on as well, as it would
-had it given the table back itself. So the table's charge never causes a
-fallback by itself: a DFA gives up for resetting too often only by counting
-resets that ran on object rows. The first rule bounds each search, and a find
-that gives up falls back for that search only, as upstream RE2 does. The second
-counts resets over the count's attempt, which runs a search for each match, so
-a count that gives up has paid the resets its searches made before it gave up,
-and no fixed number of resets per public count is promised. [Count Fallback
-After Repeated Bails](#count-fallback-after-repeated-bails) describes how a
-count that gives up falls back.
+**Permanent release.** Object rows fit more states. Before resetting when a
+state (along with any required state-table or pointer-table growth) does not
+fit, recall any memory lent to the reverse many-match DFA and then weigh the
+pointer table. At the transition capacity limit, reset directly because a
+refund cannot add a row. Paired rows use their own refund rule. A mere pointer
+request has no table to release.
 
-A search or count that gives the table back records the release on the instance
-under the cache mutation lock and changes no published generation or table, nor
-does the budget rule when the next reset drops the table. When the table's
-refund holds the state, the budget rule publishes tables without the table at
-once, with that state, as a withheld growth does. A search reads the table only
-through the generation it captured, checks that generation's table before any
-flag, and leaves the table for object rows of the same generation, so a reader
-still on an older generation keeps using that generation's table, and a stale
-flag costs at most one exclusive retry. A count counts its two resets from the
-start of its current attempt or, once the table is given back, from where the
-table is gone: the reset that drops it, or the tables the budget published
-without it; a retry for any other reason starts a new attempt, as before. A
-count that does not hold the lock cannot reset or give the table back, so the
-resets it sees are other searches'. When two of them come, a count on a DFA
-that has held the table and not given it back, or gave it back after the count
-judged those resets and before two resets followed once it was gone, hands the
-decision to the lock, keeping the matches it counted and its start: under the
-lock it judges the same resets, gives the table back if it still holds it, and
-searches again from the match where it stopped. A count without the lock on a
-DFA that never held the table, or gave it back before those resets, gives up as
-before.
+1. Compare the bytes of pointer rows in use, including row zero, with a
+   quarter of the generation's retained Java state memory, excluding pointer
+   and paired charges. Treat a withheld table as held. Below the cutoff,
+   reset normally.
+2. At or above it, size growth again on object rows with the refund. If
+   the state and minimum growth fit, publish without the table immediately,
+   refund it, keep every state and add the new one.
+3. Otherwise, including when a withheld table has no refund, record the
+   upcoming reset and reset the DFA. If the same failure recurs before any
+   further reset, release the table. The reset that follows drops it.
 
-The table stays given back for the instance's life, which is the compiled
-pattern's: each program has one DFA instance per match kind, shared by every
-matcher and thread that uses the pattern. Later searches on that DFA run on
-object rows with paired transitions disabled, including searches the table
-would have made faster, and the table stays given back even when the search
-that gave it back falls back anyway, or when the input of a DFA whose budget
-gave it back shifts back to states that would have fit beside it. That later
-slowdown is accepted in place of abandoning the DFA search now.
+A search about to give up for slow resets, or a count observing two resets
+when its byte scan was rejected, first releases a held or withheld table
+under the lock and continues. It also continues if release is pending.
+This leaves the published generation intact until the next reset. Readers
+check their own table before flags, so a stale flag costs at most an
+exclusive retry. Only resets on object rows after release count toward
+giving up. A find gives up for that search alone.
 
-For a table the budget rule keeps, where those object-row resets begin still
-follows the history before the release. A heap table is never capped, so unless
-a heap allocation fails, that history, and the release, are the same every run.
-With a native table that history depends on collection timing: the cap can
-withhold the table at one reset and keep it at the next, so the release, and
-the resets after it, land at different input positions. A search or count
-right at a threshold can therefore fall back in one run and not in another.
-Results are identical either way. The `([a-q][^u-z]{23}x)` sequence at a 16 MiB
-budget, whose rows cost about a fifth of its Java states, is the known example:
-whether the collector has run decides whether the count's next two-reset check
-finds more or less than the byte scan's 64 KiB minimum remaining, so that count
-gives up and counts on the position automaton and BitState in one run and keeps
-the DFA in the other. Below the budget rule's cutoff, the reset counts
-themselves can still differ between the forms as they did before the rule: a
-heap DFA can reset on every search while it holds the table, while a native one
-whose table the cap withholds holds more states on object rows and stops
-resetting. A 4,928-instruction pattern at 2,320 KiB reset 24 times in 24
-searches with a heap table and twice with a native one. Above the cutoff, the
-budget rule promises only the same decision for the same graph. Collection
-history, and the heap table's header, which moves where the budget runs out,
-can still lead the forms to different graphs and so to give the table back at
-different states, or one form not at all; most such differences fall below the
-cutoff. A generation whose table the cap withholds holds more states on object
-rows until collection lets an exclusive search allocate the table again, so a
-native DFA can run out of budget later than a heap one. Removing that would
-change the superseded cap that copy-on-reset's native memory bound rests on.
+A count measures from its current attempt or the point the table is gone,
+whichever is later. A reader can see other searches' resets. If the table is
+still held or withheld, or a racing release leaves fewer than two resets since
+removal, retry under the lock. Judge the same resets there, keep earlier
+matches and retry the interrupted match. Otherwise
+[bail](#count-fallback-after-repeated-bails). Other retries start a new
+attempt. There is no fixed reset bound per public count.
 
-Explicitly unlimited DFAs remain object-based because they have no finite
-allocation budget. Paired transitions remain disabled across later
-resets because pairing was evaluated first.
+**Costs.** Release lasts for the compiled pattern's life. Each program shares
+one DFA instance per match kind across matchers, threads and resets. Pairing
+stays disabled. One change of input can permanently slow
+later searches even if the graph fits again or the triggering search
+falls back anyway. Below the cutoff, keeping the table can cost states
+and repeated resets, especially on word lists with 12 to 14 byte classes.
 
-Every table row and entry is eight-byte aligned. Computed match, dead, and
-full-match transitions use the otherwise-zero low bits of a row's address or
-offset as tags; zero continues to mean uncomputed. This lets the pointer loop
-preserve a match boundary and finish computed terminal edges without converting
-the entry back to an integer row or entering the generic continuation. Normal
-entries remain aligned, and uncomputed or out-of-capacity entries still
-delegate to the authoritative Java transition table. The tags add no
-allocation or memory-budget charge and are written and backfilled under the
-same cache mutation protocol as normal pointer entries.
+Heap and native tables apply the same cutoff to the same graph. Heap headers
+and native collection timing can move exhaustion to different graphs and
+change whether release happens. A heap table can reset on every search
+while a withheld native table leaves enough room to stop resetting, as for
+a 4,928-instruction pattern at 2,320 KiB. Native runs can also differ
+from one another.
+For `([a-q][^u-z]{23}x)` at 16 MiB, the two-reset check can fall on either
+side of the byte scan's 64 KiB threshold, leaving the DFA counting or
+sending it to the position automaton and BitState. Results agree.
 
-Entries of both forms are read and written with plain access. Java lets a plain
-`long` access tear, but each entry is written once, from zero to its final
-value, every entry is eight-byte aligned, and 64-bit HotSpot reads and writes
-an aligned `long` in one access, on the heap as in native memory; the table
-relies on that. Opaque access would rule out tearing by specification, but with
-JDK 25 C2 on AArch64 it kept the heap segment's field loads, liveness checks,
-and alignment check inside the per-byte loop, about eight extra loads per byte.
-With plain access C2 hoists them, and the bounds check is one predicted compare
-off the load chain.
+In 2.1 development on r8i with JDK 25, safe-mode `everything-greedy` took
+0.33 times the object-row time. On r9g and r8i, heap tables trailed native
+tables most on `tom-sawyer-huckle-fin-prefix-short`. RE2 IPv4
+`reusedContains` slowed in safe mode on r8i for unknown reasons. It already
+lost to C++ RE2 there.
 
-The JDK 25 C2/AArch64 native loop emits an extra dependent address operation
-and retains an everything-segment range comparison that x86 C2 eliminates. The
-native table remains the form when native access is available, because native
-memory can hold absolute addresses, which put no base add on the per-byte
-chain. The final report must characterize this architecture-specific difference
-explicitly.
+**Rejected alternatives**
 
-Without native access the DFA previously ran on object rows only. Each byte
-loaded a compressed reference, decoded it, and checked the array's type, and
-every match byte left the loop for the generic continuation. Flat tables had
-lost to object rows before 1.0. A flat `int[]` table indexed by state and
-class, and later a generic flat `int[]` path, were about 20–30% slower on the
-Hard and Parens rows; pre-scaled byte offsets read through a var handle were
-10–14% slower; and on AWS Intel and Graviton hosts, exact-stride `int[]` rows,
-power-of-two state numbers, pre-shifted indexes, and 32- and 64-bit relative
-offsets in native memory or direct buffers were neutral to slower. Each put a
-row-index multiply, sign extension, or base add on the per-byte dependency
-chain, while an object row's loaded reference is already the next row. Only
-absolute addresses beat object rows: the native table ran at 0.71–0.78 times
-object-row time on both hosts, while pre-scaled byte offsets in native memory
-took 1.196 times as long as absolute addresses, which is why native entries are
-addresses. After 1.0, walking the `int[]` transitions directly in three loops
-was rejected because one row took 1.27 times as long on both platforms. The heap
-table is the one form not measured then. Its entries are offsets because heap
-arrays move and have no stable address, so it still adds a base. Widening and
-scaling each byte's class, which JDK 25 C2 on AArch64 folds into one extended
-add, would put that add on the step's chain of dependent loads, so the heap
-loops instead read each byte's class already multiplied by the entry size from a
-per-DFA `long[]` and add it to the row address. Only safe mode reads these
-offsets: native tables keep the scaled class, because pre-scaled offsets
-produced worse native-mode code on x86. The heap table's tags keep match bytes
-in the loop, where object rows leave it. The Hard and Parens rows barely
-exercised match bytes.
-
-Decided (Dain, 2026-11-06): without native access, the DFA uses the same
-tagged pointer table on the Java heap, reversing the earlier decision that kept
-the table native-only. The AWS r9g and r8i comparison against object rows, in
-both memory modes, passed the project's performance gate with the one accepted
-loss below.
-
-A/B result (AWS r9g and r8i, JDK 25, two hosts per platform and two rounds, JMH
-average time; each figure is the time with this change divided by the time
-without it, given as r9g / r8i): in safe mode, against object rows, the heap
-table ran at 0.32 / 0.33 on `everything-greedy`, 0.65 / 0.74–0.75 on `any-one`,
-0.74–0.75 / 0.77–0.78 on `03-date`, 0.81 / 0.91 on RE2 email `reusedContains`,
-0.86 / 1.00 on `tom-sawyer-huckle-fin-prefix-short`, and 0.95–0.96 / 0.96–1.00
-on `word-ending-n`. In native mode every row stayed within 0.97–1.01, except
-Trino and Java `word-ending-n` on r9g at 0.82, the gain from the first
-allocation's wait described above. The heap table took 0.99–1.15 / 0.99–1.40
-times as long as the native table, the most on
-`tom-sawyer-huckle-fin-prefix-short`. One row lost: RE2 ipv4 `reusedContains`
-ran at 0.99 / 1.07 in safe mode, about 2 ns more per call on r8i on all four
-host-rounds. Its cause was not found: the first allocation's wait alone leaves
-the row unchanged, and an earlier build of the same table ran 0.995 there. It is
-accepted as a marginal cost on a row that already lost to RE2 C++ on r8i in safe
-mode, so it changes no comparison. An earlier run of the same table, before the
-wait was added, projected each row's 2.0 comparator ratio through its measured
-change: of 328 row, platform and mode pairs, none went from winning to losing,
-and 34, across 28 rows and all in safe mode, went from losing to winning.
+- Reserving full Java growth stranded memory on Trino URL searches.
+- Reserving nothing can force repeated resets or loss of the pointer table.
+- A lower cutoff mixes small Latin-1 gains with large word-list gains.
+- Opaque access kept heap field loads and checks in the AArch64 loop.
+- Pre-scaled native class offsets worsened x86 code.
+- Flat and generic `int[]` tables slowed Hard and Parens.
+- Direct `int[]` traversal in three loops slowed a row on both platforms.
+- Pre-scaled byte offsets read through a `VarHandle` also slowed Hard and
+  Parens.
+- Exact strides, power-of-two states and pre-shifted indexes did not help.
+- Relative 32- or 64-bit native and direct-buffer offsets add work.
 
 ### Count Self-Loop Exit-Byte Scan
 
-Fused DFA counting may skip the interior of a self-loop state with a Vector
-byte-set scan instead of stepping the DFA one byte at a time. A state
-qualifies when every byte either returns to the same state, carrying the match
-bit when the state matches, or belongs to a small exit set: at most three
-bytes, optionally combined with every byte from 0x80 through 0xFF. A loop that
-leaves on more bytes, such as `[A-Z]*` or ASCII `\w*`, qualifies instead when
-the bytes that stay form one to four ranges of at most 128 bytes each, and the
-scan finds the first byte outside them. Either form is computed from the
-complete 256-byte transition row under the existing exclusive cache mutation
-protocol and cached with the state. The scan resumes DFA stepping at the first
-exit byte, so every byte that can change the state or its match status is still
-processed by the DFA in input order. A loop in the stay form whose next two
-bytes do not both stay is stepped past rather than scanned: such loops include
-the unanchored start state of a UTF-8 `.*` pattern, which stays only on newlines
-and invalid bytes, and would otherwise start each search over lines with a
-one-byte scan. In a matching loop, the scan records the match boundary implied
-by the skipped bytes. Trino `regexp_count` with `.*(x|y).*` over long lines is
-the motivating shape: on r9g, counting over 32 KiB of filler fell from 25.8 us
-to 3.6 us per call (0.79 to 0.11 ns per byte) against 21.3 us for Joni, and over
-1 KiB from 911 ns to 148 ns against 699 ns for Joni; r8g and r8i moved by the
-same or larger factors, and no other benchmark changed outside noise.
+A fused forward count needs only match ends. Before requesting paired rows,
+it can use the Vector API to skip bytes that leave both the state and its
+match bit unchanged. Require a non-matching start, no required end match and
+at least 64 bytes remaining. Four 16-byte vectors can pay for setup even on shrinking
+searches too short for pairing. Keep this code separate
+from the group-zero cursor, where extra result handling slows short repeated
+boundary operations.
 
-The stay form targets counts such as rebar's `curated/14-quadratic`, which
-iterates `.*[^A-Z]|[A-Z]` over capitals: each search records one match and then
-follows `.*[^A-Z]` through the rest of the run, so stepping it was quadratic in
-the run. On Temurin 25.0.4+7, its 10x row fell from 785 us to 51.6 us on r9g
-and from 642 us to 50.8 us on r8i. Holding either form widens each state's
-cached slot from 32 to 64 bits, about 4 bytes per state or about 2% of state
-memory; the cost is accepted. A 16-byte look-ahead at each run before scanning
-it, meant to keep short runs off the scan, was tried and rejected: it gave up 7%
-to 23% of the quadratic wins.
+The scan adapts regex-automata's exit-byte acceleration and Hyperscan's
+McClellan escape classes. Under the cache lock, classify all 256 bytes. Quit
+bytes and transitions that need surrounding text stay uncomputed and count as
+exits. Cache the result or rejection in a 64-bit slot per state, twice the
+space of a 32-bit slot, to accommodate either form.
 
-This count route is limited to the count variant of the forward search.
-Counting needs only each match end, and that variant is already kept separate
-from the group-zero cursor because extra result handling in the cursor's
-generated code measurably regresses short repeated boundary operations. The
-route runs only for searches of at least 64 bytes: four 16-byte vectors,
-including the bytes stepped to reach the loop, pay for its few transitions and
-one scan. The gate sits below the 256 bytes that paired transitions still
-require, so the route also scans searches with 64 to 255 bytes remaining, such
-as the final shrinking searches of `.*[^A-Z]|[A-Z]` over a run of capitals. The
-route runs before the paired-transition request so a qualifying search does not
-build a paired table it will not use. Shorter searches cannot amortize this
-route's exit-set construction and Vector setup; the skips in
-[Self-Loop Exit-Byte Skips Outside Counting](#self-loop-exit-byte-skips-outside-counting)
-use their own thresholds for the reasons given there. Unanchored-end,
-non-matching start states and an available Vector API are also required; every
-other search keeps its existing route.
+- Prefer one to three exit bytes, or every byte from 0x80 through 0xFF plus
+  up to three ASCII exits. UTF-8 dot loops leave on every high byte.
+  `findHighBitOr` handles that case, including Trino `.*(x|y).*` on long lines.
+- Otherwise accept one to four ranges of staying bytes, each at most 128
+  bytes, as for `[A-Z]*` or ASCII `\w*`. Scan only if the next two bytes
+  stay. Stepping costs less on shorter runs, common at the UTF-8 `.*` start
+  state and inside multibyte characters.
 
-In UTF-8, a dot loop leaves its state on every byte from 0x80 through 0xFF
-because each multibyte character passes through intermediate states. A
-dedicated high-bit flag marks these loops, and `findHighBitOr` finds the first
-byte with its high bit set or equal to one of the low exit bytes. The UTF-8
-start state is not the loop itself, so the route first walks up to five
-ordinary DFA steps to reach a qualifying state. After each exit byte it walks
-up to five steps to return to one. Five steps cover a four-byte character in a
-matching loop, which first lands in an unflagged copy of the loop state because
-match bits are delayed by one byte. When the first walk from the start state
-does not reach a qualifying state, the route does not apply and the ordinary
-search runs from the search start. When a later walk does not reach one, or
-four consecutive scans skip fewer than 16 bytes, the search continues at the
-current state, position, and match boundary, unless it re-arms its scan as
-described below; a later walk that reaches a dead or full-match state ends the
-search instead. The paired and pointer hand-offs
-need at least 256 bytes remaining, and a shorter remainder continues through
-the compact loop. An existing pointer table is used; only a productive search,
-as defined below, requests one, and an unproductive search requests paired rows
-instead. Without a pending match a productive search continues through the
-pointer loop when a pointer table exists or can be allocated, and through the
-paired loop when the DFA already holds or has requested paired rows or no
-pointer table can be allocated, such as for an unlimited DFA. With a pending
-first match it chooses the same way between the pointer loop and the paired
-after-match loop. Paired rows prevent the pointer table from being allocated.
-The scan computes every transition of the states it visits, which adds
-self-loops the text never exercised. Previously, a hand-off without a pending
-match requested paired rows, which then blocked the pointer table, and Russian
-literal alternations, whose letters all start with one of two lead bytes,
-stopped the scan after a few short skips and ran the paired or compact loop,
-about 1.35 times slower on r9g than the pointer loop the ordinary route used
-before the scan existed. A requested pointer table is allocated when the
-exclusive search that requests it ends, not during that search, which continues
-through the compact loop. The compact loop leaves its fast path on every match
-transition, and every transition out of a matching loop is one, so a matching
-dot loop over text with a multibyte character every few bytes ran the rest of
-the text byte by byte; on r9g, 32 KiB of `xaaaaaaaa` followed by repeated `éa`
-took 215 us against 58.6 us before the route. A pending longest match keeps the
-compact loop, as it does after a paired search's first match. A paired search
-reached without a pending match reports the whole search length to the
-short-paired-search hint, as every other paired search does, so a short tail
-after a long scan does not disable paired transitions. The forward search's
-object-row self-loop scan, through its `selfLoopExitByteSet` wrapper, rejects
-matching self-loops in either form and exit sets with the high-bit flag; it
-follows non-matching loops in the stay form, including those that leave on
-every high byte. The skips outside counting use both flags.
+In 2.1 development on r9g, rebar's `curated/14-quadratic` 10x row fell
+from 785 us to 51.6 us with the stay form. Over capitals, each search for
+`.*[^A-Z]|[A-Z]` records a match and revisits the remaining run.
 
-When the count route would hand off without a pending match, with at least 256
-bytes left, as the hand-offs need, and while its scans have skipped at least
-half of the bytes the search has covered, the route re-arms instead of handing
-off: it requests a stretch of 256 bytes, steps it through the transition table,
-stopping before an uncomputed, dead, full-match, or matching transition, then
-walks to the next qualifying loop and scans again. Each later re-arm of the same
-search doubles the stretch it requests, unless the scans since the previous
-re-arm skipped at least a quarter as many bytes as that re-arm requested, which
-starts it over at 256. Requiring as many bytes as it requested let the stretch
-grow on prose until the scans skipped 16% of the text instead of 86%.
-Comma-separated prose under `(.*?,){13}z` used to hand off within the first
-kilobyte, at a cluster of short fields, and step the rest of the text although
-most of its bytes sit in runs of 16 or more. Text whose exits are dense from the
-start keeps the hand-off to the faster pointer or paired loops. A sparse head at
-least as long as a dense tail keeps the search's share at half or more, so once
-a re-arm has requested a stretch of 8 KiB or more, the search also hands off
-when the scans since the position where that re-arm began skipped under half of
-the bytes covered since. That rule normally ends the doubling at 8 KiB: a
-stretch that long continues only when its scans skipped at least as many bytes
-as it stepped, which also starts the doubling over. A cap of 16 MiB only bounds
-the rare stretch the stepper cuts short. Through `Dfa.countMatches` on rebar's
-16,013,977-byte `bounded-strings-ending-z` text, judging that recent share from
-the first re-arm stopped re-arming the prose at byte 45,049, and a 4 KiB
-threshold at byte 5,779,992. Halving the skipped and covered totals at each
-re-arm instead stopped it at byte 2,899,451, and still took 65,377 tail bytes
-after a 4 MB head, and 130,924 after a 32 MB head, to hand off a dense tail. The
-8 KiB threshold keeps the prose's re-arms in UTF-8 and Latin-1 and hands dense
-tails off after 16,204 tail bytes behind 2, 4, and 32 MB heads. A dense patch
-after a sparse head stops the re-arms once the doubling reaches an 8 KiB stretch
-inside the dense patch, about 16 KiB in, in the probed cases: 8 and 12 KiB
-patches kept re-arming. The search then stays on the ordinary loops, and sparse
-text after the patch runs at the speed it had before the re-arm existed: behind
-a 4 MiB head, after a 64 KiB patch, the scans skip 458,877 fewer bytes than
-those of the gate without the recent-share hand-off. That case was measured
-only on `rearm-sparse-patch`, a synthetic row built to show it; no real corpus
-probed holds such a patch. On r8i the re-arm costs time on prose: counting
-`(.*?,){13}[a-z]` over opensubtitles `en-huge` takes 1.037 times as long as
-without it for RE2 and 1.028 for Java regular expressions, against 0.92 on r9g.
-It retires 30% fewer instructions, but the stepper and the short scans it adds
-run at a lower IPC than the pointer loop, with five times the branch misses. On
-the synthetic `long-gap` row, whose commas fall every 40 bytes, r8i takes 1.03
-to 1.04 times as long; the re-arm never steps there, and the cost is the
-per-exit bookkeeping, 3.3% more instructions in the walk after each exit.
+**Walking and resuming.** Walk up to five steps initially and after each
+exit. A four-byte character can need a fifth step because the match flag
+lags by one byte. Record the match boundary before the last skipped byte
+of a matching loop. Always leave the first exit for the DFA.
 
-Searches whose start state never reaches a qualifying loop pay the initial walk
-on every match, and searches that scan only stay-form runs shorter than 16
-bytes, such as the words and gaps of `[a-zA-Z]+ing` over prose, step the first
-bytes of each run through the loop's slower transitions. Such unproductive
-searches form a streak that cuts the route off. A search advances the streak
-when it reaches no eligible loop or scans only stay-form runs shorter than 16
-bytes; any exit-form scan or a stay run of at least 16 bytes clears it, and the
-search is productive. After eight unproductive searches in a row, the route
-stops for the rest of the count of one text: one count call, or every fallback
-call sharing the count's `CountByteScanSampling`, such as the inner literal
-count's fallback counts, which each run only a few searches. The count keeps its
-own value in that sampling between calls, so a count of another text in between,
-on another thread or interleaved with it, does not decide whether it tries the
-route. A count without a sampling starts each call at zero, so a later text that
-does reach a qualifying loop still uses the route. An unproductive search that
-hands off from the scan uses an existing pointer table but never requests one;
-it requests paired rows instead, so text of short runs keeps the route the
-ordinary search takes. A search that reaches no eligible loop falls back to the
-paired or ordinary search, which requests tables as it does without the scan. A
-search is counted once the search it hands off or falls back to returns, so a
-search that a request or that search retries is counted once.
-Within a call, as with the paired-transition hint, the counter is a best-effort
-performance hint shared by concurrent readers; races may change when the route
-engages but not the match result, because the ordinary route computes the same
-match end.
+If the first walk fails, restart normally from the search start. A later
+dead or full-match state ends the search. A later walk that finds no loop,
+or four consecutive scans skipping fewer than 16 bytes each, hands off at
+the current state, position and match boundary unless scanning can resume.
+
+For comma-separated prose such as `(.*?,){13}z`, a cluster of short fields
+can hide long runs ahead. With no pending match, at least 256 bytes left
+and at least half the bytes covered so far skipped, step a stretch of
+cached transitions and try scanning again. Stop before any uncomputed,
+dead, full-match or matching edge.
+
+- Request 256 bytes first. Double up to 16 MiB unless scans since the last
+  request skipped at least a quarter of its requested length, in which
+  case restart at 256. The cap covers stretches cut short by the stepper.
+- From an 8 KiB request on, also require half the bytes covered since that
+  request began to have been skipped. This catches dense tails hidden by
+  sparse heads. A long dense patch can also disable scans for a later
+  sparse suffix, as on synthetic `rearm-sparse-patch`.
+- A 16-byte look-ahead loses too much of the gain on quadratic counts.
+- Requiring the full requested length in skips steps too much prose.
+- Checking recent density immediately or at 4 KiB stops too early on prose.
+- Halving the totals stops early on prose and too late on dense tails.
+
+On r8i this policy slows RE2 and Java `(.*?,){13}[a-z]` on OpenSubtitles
+`en-huge` despite fewer instructions. Short scans and stepping have lower
+throughput and more branch misses than the pointer loop. On synthetic
+`long-gap`, per-exit bookkeeping alone slows counting even without stepping.
+
+**Productivity and hand-off.** A search is unproductive if it reaches no loop
+or scans only stay runs shorter than 16 bytes. Any exit-form scan or a stay
+scan skipping at least 16 bytes clears the streak. A search that reaches no
+loop still pays for the first walk, and short stay runs such as
+`[a-zA-Z]+ing` on prose pay for slower transitions. Eight consecutive unproductive searches stop the route for this
+count. Record each only after its continuation returns so retries count
+once. A new call starts at zero unless it shares
+`CountByteScanSampling` for the same text. That object carries the streak
+between calls. The working copy on the DFA can race within a call, changing
+only which loop runs. Cache reset clears the working copy.
+
+With at least 256 bytes left and either no pending match or a pending first
+match, use an existing pointer table. Only productive scans request one, and
+only if pairing is neither present nor requested and a pointer table is
+possible. The scan computes transitions the text never used. Pairing on those
+transitions can block a faster pointer loop on dense multibyte text, as
+with Russian literal alternatives on r9g.
+
+Otherwise try pairing, using its after-match loop for a pending first match.
+Without a pending match the [short-match
+streak](#bounded-paired-dfa-transitions) measures from the original search
+start. Shorter tails, pending longest matches and unavailable rows use the
+compact continuation. A new table arrives only at exclusive search exit.
+
+The compact loop leaves its fast path on every matching byte. On r9g
+this slowed a matching dot loop over frequent multibyte characters, as
+with repeated `éa` after `xaaaaaaaa`.
 
 ### Self-Loop Exit-Byte Skips Outside Counting
 
-Matching and reverse searches also skip self-loop runs with the exit sets the
-[count route](#count-self-loop-exit-byte-scan) computes. Forward, the paired
-search's matching continuation and the
-[candidate-start cursor](#bounded-candidate-start-cursor)'s check step a
-matching self-loop run for 32 bytes. When the run continues past them, the
-Vector API is available, and the state's loop is accepted in either form the
-count route accepts, a vector scan finishes the run at its first exit byte.
-Otherwise the run keeps stepping. Either way the run ends where stepping it
-would.
+Reuse the [count scan's descriptions](#count-self-loop-exit-byte-scan)
+for matching runs and reverse searches, following regex-automata and
+Hyperscan. Computing even a rejected description can grow the cache, so
+refresh the tables afterward.
 
-Backward, a reverse search of at least 64 bytes, with no byte limit, not asking
-for the earliest match, and whose start state is not a match, probes up to five
-cached transitions back from its end. When the probe reaches a non-matching
-state that loops on itself, `findLast` or `findLastHighBitOr` skips back to the
-loop's last exit byte, and the absolute-pointer and object loops both start
-there in that state, as if they had stepped every skipped byte. An uncomputed
-transition, a match, a dead or full-match state, a rejected exit set or one in
-the stay form, which the backward scans do not read, or no self-loop within
-five steps leaves the search as it was.
+- The paired continuation, [candidate-start check](#bounded-candidate-start-cursor)
+  and inner literal's anchored confirmation step matching self-loops on
+  the integer row for 32 bytes. This avoids vector setup on short runs.
+  For longer runs, finish with either vector form if available, otherwise
+  keep stepping. Record the same match boundary and leave the first exit
+  unconsumed. The candidate check stays within its work limit.
+- An unpaired forward search that must match at the end can sample the first
+  64 transitions with at least 64 KiB left. If at least 90% are self-loops,
+  the object-row scan can skip a non-matching run. It excludes high-bit
+  exit sets but accepts stay ranges even when every high byte exits.
+- Reverse matching loops step backward directly. Probe after a match only
+  for a program with a repetition loop or an empty match. Other programs
+  cannot have such a loop, and pointless probes slow `ing-suffix-limited-space`.
+- Separately, a reverse search of at least 64 bytes with vector support, no
+  byte limit, a non-matching start and no earliest-match request probes up to
+  five cached steps for a non-matching self-loop. Use `findLast` or
+  `findLastHighBitOr` to resume at its last exit on pointer or object rows.
+  A miss, match, dead or full-match edge, rejection or stay form leaves
+  the original search intact.
 
-Neither threshold exceeds the count route's 64 bytes. The stepped prefix
-bounds the cost on short runs: a run that ends within its 32 bytes, twice the
-length below which a scan's setup costs more than it skips, costs what stepping
-costs. The exit set is computed once and cached with the state, so later
-searches pay only the lookup. Computing it can add transitions that grow the
-cache tables, even when the set is rejected, so each caller reads the current
-tables afterward.
-
-JMH `BenchmarkLanguageBulk` average time on Temurin 25.0.4+7, one r9g.xlarge
-and one r8i.xlarge, three alternating rounds against the search without the
-skips:
-
-- rebar `curated/06-cloud-flare-redos/simplified-long`, `.*.*=.*` over 10,000
-  bytes, fell from 22.5 us to 0.67 us on r9g and from 21.7 us to 0.27 us on
-  r8i.
-- `simplified-short` fell from 376 ns to 234 ns on r9g and from 308 ns to
-  205 ns on r8i.
-- The cloud-flare `original` fell from 120 ns to 100 ns on r9g and from 141 ns
-  to 92 ns on r8i.
-- Whole-line, non-DNA, email, URI, and a literal control stayed within 2% on
-  r9g and 3% on r8i.
+In 2.1 development on r8i, rebar's
+`curated/06-cloud-flare-redos/simplified-long` (`.*.*=.*` over 10,000 bytes)
+fell from 21.7 us to 0.27 us with the skips.
 
 ### Once-Per-Count Start-Byte Scan Selection
 
-Fused DFA counting selects the start-byte scan primitive per count call,
-sampling candidate density from the beginning of the text. The selection only
-moves from the scalar scan to the vector scan. When the first sample selects
-the vector scan, the count keeps it for every match. When it selects the scalar
-scan, a later search that reaches the start-byte scan samples again from its
-start while at least 4 KiB remain, and the count keeps the vector scan from the
-first sample that selects it; on a text of at least 64 KiB, a later scalar
-choice holds for the next 64 KiB past its sample. A start literal filter or
-start class filter is kept without this sample, though the per-search
-productivity check still samples its stops.
-Below 4 KiB the check reports the span as productive without sampling, so
-resampling there would promote the vector scan for uniformly dense input. The per-search
-productivity check that can reject candidate scanning altogether runs for each
-match, except in the shared counts and the counts of at least 64 KiB described
-below, which hold some of its results. Retries after a cache reset keep the
-current selection. A count under 64 KiB with no sampling carried across calls
-discards a vector scan promotion made by the search that retried, and the retry
-samples again; a longer count, or one that carries sampling, keeps what its
-sampling recorded. The selected primitive changes only how candidates are found,
-never which candidates the DFA processes.
+Fused counts can promote a scalar start-byte scan to a vector scan but
+never demote it within the count. This changes only how candidates are
+found. The
+[scan primitives](docs/reference/OPTIMIZATION_CATALOG.md#start-byte-and-byte-set-scans)
+build on Trino's RE2J fork and RE2's first-byte skip. V8's irregexp also
+samples input to select a search.
 
-Sampling at each match boundary made the choice depend on where the previous
-match ended rather than on the input. On sparse capture input with a match
-every 8 KiB, the sample taken just after one match landed on the literals of
-later matches and fell back to the scalar candidate scan for the following
-span. On r9g, counting the three matches in 32 KiB fell from 4.1 us to 1.9 us
-per call, with r8g at 0.43x and r8i at 0.17x of the previous time. A vector
-choice is therefore never demoted. A single sample from the start of the text
-misjudges the opposite shape, where a dense prefix precedes a long sparse
-span, so a scalar choice is checked again when a later search reaches the
-start-byte scan, at most once per 64 KiB on a text of at least 64 KiB. Dense
-input rejects every such sample and keeps the scalar scan.
+Sample noncontiguous sets of more than three bytes and contiguous ranges of
+four to 64 bytes, and sample two- or three-byte sets on vectors wider than 16
+bytes. With at least 4 KiB left, start with 64 bytes spread across the
+remaining text. Fewer than four candidates
+favor vectors. An unshared count of every match checks a borderline four
+to seven candidates again over 256 bytes in 16 windows at the same density
+threshold. This avoids mistaking clustered digits such as a timestamp on
+the mariomka IP row for a dense text. Clearly dense input avoids the extra
+reads. Counts that stop at a match end or share samples across calls keep
+the 64-byte decision. Start literal and class filters bypass selection but
+still check how often they stop. A vector choice for a byte set still
+uses the scalar scan below 1,024 bytes.
 
-A count of every match settles a borderline first sample, 4 to 7 candidates in
-64 bytes, with a second sample of 256 bytes in 16 windows at the same density
-threshold. Start bytes such as digits cluster: on the mariomka ip row the
-64-byte sample landed on a timestamp and kept the scalar scan for all 6.8 MB,
-although only 1.6% of its bytes are digits. A clearly dense first sample skips
-the wider one, since dense text pays for every sampled byte, and a count that
-stops at a match end keeps the 64-byte decision, because it samples at every
-call.
+Resample a scalar choice only when a later search reaches the scan with
+at least 4 KiB remaining. Below that, an unsampled span counts as
+productive and would promote even dense text. Separately, the productivity
+check can reject candidate scanning entirely when at least 64 KiB remain.
+Holding results avoids rereading distant cold windows at each match.
 
-The inner-literal count hands each span whose next gate-passing hit sits near
-the previous match end over to a fused count that stops at the first match end
-whose next gate-passing hit is not near, so one text can take thousands of short
-fused counts.
-Each sample spreads its windows over the whole remaining text, so every one of
-those counts read the same far, cold bytes again. These counts therefore share
-their sampling outcomes: a vector selection holds for the rest of the
-inner-literal count, and a scalar selection and each start-byte
-productivity result, productive or not, hold for the next 64 KiB
-past the position sampled, as the group-zero search cursor holds a rejection. A
-vector selection recorded by a search that then retries is kept, and the shared
-counts keep the 64-byte start decision.
+| Scope | Keep for 64 KiB from the sample |
+| --- | --- |
+| Single unshared call of at least 64 KiB | Later scalar choices and productive results. Retry rejections at each search. |
+| Inner or window literal fallback counts sharing one text | Scalar choices and both productivity outcomes across calls. |
 
-A single count call over at least 64 KiB of text, the productivity check's
-minimum, also shares one sampling among its own searches when the caller
-carries no sampling across calls. Each search starts at a match end, so
-sampling at every one read windows spread over the rest of the text once per
-match, which was 36-55% of the time of the case-insensitive literal count rows.
-Each later search of a call starts just past a match near the position sampled,
-so the call holds only the outcomes that stay valid past those matches: a
-productive start-byte result and the scalar scan choice hold for the next 64
-KiB, and a start-byte rejection is sampled again at each search. A held
-start-byte rejection taken among a cluster of matches sent the search after the
-cluster walking the plain DFA to a far match. The bounded-repeat context row
-counts `[A-Za-z]{10}\s+[\s\S]{0,100}Result[\s\S]{0,100}\s+[A-Za-z]{10}`; its
-figures were measured while the fixed-distance scan existed. Ratios are to
-sampling at every match end, on r8i / r9g (lower is faster).
+A retry after a cache reset keeps the established choice. A promotion during
+the interrupted search survives if recorded in shared sampling, including
+within a long call. A shorter unshared call resamples that promotion.
 
-Alternatives rejected:
+In 2.1 development on r8i, `02-literal-alternate sherlock-casei-en` took
+0.468x the time of sampling at every match end.
 
-- Holding every outcome took 6.65x / 6.56x on the `\p{Sm}` count, 1.85x /
-  1.55x on the IPv4 count, and 1.064x / 1.047x on the bounded-repeat context
-  row. It ran the case-insensitive literal counts at 0.47x-0.67x /
-  0.58x-0.74x and rebar's leipzig `ing` count at 0.90x / 0.92x, a win the
-  shipped rule gives up because it needs held start-byte rejections.
-- Holding only productive outcomes took 1.10x / 1.07x on the bounded-repeat
-  context row, 1.005x / 0.999x on the `\p{Sm}` count, and 1.00x / 0.90x on the
-  IPv4 count, and gave up part of the case-insensitive win, with
-  `02-literal-alternate sherlock-casei-en` at 0.52x / 0.60x.
+- Sampling every match can demote sparse inputs with matches 8 KiB apart.
+- Sampling only once misses sparse text after a dense prefix.
+- Holding all outcomes within a call slows `\p{Sm}`, IPv4 and bounded repeats.
+- Holding only productive results hurts bounded repeats and case-insensitive
+  literals.
 
-The shipped rule takes 0.994x / 0.998x on the `\p{Sm}` count, 0.995x / 0.995x
-on the bounded-repeat context row, and 0.994x on r8i on the IPv4 count,
-unchanged on r9g, where that row is bimodal across forks. It keeps the
-case-insensitive literal count win: `02-literal-alternate sherlock-casei-en`
-takes 0.468x / 0.575x, `01-literal sherlock-casei-ru` 0.532x / 0.736x, and
-`tom-sawyer-huckle-fin-insensitive` 0.481x / 0.656x.
+Rechecking rejections avoids walking the plain DFA from a dense cluster to a
+distant match. It gives up the Leipzig `ing` win from holding them on r8i and
+r9g.
 
 ### Count Fallback After Repeated Bails
 
-A DFA count is one call of the DFA's counting routine, which counts text with a
-forward DFA search for each match. A public count can make several: the
-inner-literal search makes one for each dense run of candidates, and the
-fixed-width matcher makes one for the text after its scan bails. A DFA count
-gives up, or bails, when a search fails on cache exhaustion or the count resets
-too often, by the rules of
-[Bounded DFA Pointer Transition Table](#bounded-dfa-pointer-transition-table).
-A public count whose DFA count gives up falls back for that call: it counts its
-text with a matcher whose finds skip the forward DFA, the inner-literal search,
-the end-anchored reverse DFA, the candidate start cursor, and the group-zero
-forward cursor, so its fallback adds no resets. Either way, the answer is the
-fallback's, so a count that gives up or skips the DFA is exact.
+RE2 can abandon an ordinary DFA search at a second reset if it has read
+fewer than ten bytes per state since the preceding reset. Regulator also
+detects repeated rebuilding across calls, as Rust's regex-automata tracks
+cache clears and progress across searches. Skipping changes only the
+engine. Each DFA instance shares these independent policies across
+matchers and threads.
 
-Each upstream RE2 search judges its own DFA work, and gives up on a thrashing
-DFA when that search alone resets the cache twice, reading fewer than ten bytes
-for each state the cache held between the two resets. Regulator also judges the
-DFA across calls, in three forms that each change only which engine runs: a
-pattern's DFA counts, its boolean searches, and the many-match searches of its
-tagged alternation program, as the next paragraphs describe. A matcher's
-forward boundary searches do not, for the cost given below.
+| Operation | Trigger | Skip window | Replacement |
+| --- | --- | --- | --- |
+| DFA count | Two consecutive bails | 16 counts | Matcher finds |
+| Eligible boolean search | Two consecutive slow resets | 65,536 searches | Position automaton |
+| Tagged branch selection | Two consecutive slow resets | 65,536 searches | Ordinary captures |
 
-Upstream RE2 tries the DFA again on every search. Regulator's DFA counts do so
-until two DFA counts of a pattern in a row give up. The pattern's next 16 DFA
-counts, from any matcher or thread, then skip the DFA and fall back at once,
-and the DFA count after them tries it again: if it gives up, the next 16 skip
-again, and if it does not, the streak ends. One DFA count that gives up opens
-no window. Any DFA count that does not give up ends the streak, including one
-the DFA cannot finish, such as a count that quits on malformed text. A
-count through the inner-literal search makes a DFA count for each dense run,
-and one that completes ends the streak, so rows whose earlier runs count on the
-DFA before a later one gives up pay a DFA attempt on each row. One row's count
-changes the engine of another row's only in this bounded form, and the streak
-never makes a find outside a count skip the DFA. The streak is an engine policy
-for the count path, not a language rule: matches and counts stay exactly as RE2
-and every other language define them, and only the engine that produces a
-count changes.
+After the window, try the DFA again. The streak saturates at two, so
+another bail or slow reset can reopen the window immediately. Short
+boolean calls such as grep lines and tagged match spans need a much longer
+window than whole counts. On Leipzig a single reset can span thousands of
+lines.
 
-A boolean search, such as a grep's `find` of each line, has no matcher to hold
-a judgement, so the pattern's DFA holds it, in a streak and skip window of the
-boolean searches' own. Only unanchored boolean searches of a forward program
-with the [position
-automaton](#bit-parallel-position-automaton-after-dfa-failure) that bounded,
-assertion-free matches compile to take part, including a full-Slice `find` that
-runs its [inner literal search first](#minimum-inner-literal-search-window),
-once that search falls back. A pattern without the automaton keeps upstream's
-rule, because its searches would fall back on BitState or the Pike NFA, which
-were not measured against a DFA that thrashes. Such a search reads the reset
-count of the DFA it runs on before the DFA runs and again after it, and takes a
-reset in between as its own; several resets during one search give one
-judgement. It is charged the progress the search returned: the earliest match
-end the DFA returned, relative to the search start, where an earliest-match
-search stops; the whole window when it found no match; and nothing when the DFA
-failed, because a start state it could not allocate and a quit on a byte fail
-it too, so a failure is no proof that upstream's slow-reset rule fired. The
-search that sees its own reset is charged first, and the reset is then slow
-when the progress boolean searches were charged since the reset before it comes
-to fewer than ten bytes for each state the cache held at that earlier reset.
-Upstream counts the states at the reset it judges, which a judge across calls
-cannot read before it, so this allowance approximates upstream's test, and a
-cache that held far fewer or far more states at the judged reset is judged
-against the wrong size. A slow reset extends the streak, and any other reset
-ends it, as does progress past the allowance without a reset. A reset before
-the search started, by a count, a find, an anchored match, or another boolean
-search, seeds the allowance of the next reset without a judgement, so one call
-after another, a boolean search never judges a reset that another call caused
-before it started. After two slow resets in a row the pattern's next 65,536
-boolean searches go straight to the position automaton, without trying OnePass
-or BitState, and the search after them tries the DFA again, with the allowance
-it had left, so a DFA that still thrashes opens the next window at its next
-reset. One line is a much smaller call than a count: on the motivating Leipzig
-grep workload, a DFA that thrashed reset about every 7,000 lines, so the window
-holds about ten times that many. On the 16 MB Leipzig text, the per-line
-searches of the bytes-mode `[a-q][^u-z]{20,80}[x\xE0-\xFF]` reset the cache 44
-times without the skip, each after about 340 KB against an allowance of about
-910 KB. Over that text repeated eight times and split into campaign-made 16 MiB
-lines, the bytes-mode `[a-z]{2}[a-z ]{8,25}\xFF` resets the cache about every
-2.6 MB without a failed search, and keeps the DFA.
+**Counts.** One DFA count searches forward once per match. A public count
+can make several calls for dense runs in inner or window literal searches,
+or count the tail after a fixed-width scan stops. A failed search or
+[too many resets](#bounded-dfa-pointer-transition-table) can bail out.
+A skipped count also returns `COUNT_BAILED`. The public count starts over
+on the whole text. Its group-zero matcher bypasses forward and reverse
+boundary searches, inner and window literal searches, the end-anchored
+reverse DFA and both forward cursors, avoiding more resets.
 
-Boolean searches run the forward DFA's longest-match instance, which is also
-the one anchored matches run, and the one counts and finds of a longest-match
-or end-anchored program run, but the boolean searches keep their own streak and
-window. Neither path's judgements or skips move the other's streak or window,
-and each window has its own length, 16 counts or 65,536 searches, so a count
-never skips the DFA because of boolean searches. The resets are shared: one
-call after another, a boolean search judges only the resets its own DFA work
-causes, so counts and finds that thrash the DFA leave the boolean searches'
-streak as it was, but under threads they can move it, as the paragraph on races
-below describes. Like the count's streak, this one is an engine policy, not a
-language rule: every search returns the answer the DFA would.
+An unavailable DFA, a start-state allocation failure or a quit can instead
+return `COUNT_UNSUPPORTED`, leaving ordinary matcher routes available.
+Once an attempt runs, any non-bail ends the streak, including a quit on
+malformed input. In an inner-literal count, an early dense run that succeeds
+on the DFA can thus leave the caller paying for a later failed DFA attempt on
+every call. A count streak never suppresses a separate find.
 
-The [tagged alternation program](#bounded-direct-bitstate-capture) picks the
-winning branch of each match with one many-match DFA search over the match's
-span, and that search has no slow-reset rule of its own, so a cache too small
-for the program's states rebuilt them for every few matches. Its searches judge
-the many-match DFA by the boolean searches' rule, in a streak and 65,536-search
-window of their own on that DFA. A search is charged the span when it picks a
-branch, since it reads the span whole, and nothing when it fails. After two
-slow resets in a row the program's next 65,536 searches decline without
-running the DFA, so the match takes the ordinary capture engines, BitState or
-the NFA, which the tagged program already declines to, and the search after
-them tries the DFA again. Unlike the boolean searches, every
-pattern with the tagged program takes part, since a declined search always has
-those engines. In the A/B's constructed thrash row,
-`([ab]*a[ab]{10})|([ab]*b[ab]{10}c)|([ab]+)` over random words of a and b
-under a 256 KiB budget, the many-match DFA reset 167,759 times in 40 passes over
-1 MiB without the skip and 23 times with it, and no other measured row skipped
-a search. The judgement adds a few field reads to each search, but a search
-that does not reset runs the same DFA loop as before.
+In 2.1 development on r9g, `countShortRowAfterThrashingCount` took 0.049x
+the time of skipping every count after the first bail. Consistently
+thrashing counts (`countThrashingRow`, `countFixedWidthThrashingRow` and
+`countCandidateCursorThrashingRow`) can cost more on r9g and r8i because
+periodic retries still pay for a DFA attempt.
 
-A matcher's forward boundary searches do not judge the DFA across finds, so a
-find loop over a DFA that thrashes still rebuilds states as upstream's does. On
-the 16 MB rebar Leipzig text, each find of `[a-q][^u-z]{20,80}[x\xE0-\xFF]` in
-bytes mode searched only to the next sparse match, far fewer bytes than it takes
-to fill the cache twice, so no find gave up, and the finds built 5.8 million
-states over 54 resets. Judging a matcher's finds by the boolean searches' rule,
-and skipping the DFA after two slow resets until the matcher's reset, took the
-find loop of a narrower repeat of that shape, the campaign's bytes-mode
-`[a-q][^u-z]{10,30}[x\xE0-\xFF]`, to 0.083–0.088 of its time on r9g and r8i
-(rebar, settle runner). But the judgement runs after every find: its cheapest
-measured form, a flag, the cached DFA, an opaque read of the reset count and a
-compare with the count last seen, cost about 15 instructions per find, and
-rebar's `the-casei`, a dense find loop of about 960 instructions per find that
-never resets, took 1.027–1.033 times its time without the judgement on r9g
-(rebar, settle runner). A judgement made by the DFA at the reset itself would
-cost nothing on a find that never resets, but plumbs the matcher into the DFA's
-reset path. It can follow when a find-loop workload that thrashes outweighs
-that cost.
+**Boolean searches.** Only programs with a [position
+automaton](#bit-parallel-position-automaton-after-dfa-failure) participate.
+Judge unanchored forward boolean searches, including a full-Slice find after
+inner literal fallback. There is no measured case for switching directly to
+BitState or the Pike NFA on other programs. A skip goes directly to the
+automaton. A window literal search yields to an open skip window without
+spending a skip itself. These boolean searches use the forward longest-match
+DFA, which also serves anchored matches and some counts and finds. They share
+resets but never the boolean streak or window.
 
-In `BenchmarkDfaCache` on r9g and r8i, the baseline skipped the DFA for every
-count after the first that gave up, as Regulator did before. On the rows where
-every count gives up (`countThrashingRow`, `countFixedWidthThrashingRow` and
-`countCandidateCursorThrashingRow`), the rejected alternative, trying the DFA
-on every count as upstream does on every search, took 1.12-1.24x the
-baseline's time on both platforms, because each call paid a full DFA attempt
-before its fallback. The streak took 1.004-1.020x on r9g and 0.982-1.023x on
-r8i, across runs of 5 and 30 measured iterations. The short rows after one
-count that gave up (`countShortRowAfterThrashingCount`) took 0.049x the
-baseline's time on r9g and 0.064x on r8i, because they count on the DFA again.
+For an already cached DFA, read the reset count before and after the
+search. Charge the earliest end relative to the start, the whole window
+on no match, or zero on failure. A quit or allocation failure alone proves
+nothing about resets.
 
-The counts' streak and skip window, and the boolean searches' own pair, are
-fields on the DFA instance, which every matcher and thread of the pattern
-shares, so DFA counts on several threads race on the first pair, and boolean
-searches on the second. The tagged program's many-match searches keep their
-pair, last seen reset count and allowance on the many-match DFA and race on
-them by the boolean searches' rules below. Each skip window is read with
-opaque access and written only with opaque writes or a compare-and-set, so its
-writes fall in one order.
-A skip takes one unit of the latest window with a compare-and-set, and a DFA
-count that loses the compare-and-set runs the DFA, so at most 16 DFA counts
-skip after each window opens, and a window opens only after a DFA count that
-gave up. A DFA count on another thread that completes while a window is open
-ends the streak but leaves the window, so a short row cannot cut short the
-window a thrashing row opened. Boolean searches hold their pair to the same
-rules: a search that loses the compare-and-set runs the DFA, at most 65,536
-searches skip after each of their windows opens, and a streak end leaves an
-open window. Each streak is a plain `int` that stops counting at two, and a
-lost update to it can open a window one bail or slow reset early or late. The
-boolean searches' last seen reset count and allowance are plain fields too,
-written only at a reset or while the allowance is positive, and the states the
-cache held at its reset are written under its lock. A boolean search cannot
-tell its own reset from one another thread causes while it runs, so a reset is
-judged only by the search whose starting reset count still owns the allowance,
-the one the last seeded interval belongs to. A search that began before an
-interval that another search already judged, or that a later search seeded when
-it started, returns without charging or judging, so several searches in flight
-across one reset judge it once, save for the races below, and an older search
-cannot judge an interval a newer one began. Under concurrent starts a reset can
-therefore go unjudged, so the window opens later, or, while searches keep
-starting across every reset, not at all, and the searches run the DFA as
-upstream's do. The ownership check, the allowance and the streak are plain
-fields, so a lost charge or streak update, or two judges that pass the check
-together, can still misjudge a reset now and then, even one no boolean search
-caused. Each opening of the window allows at most 65,536 skips, but a slow
-judgement racing with the skips, from a search that began before the window
-opened, can open it again. This is the race model the counts' window accepts,
-and every field changes only which engine runs: every engine returns the same
-answer.
+- Allow ten bytes per state at the **previous** reset. This approximates
+  RE2's current state count and can err when cache sizes differ.
+- A reset before the search seeds the allowance without a judgment.
+  One or more resets during it give one judgment after charging progress.
+  A positive remainder means slow. Any other judged reset or exhausting
+  the allowance without a reset ends the streak. Each observed reset seeds
+  the next allowance. Skips preserve it.
+- Every [tagged alternation program](#bounded-direct-bitstate-capture)
+  applies the same rule separately around its many-match search. Charge
+  the full match span on a successful branch choice and zero on failure.
+  This adds field reads per search. A skip declines to BitState or the NFA.
+  The many-match loop itself continues through slow resets, as sets require.
 
-Two alternatives were rejected. A DFA search could report whether that call
-reset the cache, proving which resets are a boolean search's own, but that
-plumbs a flag out of the hot DFA loops: more code and review, and a possible
-cost on every search. It can follow if a concurrent thrashing grep shows the
-window failing to open. Opening the window only on searches that fail under
-upstream's own per-search rule is exact, but gives up the grep wins of 6 to 60
-times, because those searches never fail.
+**Races.** Opaque reads and writes and compare-and-set operations keep each
+window's updates in one order.
+A skip consumes one unit from the latest window. A failed compare-and-set
+runs the DFA. Each opening therefore allows at most its stated skips.
+Ending a streak leaves an open window intact. A concurrent bail or slow
+judgment can open another.
+
+The cache lock protects the state count at reset. Streaks, observed reset
+counts and allowances are plain hints. Only a search whose starting reset
+count still owns the interval should judge its reset. A later search can
+seed or judge the next interval first, leaving a reset unjudged. Continual
+overlap can prevent skipping entirely. Two judges can pass the check
+together, lose progress or streak updates, or attribute another thread's
+reset to themselves. These races can advance or delay a window without
+changing results.
+
+**Costs and alternatives**
+
+Regulator does not judge a matcher's forward boundary searches across finds.
+They can rebuild the same states repeatedly without any one find resetting
+twice, as on Leipzig in bytes mode with `[a-q][^u-z]{20,80}[x\xE0-\xFF]`.
+Omitting the check also forgoes a speedup on the narrower `{10,30}` repeat.
+
+- Judging every matcher find slowed dense `the-casei` on r9g without resets.
+- Judging at reset would couple the DFA's reset path to the matcher.
+- Reporting reset ownership from the hot loops risks a cost on every search.
+- Requiring a failed search misses grep workloads where no search fails.
+- Retrying every count wastes a DFA attempt on every thrashing row.
+- Skipping indefinitely after one bail penalizes unrelated short rows.
 
 ### Bit-Parallel Position Automaton After DFA Failure
 
-Upstream RE2 steps the Pike NFA over the whole text when its DFA fails. In
-Regulator, a group-zero search, boolean search, or count whose forward DFA
-cannot initialize or abandons a search, and whose range OnePass and BitState
-decline, runs a bit-parallel Glushkov position automaton instead when the
-program's matches are bounded, assertion-free, and never empty
-([catalog](docs/reference/OPTIMIZATION_CATALOG.md#bit-parallel-position-automaton-for-bounded-repeats)).
-A boolean search that skips a DFA that [thrashed across
-calls](#count-fallback-after-repeated-bails) runs the automaton directly,
-without trying OnePass or BitState.
-Matches and spans stay exactly upstream's; only the engine changes. Searches
-for groups beyond group zero and many-match searches keep upstream's engines.
+When the forward DFA cannot initialize or gives up, and OnePass and BitState
+both decline the range, eligible boolean and group-zero searches, including
+finds in a fallback count, use a bit-parallel Glushkov automaton.
+A [skipped boolean search](#count-fallback-after-repeated-bails) goes to
+it directly. Other captures and many-match searches keep their own engines.
+This combines Navarro and Raffinot's earliest-end search, Hyperscan's
+LimEx shifts and follow sets, and RE2's recovery of captures within a
+known span. See the [catalog](docs/reference/OPTIMIZATION_CATALOG.md#bit-parallel-position-automaton-for-bounded-repeats).
 
-The automaton finds E, the earliest end of any match, in one pass. The program
-has no assertions, so text outside a window cannot change what a search inside
-it finds, and no match is longer than the longest path through the position
-graph. With no earliest end there is no match. Otherwise every match ends at or
-after E, the one ending at E starts before it, and the leftmost match starts no
-later than that one, so it starts at most the longest match's length before E
-and ends at most that length after E. The leftmost-first or leftmost-longest
-match that BitState or the Pike NFA finds in that window is the one the whole
-text holds. An anchored or full match needs only the length bound.
+**Admission.** Build at compile time. Charge the forward DFA allowance
+after other route choices and before required-byte plans. The cache shrinks by
+that charge, but every forward DFA that could initialize must still be able to
+do so. Require a flattened forward program with
+a live start. Reject end anchors, assertions, loops, empty matches and
+alternate-match instructions. Lists use byte ranges, no-ops, captures and
+match instructions.
 
-Compilation builds the automaton, never the first search that falls back, so no
-search pays for setup. Its memory is charged to the forward program's DFA
-allowance, after every route selection makes and before the required bytes, and
-it yields to the forward DFAs as the plans above do: it is kept only where every
-forward DFA that could initialize still can. Where it is kept, the DFA cache is
-smaller by its charge, 544 bytes for `abcabd` at default options, and which
-forward DFAs initialize is unchanged at every budget.
+- The acyclic graph must have 1 to 512 byte positions, at most eight words
+  of state and 16 longs of scratch. UTF-8 `[^u-z]{10,30}` fits while
+  `[^u-z]{20,80}` exceeds the limit.
+- Shift to adjacent positions. For a target with at least eight other
+  predecessors, test the predecessor group against the state on each byte.
+  Otherwise use follow sets only for live sources. This keeps UTF-8 class
+  copies with two to four incoming sequences cheap.
+- Reject more than 32 group word tests per byte. Beyond that, even a
+  sparse search can cost more than the Pike NFA with few live threads.
 
-A program is admitted only with at most 512 byte positions, which bounds the
-state at eight words, the matcher's workspace at 16 longs, and the build's
-tables. UTF-8 `[^u-z]{20,80}` needs more and keeps the Pike NFA, while UTF-8
-`[^u-z]{10,30}` is admitted. A target that eight or more positions step to,
-besides the one just before it, steps by one test of the state against those
-predecessors on every byte; a target with fewer steps by its predecessors'
-follow sets, which cost work only on the bytes those predecessors are live, as
-Pike NFA threads do. In UTF-8 each copy of a multibyte class begins where two
-to four sequences of the copy before it end, so eight keeps those copies on
-follow sets. A program whose tests would exceed 32 word tests a byte, about
-what the Pike NFA spends a byte on one or two live threads, is not admitted:
-without that limit, UTF-8 `[^u-z]{10,30}` counts took 2.1 times their time on
-the Pike NFA.
+**Why the window works.** The longest path bounds match length L. For an
+unanchored search find the earliest end E. No end means no match. A
+boolean search can answer immediately. The leftmost match starts no later
+than the one ending at E and cannot end earlier, so it starts in
+`[E − L, E)` and ends by `E + L`. No assertion depends on outside text.
+Searching that window preserves both leftmost-first and leftmost-longest
+priority. An anchored search needs only the first L bytes. A full match
+is impossible on a longer input.
 
-BitState searches the window only where its visited bitmap is at most 8 KiB, a
-quarter of upstream's per-search bound; otherwise the Pike NFA searches the
-window. A window search runs once a match, so on short matches a larger clear
-costs more than the Pike NFA it replaces. In bounded-repeat counts after a DFA
-bail, such as `[a-q][^u-z]{20,80}[x\xE0-\xFF]` over English text, running
-BitState on every window that fit its text limit took 1.80 to 1.86 times main's
-time on r9g on text dense with one-byte matches; the cap brings that row to
-1.21 to 1.24 on r9g and 1.17 to 1.20 on r8i, where it costs 8 to 9% against
-BitState on every window, and keeps every sparse win. Sparse counts run in
-0.019 to 0.17 of main's time on r9g and 0.029 to 0.17 on r8i, the digit-run row
-in 0.39, and UTF-8 `{10,30}` in 0.32 to 0.67. The dense row's remaining loss
-comes from running two engines a match, an earliest-end pass and then a window
-search, where the Pike NFA ran one search that stopped at the match: about 50
-ns a match. Skipping the automaton while a matcher's recent matches are much
-shorter than the longest match would recover it, at the cost of matcher-scope
-adaptive state; that is left to a separate decision.
+Use BitState within its text limit only if its visited bitmap fits 8 KiB,
+a quarter of RE2's bound. Otherwise use the Pike NFA. Clearing a larger
+bitmap per match costs too much on short matches.
+
+Sparse bounded repeats benefit, but dense one-byte matches can lose to the
+Pike NFA because finding the end and recovering the span run two engines per
+match. One example is counting `[a-q][^u-z]{20,80}[x\xE0-\xFF]` in bytes mode
+after a bail on text dense with one-byte matches. On that row in 2.1
+development on r8i, the 8 KiB bitmap cap cost 8 to 9% against BitState on
+every window. On r9g it reduced the loss.
+
+- Using BitState on every fitting window worsened the r9g dense loss.
+- Skipping after recent short matches would require adaptive matcher state.
 
 ## Literal search and specialized matchers
 
