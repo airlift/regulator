@@ -2535,8 +2535,8 @@ class UnitWorker:
     # Each lease's groups whose completion markers this controller processed, in run order, each with None when
     # this lease's attempt was accepted for it, or why it was superseded.
     finished: dict = field(default_factory=dict)
-    # Leases with a final outcome, and leases requeued, lost with their host or released before they
-    # started, whose completion may still land.
+    # Leases with a final outcome, and leases requeued, lost with their host or released without spending an
+    # attempt, whose completion may still land.
     settled: set = field(default_factory=set)
     abandoned: set = field(default_factory=set)
     unsent: set = field(default_factory=set)
@@ -2574,10 +2574,11 @@ class UnitWorker:
     seen_live: bool = False
     ended_at: float = 0.0
     # A launch that failed, as its classification and detail: AWS refused it, no subnet offered its type, its first
-    # leases were not all written, or it was never attempted; whether its host never reported by its boot deadline; the
-    # instance as its cleanup last saw it, and whether EC2 ever reported it reclaimed for Spot; when the controller
-    # first stopped it, asking EC2 to terminate it or finding it shutting down, in epoch seconds, which starts its leak
-    # clock; whether it leaked; and whether its prefix was found a leftover.
+    # leases were not all written, or it was never attempted; whether the controller gave its host up at its boot
+    # deadline, which holds even if the host boots later; the instance as its cleanup last saw it, and whether EC2 ever
+    # reported it reclaimed for Spot; when the controller first stopped it, asking EC2 to terminate it or finding it
+    # shutting down, in epoch seconds, which starts its leak clock; whether it leaked; and whether its prefix was found
+    # a leftover.
     launch_failure: tuple = None
     missed_boot: bool = False
     instance: cloud.Instance = None
@@ -2898,6 +2899,9 @@ class UnitDispatcher:
                 worker.settled.add(sequence)
             elif row["outcome"] in ("lost", "released", "claimed"):
                 worker.abandoned.add(sequence)
+                # A lease released at its host's boot deadline shows the controller gave the host up, so a host that
+                # boots after all is still stopped and leased nothing more.
+                worker.missed_boot = worker.missed_boot or row["detail"] == BOOT_DEADLINE_MISSED
                 # Only a lost lease shows its host was judged lost. A host that claimed its idle stop gets nothing
                 # more, nor any lease of the sequence it claimed or after it.
                 worker.lost = worker.lost or row["outcome"] == "lost"
@@ -2933,6 +2937,11 @@ class UnitDispatcher:
                 elif sequence not in worker.abandoned:
                     # Its trace begins with what its host reports.
                     worker.steps[sequence] = {}
+            if worker.missed_boot:
+                # The earlier controller may have stopped before it released every lease the host was launched with.
+                for sequence in worker.outstanding():
+                    if worker.leases[sequence] is not None:
+                        self.abandon(worker, sequence, "released", BOOT_DEADLINE_MISSED)
             # A started worker's running lease counts from its adoption, as one whose start is seen now would.
             if worker.started:
                 worker.running_since = time.monotonic()

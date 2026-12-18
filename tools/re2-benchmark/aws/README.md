@@ -1758,7 +1758,10 @@ accepted first elsewhere. Other outcomes:
   stalls, stop-time ends, and other lost hosts, then stays unresolved.
 - A worker that has not reported by its boot deadline, 20 minutes after its
   launch, is stopped, and the leases it was launched with are released
-  without spending an attempt.
+  without spending an attempt. A restarted controller that finds such a
+  release in `unit-attempts.tsv` releases any launch lease its predecessor
+  had not yet released, and goes on stopping the host even if the host has
+  since booted.
 - A worker that fails before its first lease passes its launch slot to a
   replacement. A worker whose uploads include a heartbeat, a completion or an
   interruption bundle has started, even if no heartbeat landed. The host
