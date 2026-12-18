@@ -334,6 +334,8 @@ alternative at that position and a single call can take quadratic time.
 A UTF-8 `FIND` set has no spans to filter, so it rejects
 potentially empty patterns at `add` under this option. See the
 [RE2 reference](docs/reference/languages/RE2.md) for context boundaries.
+Rust string mode also retries by default for
+[ASCII `\B` or a pair of ASCII half boundaries](docs/reference/languages/RUST_REGEXP.md#when-one-search-can-take-quadratic-time).
 
 Only patterns that can match empty and need a filter use a separate subclass.
 Linking it on every compile cost HotSpot inlining and slowed default one-shot

@@ -39,11 +39,11 @@ Regulator follows leftmost-first; see
 [Differences from the Rust regex crate](#differences-from-the-rust-regex-crate).
 
 - **Empty matches.** Outside byte mode, a search never reports an empty match
-  that splits a UTF-8 character; it searches again one byte later, so an empty
-  pattern on `é` matches at byte offsets 0 and 2, and anchored `lookingAt` or
-  `matches` at a mid-character offset fails. Successive `find()` calls, `count`,
-  and `forEachMatch` skip an empty match ending where the previous match ended
-  (as the crate's `find_iter` does), so `a*` on `a` yields only `a`.
+  that splits a UTF-8 character. An empty pattern on `é` matches at byte
+  offsets 0 and 2, and anchored `lookingAt` or `matches` at a mid-character
+  offset fails. Successive `find()` calls, `count`, and `forEachMatch` skip an
+  empty match ending where the previous match ended (as the crate's `find_iter`
+  does), so `a*` on `a` yields only `a`.
 - **Anchors and line terminators.** `^` and `$` match text start and end by
   default, and `\A` and `\z` always do. With multiline mode (`(?m)`), `^` and
   `$` match line boundaries separated by `\n` (`^` matches at start of empty
@@ -69,6 +69,31 @@ lazy DFA gives up on non-ASCII bytes for Unicode word assertions. Regulator's
 DFA uses the lead byte when it determines the word class and otherwise decodes
 the text. If malformed UTF-8 forces the DFA to quit, the search reruns on
 OnePass, BitState or the NFA.
+
+### When one search can take quadratic time
+
+Outside byte mode, ASCII `\B` (`(?-u:\B)` or `\B` with `setUnicode(false)`) and
+the ASCII half-boundary pair `(?-u:\b{start-half}\b{end-half})` can match empty
+inside a multibyte UTF-8 character. Both Regulator and the `regex` crate
+reject that match and can repeat the scan. Regulator restarts one byte past
+the rejected match. The crate's forward search advances its previous search
+start by one byte. The default Unicode `\B` and `\b` are unaffected, as is
+byte mode.
+
+For example, on repeated `a☃`, the `\B` in `(?-u:\B)|.+z` matches inside each
+`☃`. To rule out a match starting earlier, the search can read to the end
+looking for the `z` in `.+z` once per `☃`. A single `find`, `findInto`,
+`findResult`, matcher `find()`, or candidate check in `FilteredRustRegexp` can
+therefore take time quadratic in the remaining text.
+
+When `count` or `forEachMatch` uses a matcher that tracks only group zero,
+a [linear reverse pass](../ENGINE_MAP.md#match-start-set) can record match
+starts in the remaining text. The matcher decides once, when its forward
+DFA finds its 64th match. Rejected empty matches count toward this threshold
+but never appear in the result. The pass requires an average advance of at
+most 64 bytes per find, at least 4 KiB left at that match's end, a pattern
+the pass supports, and enough memory. If it cannot run or fails, retries
+can still take quadratic time.
 
 ### Byte mode
 
