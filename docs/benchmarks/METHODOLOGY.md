@@ -1,7 +1,7 @@
-# RE2 benchmarking methodology
+# Regulator benchmarking methodology
 
-Use this guide to compare engines and investigate performance gaps. Commands
-and comparison rules belong here; measured results belong in the report data.
+Use this guide to compare engines and investigate performance gaps. For the
+published results, see [How we measure](HOW_WE_MEASURE.md).
 
 ## Analysis principles
 
@@ -48,26 +48,11 @@ or generated-code level. "JVM overhead" is not an explanation.
 
 ## Publication boundary
 
-The public report contains public API workloads that help users make a
-performance decision, including relevant adversarial cases. It publishes every
-row of the release campaign except a short hide list in
-`benchmark-report/scripts/publication_data.py`: optimizer, engine, and
-synthetic-scaling probes that do not represent user work, and LIKE controls
-that duplicate a public row. The list is an editorial choice. A reviewed change
-to it shows or hides rows once the publication is regenerated with
-`publication_data.py --campaign … --output …`, imported, and the README
-regenerated.
-
-Keep these evidence tiers separate:
-
-- The public report and its download contain the published rows with their
-  measurements and provenance.
-- Measurement-quality studies test specific claims about uncertainty,
-  repeatability, process state, or platform controls. They may use targeted
-  diagnostics, but those rows do not become release workloads.
-- The private archive retains the complete captured campaign, including its
-  hidden rows, raw observations, route and scaling probes, profiles, failed
-  attempts, and superseded cohorts.
+See [what we publish](HOW_WE_MEASURE.md#what-we-publish). The capture builder
+applies the hide list automatically. After a reviewed change to that list,
+regenerate the publication from the complete capture with
+`publication_data.py --campaign … --output …`, then
+[import it and regenerate the README](../../benchmark-report/README.md).
 
 Do not routinely collect internal diagnostics during a release run. Add a
 separate diagnostic campaign only when a qualification gate fails or a stated
@@ -123,17 +108,8 @@ Current language comparisons use these work contracts:
 - LIKE construction uses prepared Slice patterns on Regulator and prepared String
   patterns on Trino LikeMatcher. This is a compiler-API comparison, not complete
   Slice-to-Trino-SQL conversion. JDK regex similarly receives prepared Strings.
-- [Application](WORKLOAD_ORGANIZATION.md#applications) rows run a whole rule
-  collection under one parse contract: the first rule in order that matches
-  fills the result fields. Both rule sets spell `\d` and `\w` as the ASCII
-  classes uap-core means, so every engine reads the same rules; the simplified
-  rules also make long bounded repeats unbounded, as uap-rust does. Each side
-  uses its library the way its own users do: the `regex-filtered` crate gets
-  uap-rust's whole rewrite in the simplified rules, and only its ASCII classes,
-  with bounded repeats kept, in the rules as written. A library with a grouped,
-  prefiltered approach uses it, such as native `FilteredRE2` with an atom set or
-  the `regex-filtered` crate, and a library without one loops over the rules, as
-  JDK `Pattern` and Joni do.
+- For [application rows](WORKLOAD_ORGANIZATION.md#applications), preserve
+  rule order and compare the same rule set and result fields.
 
   Regulator reads pre-encoded UTF-8 Slices and the JDK reads Strings, both
   prepared outside the timed region. Every engine writes each parse to storage
@@ -162,12 +138,10 @@ directly rather than a footnote symbol or an unsupported winner.
 
 ### Memory budgets
 
-Each engine runs at its own default memory limit, except on a few language bulk
-rows that run at a budget of their own, set in the budget list. Every engine
-with a memory limit runs such a row at its budget, and the report shows the
-budget as a pill beside the row's name. A listed row's compile sibling, the row
-that compiles the same pattern, is listed at the same budget and languages, so
-a pill means the row's whole setup runs at that budget.
+Use each engine's default memory limit unless the budget list names the
+row and language. Apply the listed budget to every configurable engine.
+The row's compile sibling, which compiles the same pattern, must list the
+same languages and budget.
 
 | Engine | Setting at the row's budget |
 |---|---|
@@ -180,34 +154,20 @@ RE2's `max_mem` covers its programs and DFAs together, while the crate limits
 its compiled program and each lazy DFA cache separately, so at a given budget
 the crate may hold more than the budget in all. The budget list,
 [`benchmark-memory-budgets.tsv`](../../src/test/resources/io/airlift/regulator/benchmark-memory-budgets.tsv),
-names the budgeted rows, their languages and their budgets, with the compile
-sibling rule as its header comment. The [language
-collector](../../tools/re2-benchmark/language/README.md) and the Regulator
-Rebar runner both read it.
+is shared by the [language collector](../../tools/re2-benchmark/language/README.md)
+and this repository's Rebar runner. Rebar's own `engines/regulator` runner
+bundles a copy. When the list changes, update that copy and its version
+along with the [version and checksum pins](../../src/test/java/io/airlift/regulator/RebarRunner.java).
 
-In Rebar's own runs, Rebar's `engines/regulator` runner, now at runner version
-`budgets-3`, bundles a copy of the budget list and gives Regulator's two
-engines the same budgets, keyed by the Rebar benchmark name: `regulator/re2` a
-row's RE2 budget and `regulator/rust` its Rust budget. A pattern the list does
-not name that Regulator's default rejects compiles at that runner's 384 MiB
-fallback. Rebar's input has no budget key, so its comparators run at Rebar's
-own settings, which we don't change. Its `re2` engine leaves RE2's `max_mem` at
-the 8 MiB default. Its `rust/regex` engine builds the crate's meta regex with a
-100 MiB NFA size limit and the crate's defaults otherwise: a 2 MiB lazy DFA
-cache, a 1 MiB one-pass DFA, and a 40 KiB full DFA tried only for an NFA of at
-most 30 states.
+In Rebar's own runs, `engines/regulator` (`budgets-3`) uses a 384 MiB
+fallback for unlisted patterns that exceed Regulator's default limit.
+Rebar's comparators keep their own settings. RE2 uses its 8 MiB `max_mem`
+default and `rust/regex` uses a 100 MiB NFA limit and a 2 MiB lazy DFA
+cache.
 
-Reports from campaigns before row budgets ran native RE2 at its 8 MiB `max_mem`
-default and the crate at its 10 MiB `size_limit` and 2 MiB `dfa_size_limit`
-on every row. On a budgeted row the comparator's time can therefore differ
-from an earlier report because of the budget, not an engine change. Manifests
-that recorded a 96 MiB budget for `unicode/overlapping-words` english and
-russian ran those rows at 96 MiB in every engine with a memory limit, where
-native RE2 ran them on its DFAs instead of its NFA, and manifests that recorded
-one for RE2, Java, and Rust `dictionary/search/english-10` and its compile
-sibling ran native RE2 and the Rust crate there at 96 MiB too. Those rows now
-run at each engine's default, so native RE2's and the Rust crate's times
-differ from those reports for the same reason.
+For comparisons across captures, check the budget recorded in each manifest.
+Changing it can change an engine's route and measured time even when the
+engine itself is unchanged.
 
 ## Harness protocol
 
@@ -552,18 +512,11 @@ pass over the inputs, and each result is consumed with
 
 ### Statistics
 
-Public comparisons estimate mean operation cost. Average measured iteration
-costs within a process, independent processes within a host, and hosts with
-equal weights. Divide the candidate mean by the comparator mean. Historical
-median estimates remain available in the original captures and baseline
-diagnostic tables; never relabel an old aggregate as a new measurement.
-
-The public report shows approximate 95% percentile intervals from 4,000
-reproducible hierarchical bootstrap draws. Resample paired hosts together,
-then whole JVM forks within each host. Native repetitions within one invocation
-are one process, not independent forks. Before/after native invocations form
-two process observations. The [analysis instructions](../../benchmark-report/analysis/README.md)
-provide the exact estimator, limitations and independent replay command.
+Use the [published estimator](HOW_WE_MEASURE.md#timing-and-uncertainty).
+The [analysis instructions](../../benchmark-report/analysis/README.md)
+give the replay command and process grouping rules. Preserve the estimator
+recorded in each capture. Never present an old aggregate as a new
+measurement.
 
 In a campaign of work units, the unit replica takes the host's place: processes
 nest within a measured group of a unit attempt, and a row's independent samples
@@ -572,19 +525,11 @@ Different units may share a host. The
 [reduction rules](../../tools/re2-benchmark/baseline/REPORTING.md#inputs)
 define ownership and pairing.
 
-Three or four hosts cannot establish a distribution-free precision guarantee
-or rule out unobserved machine or compiler states. Show observed host and process
-ranges separately from intervals around a mean. An interval crossing parity
-means that this sample does not establish a winner; it is not a failed job or
-proof of equivalence. Never count individual iterations as independent hosts.
-A precise one-percent difference can establish a direction; there is no blanket
-five-percent tolerance for declaring a winner. Whether an established difference
-matters is a separate question, which the public report answers with its
-[significance tiers](#report-significance). Coefficients of variation describe
-execution variability and are not error bars on the estimated mean.
-A native control can identify shared changes, but different algorithms can
-respond differently to the same hardware. Native brackets do not measure the
-machine simultaneously with Java and cannot remove all environmental variation.
+Show observed host and process ranges separately from intervals around a
+mean. Coefficients of variation describe execution variability. Never count
+iterations as independent hosts. A native control can identify shared changes,
+but algorithms can respond differently to the same hardware. Native brackets
+measure the machine at a different time from Java.
 
 Show baseline and candidate times and their absolute difference alongside each
 ratio. Compare how costs grow with input size. A large percentage on a
@@ -605,25 +550,10 @@ Investigate when:
 
 ### Report significance
 
-The public report judges each comparison by two measures: Regulator's absolute
-time gap and the time ratio. The gap is per input byte for text-processing,
-literal-probe, and stress rows, and per call for all other rows. Everyday gaps
-are mostly a fixed cost per call, so a per-byte gap would depend on input
-length. The per-call thresholds are the per-byte thresholds at a typical
-everyday input of about 18 bytes, rounded.
-
-Each comparison falls in one of five symmetric tiers. Each tier has a symbol,
-so color is never the only cue:
-
-| Tier | Symbol and color | Rule |
-|---|---|---|
-| Tie | ≈, gray text | Any one of: a gap under 0.1 ns per byte or 2 ns per call; a ratio from 0.95 to 1.05; a range of per-host ratios that includes 1; a 95% ratio interval that includes 1 |
-| Clear win or loss | ▲ or ▼, full green or red | Not a tie, with a gap of at least 0.3 ns per byte or 5 ns per call and a ratio of at most 0.8 or at least 1.25 |
-| Modest win or loss | △ or ▽, pale green or red | Every other win or loss |
-
-A difference under the tie gap is too little for its ratio to say much about
-cost. Gains between Regulator variants, such as tuned over default or compiled
-over uncompiled, have no gap or host range, so their ratio and interval decide.
+Use the [report tiers](HOW_WE_MEASURE.md#significance-tiers) for individual
+comparisons. The per-call thresholds approximate the per-byte thresholds at
+a typical everyday input of about 18 bytes. A fixed call cost divided by
+input length would give a different gap for each length.
 
 ### Host check
 

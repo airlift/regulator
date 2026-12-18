@@ -1,8 +1,11 @@
-# Regulator 1.0 measurement quality
+# Regulator 1.0 measurement-quality evidence
 
-This assessment distinguishes measurement defects from execution variability.
-The measured library remains the published `io.airlift:regulator:1.0` artifact.
-The follow-up changes collectors, aggregation, and reporting, not the engine.
+This record covers the follow-up measurements of the published
+`io.airlift:regulator:1.0` artifact. The follow-up changed the collectors,
+aggregation and reporting while keeping the engine fixed. The hosts,
+cohorts and findings below belong to that campaign.
+
+For the current report, see [How we measure](HOW_WE_MEASURE.md).
 
 ## What needed repair
 
@@ -61,33 +64,11 @@ every fast or slow JVM in the original batch.
 
 ## What the numbers mean
 
-Each final numeric comparison estimates mean operation cost. The reducer
-averages measured iterations within each process, process means within each
-host, and host means equally. The reported ratio divides the candidate's mean
-cost by the comparator's mean cost. This includes recurring expensive work that
-an iteration median can conceal. The original median estimates and raw evidence
-remain available.
-
-The report shows approximate 95% intervals for the ratio and absolute costs.
-It resamples paired hosts together and whole independent processes within each
-host. Individual iterations are not independent host samples. Native repetitions
-from one process stay together. The calculation uses 4,000 deterministic draws
-and is independently reproducible from the archived normalized inputs.
-
-An interval containing 1 means the data do not establish which engine is
-faster. It does not establish equivalence. A well-measured one-percent difference
-can have a clear direction; a large uncertain point estimate does not receive
-an automatic winner label. No universal five-percent tolerance determines a win.
-The report's significance tiers ask a separate question: whether an established
-difference is large enough to matter. They show a ratio from 0.95 to 1.05, or a
-gap under 0.1 ns per byte or 2 ns per call, as a tie even when its direction is
-established.
-
-Three or four hosts provide limited coverage of possible machine and compiler
-states. The intervals describe observed sampling variation, not a guarantee
-that every future run falls inside them. Process ranges and coefficients of
-variation describe execution variability separately from uncertainty in the
-estimated mean.
+The 1.0 follow-up averaged iterations within each process, processes within
+each host and hosts with equal weight. The approximate 95% intervals used
+4,000 bootstrap draws, resampling paired hosts and then whole processes
+within hosts. Three or four hosts gave limited coverage of machine and
+compiler states. The original medians and raw evidence remain available.
 
 ![Precision of timing ratios before and after the follow-up](results-1.0/measurement-quality-precision.png)
 
@@ -173,12 +154,11 @@ utility in `benchmark-report/analysis` reproduces every public numeric estimate
 and interval from the archived inputs, and supports audit of the larger captured
 campaign.
 
-The public UI places `*` on an actual Regulator or comparator timing only when
-that timing's approximate 95% interval half-width exceeds 5% of its mean. It
-does not mark rows merely because a separate diagnostic found multiple stable
-states or a repeatability concern. Publishing only those cases would be a
-post-hoc selection; the diagnostic evidence and its interpretation stay here
-and in the private archive.
+The [timing marker](HOW_WE_MEASURE.md#timing-and-uncertainty) reflects
+only uncertainty in a mean. Marking just the timings where a separate
+diagnostic found multiple stable states or repeatability concerns would
+select cases after seeing the results. That evidence stays here and in
+the private archive.
 
 ## Extended-window checks
 

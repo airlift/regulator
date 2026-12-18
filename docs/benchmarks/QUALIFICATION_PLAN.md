@@ -102,16 +102,12 @@ Direct engine entry points belong to conditional diagnostics. Pin and record
 them when such a diagnostic is required; do not add them to the routine public
 release inventory.
 
-Native and Java benchmarks must use identical pattern bytes, input bytes,
-search windows, anchors, expected results, and deterministic random seeds. The
-native comparator runs as a direct C++ executable. An FFM binding would be a
-separate integration design and benchmark; it would not replace the direct
-native engine baseline.
+Match the pattern and input under the
+[language and input contracts](HOW_WE_MEASURE.md#what-the-clock-includes).
+Keep search windows, anchors, expected results and deterministic random
+seeds identical. The native comparator runs as a direct C++ executable.
+An FFM binding would be a separate integration benchmark.
 
-The language matrix and representation rules in
-[`LANGUAGE_COMPARISON_PLAN.md`](LANGUAGE_COMPARISON_PLAN.md) also apply. In
-particular, the JDK comparator receives precomputed `String` values representing
-the same logical Unicode text; decoding is not included in its engine timing.
 Retain the full public collection independently of the final page layout,
 including unsupported mappings, reproducible timeout receipts, raw
 per-fork/per-iteration measurements, and normalization denominators.
@@ -179,10 +175,8 @@ sample.
 
 ## Workload manifest
 
-The populations, comparator applicability, and reporting and weighting rules
-are defined in [`WORKLOAD_ORGANIZATION.md`](WORKLOAD_ORGANIZATION.md). A
-summary is the geometric mean over one platform's eligible rows, each row
-weighted equally, and populations are never combined into one overall score.
+Use the [workload definitions](WORKLOAD_ORGANIZATION.md) and the
+[summary and weighting rules](HOW_WE_MEASURE.md#how-to-read-the-readme).
 
 Store the final manifest as data, not duplicated Java and C++ constants. Every
 case has a stable identifier and records pattern bytes, input-generation seed,

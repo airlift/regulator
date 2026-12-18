@@ -45,8 +45,9 @@ Follow this path to adopt Regulator:
 | Document | Purpose |
 |---|---|
 | [Interactive benchmark report](https://airlift.github.io/regulator/benchmarks/) | Sortable results by language, platform, and native-memory or pure-Java route |
-| [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) | Benchmark execution and performance-analysis method |
-| [`benchmarks/WORKLOAD_ORGANIZATION.md`](benchmarks/WORKLOAD_ORGANIZATION.md) | Workload populations, comparator coverage, and aggregation rules |
+| [`benchmarks/HOW_WE_MEASURE.md`](benchmarks/HOW_WE_MEASURE.md) | Comparison rules, summary weights, timing uncertainty and report symbols |
+| [`benchmarks/METHODOLOGY.md`](benchmarks/METHODOLOGY.md) | Comparison contracts, measurement protocol and performance analysis |
+| [`benchmarks/WORKLOAD_ORGANIZATION.md`](benchmarks/WORKLOAD_ORGANIZATION.md) | Workload populations, comparator coverage and how to add cases |
 | [`benchmarks/MEASUREMENT_QUALITY.md`](benchmarks/MEASUREMENT_QUALITY.md) | Timing uncertainty, native controls, repaired protocols and reproduction for Regulator 1.0 |
 | [`benchmarks/QUALIFICATION_PLAN.md`](benchmarks/QUALIFICATION_PLAN.md) | Final Intel and Graviton qualification plan |
 | [AWS collection guide](../tools/re2-benchmark/aws/README.md) | Freeze, plan, run, recover, and budget machine-hours and cost (for maintainers) |

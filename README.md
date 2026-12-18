@@ -74,7 +74,8 @@ _Source: Regulator 2.3 preliminary results `d8bbbdd90e0f91f5592311176e5c325fc3ad
 
 See the [interactive benchmark report](https://airlift.github.io/regulator/benchmarks/)
 for individual workloads, Intel and Graviton results, absolute time differences,
-and pure-Java comparisons.
+and pure-Java comparisons. [How we measure](docs/benchmarks/HOW_WE_MEASURE.md)
+explains which rows enter the summary and how to read the results.
 
 Results depend on the pattern, input, pattern reuse, CPU architecture, and native
 memory access. Comparisons measure corresponding public operations using each
@@ -137,7 +138,7 @@ generates a dedicated hidden JVM class at compile time. The option is off by
 default and never changes results. `usesGeneratedBytecode()` reports whether a
 class was generated. When a caller binds the compiled pattern as a constant so
 the JIT can inline it, generated patterns typically run about 1.5–2× faster than
-the default compiled form; see
+the default interpreted form. See
 [Binding a compiled pattern](docs/reference/REGULATOR_API.md#binding-a-compiled-pattern).
 
 ## Documentation
