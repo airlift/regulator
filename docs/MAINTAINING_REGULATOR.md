@@ -48,11 +48,8 @@ intent. For inherited behavior, check what modern Joni and Oniguruma changed
 and why before classifying it as a bug.
 Record the judgment in the decisions file and the Trino regexp reference.
 
-For a Trino adoption proposal, follow the
-[integration guide](integrations/TRINO.md#correctness-evidence). Include
-Slice-relative offsets, zero-copy capture behavior, and cancellation
-expectations alongside the correctness and performance evidence.
-Trino owns migration and fallback decisions.
+For a Trino adoption proposal, see
+[Trino adoption proposals](#trino-adoption-proposals).
 
 For duplicated parser mechanics, check
 [all four frontends](coding-standards.md#parser-frontends).
@@ -305,6 +302,57 @@ JDK, compiler flags, comparators, workloads, measurements, aggregation rules,
 and limitations. Keep the complete campaign, diagnostics, failed attempts,
 and superseded cohorts in the private archive. Index them from the repository
 and exclude them from the public download.
+
+## Trino adoption proposals
+
+Trino owns migration and fallback decisions. A proposal must meet the
+[integration requirements](integrations/TRINO.md#adoption-requirements) and
+state Slice-relative offsets, zero-copy capture behavior, and cancellation
+expectations.
+
+Before adoption, run differential coverage against the exact Joni fork and
+Trino revision selected for the proposal. Cover:
+
+- every Trino regexp function
+- every Trino LIKE function and escape mode
+- compile success and failure for the published language
+- find, looking-at, and full-match behavior
+- numbered and named captures
+- empty matches and zero-length progress
+- replacement and split corner cases
+- non-zero Slice offsets
+- malformed UTF-8 inputs, and rejection of malformed UTF-8 patterns
+- concurrency and memory-budget failures
+
+The final performance comparison must use the frozen library candidate and the
+exact Trino Joni fork. Measure:
+
+- compile cost separately from repeated execution
+- contains, count, position, extract, extract-all, replace, and split
+- matching with and without captures
+- short, medium, page-sized, and large inputs
+- match absent, early, middle, late, and dense-candidate inputs
+- ASCII and representative UTF-8 data
+- constant and dynamic pattern lifecycles
+- retained memory and DFA reset behavior
+
+Run on current Intel and AWS Graviton systems. Report normal workload classes
+separately from extreme outliers. The
+[qualification plan](benchmarks/QUALIFICATION_PLAN.md) is the authoritative
+execution and acceptance protocol.
+
+A Trino proposal should contain:
+
+1. the exact library commit and dependency coordinates
+2. the supported-language document
+3. the complete differential result matrix
+4. final Intel and Graviton performance tables
+5. memory and concurrency behavior
+6. unsupported-pattern and documented-incompatibility migration policy
+7. the Trino-side adapter and function-test changes
+
+The proposal must explain compatibility, resource limits, and diagnostics as
+well as performance.
 
 ## Release checklist
 
