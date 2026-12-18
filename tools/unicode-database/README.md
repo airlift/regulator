@@ -1,100 +1,176 @@
 # Unicode database generator
 
-`generate.py` writes the Unicode data that Regulator reads at runtime from
-pinned Unicode Character Database (UCD) files. It is a maintenance tool,
-separate from the Maven build and the published JAR. The JAR carries its two
-outputs in `src/main/resources/io/airlift/regulator/unicode/`:
+`generate.py` builds the pinned Unicode data that Regulator reads at runtime
+from Unicode Character Database (UCD) files. It is a maintenance tool, separate
+from the Maven build and the published JAR. For the user-facing per-language
+Unicode policy and JDK differences, see
+[`docs/integrations/UNICODE.md`](../../docs/integrations/UNICODE.md).
 
-- `unicode-18.0.0.bin` holds properties, case mappings, and control names.
-- `unicode-names-18.0.0.bin` holds character names, loaded only for Java's
+The JAR carries two binary resources in
+`src/main/resources/io/airlift/regulator/unicode/`:
+
+- `unicode-18.0.0.bin` — properties, aliases, case mappings/folding, and
+  control names.
+- `unicode-names-18.0.0.bin` — character names, loaded only for Java's
   `\N{name}`. Consumers that do not need character-name lookups can omit this
   resource.
 
-No UCD file is committed. [`manifest.txt`](manifest.txt) lists the unicode.org
-URL and SHA-256 of each file the generator reads, and the version in those URLs
-is the version of the database. The comment at the top of `generate.py`
-documents the format. The database holds:
+No UCD text file is committed. [`manifest.txt`](manifest.txt) pins the
+unicode.org URL and SHA-256 of each input file; the version in those URLs is
+the database version. The header comment of [`generate.py`](generate.py)
+documents the binary format.
 
-- the simple case folding of `CaseFolding.txt`, statuses C and S, as orbits,
-  which RE2 and Rust patterns and their UTF-8 filtered collections fold with,
-  which give Trino patterns and `FilteredTrinoRegexp` their single-code-point
-  folds, and from which Java case-insensitive ranges take their closing
-  characters
-- the multi-character full case folding of `CaseFolding.txt`, status F, which
-  gives Trino patterns and `FilteredTrinoRegexp` their multi-code-point folds
-- the simple uppercase and lowercase mappings of `UnicodeData.txt`, from which
-  Java patterns and `FilteredJavaRegexp` fold, and the unconditional
-  multi-character mappings of `SpecialCasing.txt`, which with them normalize
-  Java property and character names
-- the General_Category of every assigned code point, from `UnicodeData.txt`,
-  and the Script of every code point `Scripts.txt` lists, which give RE2
-  patterns their Unicode property groups
-- the short name of each script, from `PropertyValueAliases.txt`, the Block of
-  every code point `Blocks.txt` lists, Bidi_Mirrored from `UnicodeData.txt`,
-  and the binary properties of `emoji/emoji-data.txt` and the subset of
-  `PropList.txt` that Java properties read, which with the categories and
-  scripts give Java and Trino patterns their Unicode properties and word
-  boundaries; Bidi_Mirrored and the emoji properties are also binary properties
-  of Rust patterns and of RE2 patterns with extended Unicode properties
-- the Name of every code point `UnicodeData.txt` names, and the
-  Unicode_1_Name of every control, which give Java's `\N{name}` its names
-- the Age of every assigned code point, from `DerivedAge.txt`, which gives Rust
-  and Trino patterns, and RE2 patterns with extended Unicode properties, their
-  Age property and tells the tests which code points the running JDK's Unicode
-  version assigns
-- every binary property of `PropList.txt` and `DerivedCoreProperties.txt`, the
-  names of every property, from `PropertyAliases.txt`, and the names of the
-  General_Category and Script values, from `PropertyValueAliases.txt`, which
-  give Rust and Trino patterns, and RE2 patterns with extended Unicode
-  properties, their Unicode properties and the names they resolve them by
-- the Script_Extensions of `ScriptExtensions.txt`, the Grapheme_Cluster_Break,
-  Word_Break, and Sentence_Break of the `auxiliary/` break property files, and
-  the names of the Age and break property values, from
-  `PropertyValueAliases.txt`, which give Rust patterns, and RE2 patterns with
-  extended Unicode properties, their other Unicode properties and the names
-  they resolve them by
+## Database contents
+
+| UCD source file(s) | Stored data | Consumers |
+|---|---|---|
+| `CaseFolding.txt` | Simple case-folding orbits (statuses C and S) and multi-character full folds (status F) | `CaseFolding` (RE2, Rust, Trino simple/full folding; Java range closing folds), `AtomCanonicalization` |
+| `UnicodeData.txt`, `SpecialCasing.txt` | Simple upper/lower mappings, unconditional multi-character upper/lower mappings, `General_Category`, `Bidi_Mirrored`, `Name`, control `Unicode_1_Name` | `CaseFolding.JAVA`, `UnicodeCase` (Java name normalization), `UnicodeGroups`, `JavaCharacterNames` |
+| `Scripts.txt`, `Blocks.txt`, `DerivedAge.txt` | `Script`, `Block`, and `Age` ranges | `UnicodeGroups`, `RegexpParser`, `JavaUnicodeProperties`, `TrinoUnicodeProperties`, `RustUnicodeProperties`, `TestJdkUnicodeAgreement` |
+| `PropList.txt`, `DerivedCoreProperties.txt`, `emoji/emoji-data.txt` | Every binary property (excluding enumerated `Indic_Conjunct_Break`) | `UnicodeGroups`, `JavaUnicodeProperties`, `TrinoUnicodeProperties`, `RustUnicodeProperties` |
+| `ScriptExtensions.txt`, `auxiliary/{Grapheme,Word,Sentence}BreakProperty.txt` | `Script_Extensions` and break properties | `RustUnicodeProperties`, `Re2` extended properties |
+| `PropertyAliases.txt`, `PropertyValueAliases.txt` | Property names/aliases and value aliases (`gc`, `sc`, `age`, break properties; script short names) | `JavaUnicodeProperties`, `TrinoUnicodeProperties`, `RustUnicodePropertyTables` |
+
+## Runtime design and caching
+
+`UnicodeDatabase` reads each binary resource once on first use and decodes each
+section lazily on its own first use. No production table is generated at Maven
+build time, and nothing reads Unicode data from the build or runtime JDK.
+
+- **Property resolution and caching.** `UnicodeGroups` builds immutable
+  `CharClass` values from stored ranges and caches them by canonical identity
+  for concurrent compilation. Each frontend layers its own names on top:
+  `RegexpParser.Parser.lookupUnicodeGroup` (RE2 default),
+  `RustUnicodeProperties` / `RustUnicodePropertyTables` (Rust and RE2 extended
+  properties),
+  `JavaUnicodeProperties` (Java and Trino's `java...` properties),
+  `TrinoUnicodeProperties` (Trino non-POSIX properties), and
+  `TrinoRegexpParser` (Trino POSIX names). Compiled character classes and
+  case-fold expansions become engine instructions; matching them performs no
+  property lookup.
+- **JDK formula fidelity.** `JavaUnicodeProperties` computes each JDK property
+  by the JDK's own formula over the database even when the database stores a
+  corresponding property such as `White_Space` or `Alphabetic`. The class
+  documents the JDK-specific code points and three earlier block names.
+  `IsWhite_Space` combines separators with U+0009–000D and U+0085.
+  `javaWhitespace` excludes the no-break spaces U+00A0, U+2007, and U+202F
+  from the separators and adds U+0009–000D and U+001C–001F. `IsAlphabetic`
+  combines letters, letter numbers, and `Other_Alphabetic`.
+- **Name resolution.** `JavaCharacterNames` trims characters up to U+0020 and
+  uppercases the name as `Character.codePointOf` does. It accepts UnicodeData
+  names, controls' `Unicode_1_Name` (with `BEL` for U+0007 and figment names for
+  U+0080, U+0081, and U+0099), and the JDK's block and hex form for other
+  assigned characters (`CJK UNIFIED IDEOGRAPHS 4E00`). It rejects other
+  aliases and derived range names such as `CJK UNIFIED IDEOGRAPH-4E00`.
+  `UnicodeCase` applies simple mappings and unconditional `SpecialCasing.txt`
+  mappings to Java names. Non-ASCII input can map to ASCII (`ß` to `SS`).
+  Lowercasing omits `Final_Sigma`, the one locale-independent condition,
+  because it chooses between two sigmas that never occur in ASCII names.
+  Trino property names are ASCII-only and Trino capture names forbid leading
+  `Nd`.
+- **Character-names encoding.** `unicode-names-18.0.0.bin` stores a word
+  dictionary (the 127 most frequent words take one-byte indexes) plus
+  prefix-shared token sequences with a single token for trailing code-point
+  suffixes, compressing the 41,232 Unicode 18.0 names from 1.1 MB of text to
+  247 KB (vs. 437 KB for plain front coding). Decoding on first `\N{name}`
+  builds word/index arrays and a lookup table (~1 MB heap).
+- **Case-folding tables.** Each `CaseFolding` rule builds its simple-fold and
+  orbit-successor two-stage tables once on first use (first case-folded compile
+  or filtered-collection canonicalization/atom build). RE2, Rust, and Trino
+  share the simple-folding tables. Java derives its own by applying simple
+  uppercase then simple lowercase. Each set of tables takes about 100 KB,
+  so a process that folds case in Java and any of the other three languages
+  holds two sets. Each table stores deltas only for 256-code-point blocks
+  with mappings, plus a shared zero block. Trino's `UnicodeFullCaseFold`
+  covers pinned Joni's 103 multi-character folds plus `U+1E9E` and `U+1DF95`.
+  It initializes separately on first use, including when folding a filtered atom
+  or non-ASCII text.
+  Full-fold literals compile to a shared-suffix program graph. Java's range
+  closing folds initialize separately for Unicode case-insensitive ranges.
+  They use simple folds whose targets do not map back to the source by either
+  case mapping, plus the JDK's `İ` to `i` and `ı` to `I`.
+- **Word-boundary flags.** A single two-stage `CodePointFlags` table is
+  built when a pattern first compiles a Java or Trino word boundary or a
+  Unicode word boundary in Rust. It has 4,352 blocks of 256 code points
+  deduplicated into 135 stored blocks (~52 KB total), with Latin-1 at offset 0
+  for direct lookup. Each byte stores Java/Rust word (`\p{IsWord}`), Trino word
+  (Java word without `Join_Control` plus Latin-1 `²³¹¼½¾`), `Mn`, and
+  `Character.isLetterOrDigit` flags. Java uses the latter two flags to find
+  the base of a nonspacing mark. RE2's ASCII `\b`/`\B` reads no table.
+- **Consumers.** `RegexpParser`, `TrinoRegexpParser`, `JavaRegexpParser`,
+  `RustRegexpParser`, `CharClassBuilder`, required-match analysis, single-byte
+  matcher optimizations, `EmptyOp`, `JavaCharacterNames`, `UnicodeCase`,
+  `AtomCanonicalization`, and `Prefilter`.
 
 ## Usage
 
-The generator needs Python 3.9 or newer and network access to unicode.org.
-From the repository root, run:
+Requires Python 3.9+ and network access to unicode.org. From the repository
+root:
 
 ```bash
 python3 -I tools/unicode-database/generate.py
 ```
 
-It downloads each file into `target/unicode-database/<version>/`, which Git
-ignores, and refuses a file whose SHA-256 differs from the manifest before
-parsing it. Inputs are only parsed, never evaluated. The output depends only on
-the manifest, the files it pins, and `generate.py`, so rerunning the generator
-changes nothing.
+The script downloads each file into `target/unicode-database/<version>/`
+(gitignored) and rejects any file whose SHA-256 differs from `manifest.txt`
+before parsing it. The script only parses the inputs. The output depends
+only on `generate.py`, `manifest.txt`, and the files the manifest pins.
+Rerunning with the same inputs produces byte-identical files.
 
-The generator also writes [`generated.txt`](generated.txt): the generation key,
-which is a SHA-256 of `generate.py` and `manifest.txt`, and the SHA-256 of each
-resource. Both resources embed the same key. `TestUnicodeDatabase` runs in
-every build without a network. It recomputes the key from the committed
-generator and manifest and hashes both committed resources, and fails if any
-differs from `generated.txt`. Rerun the generator after changing either file.
+`generate.py` also writes [`generated.txt`](generated.txt) with the generation
+key (SHA-256 of `generate.py` and `manifest.txt`, also embedded in both
+resources) and the SHA-256 of each resource. The offline test
+`TestUnicodeDatabase` fails if `generate.py`, `manifest.txt`, or either resource
+drifts from `generated.txt`. Rerun the generator after changing either input.
 
-`--check` writes nothing in the source tree. It downloads the files again,
-generates in memory, and fails unless both committed resources and
-`generated.txt` are byte-identical to the new ones:
+This command downloads fresh inputs and compares both resources and
+`generated.txt` byte-for-byte without changing the source tree.
 
 ```bash
 python3 -I tools/unicode-database/generate.py --check
 ```
 
 The [Unicode database workflow](../../.github/workflows/unicode-database.yml)
-runs `--check` only when the generator, its manifest, or the database changes.
-Ordinary builds never contact unicode.org.
+runs `--check` when the generator, manifest, or resources change. Ordinary
+builds never contact unicode.org.
+
+## Correctness contract
+
+The Unicode test suites verify the database and every language layer:
+
+1. `TestUnicodeDatabase` checks the offline generation key, resource digests,
+   and section decoding.
+2. `TestJdkUnicodeAgreement` checks Java categories, scripts, JDK blocks,
+   binary properties, `java...` properties (shared with Trino), Java and Trino
+   word-boundary classes, Java character names, name-normalization case
+   conversions, and Java case classes against the running JDK at every code
+   point assigned in the JDK's Unicode version, allowing only explicitly
+   listed changes in later Unicode versions. Case comparisons exclude mappings
+   to newer characters. The tests check aliases separately and require a new script
+   or block unknown to the JDK to contain no character the JDK assigns.
+3. `TestRe2UnicodeClasses` checks default RE2 names against upstream rules.
+   `TestRustRegexpGolden` checks Rust property lookup and errors against
+   pinned crate fixtures. `TestRe2Options` checks extended RE2 properties
+   against those fixtures and `RustRegexp`. Explicit expectations cover
+   version differences, including newer names that must keep compiling.
+4. `TestCaseFolding` checks closed simple-fold orbits and case mappings
+   exhaustively, allowing for dotted and dotless I in RE2 and Trino. It checks
+   word membership across each orbit for Java's Unicode `\w` and `\b` and
+   Trino's `\b`. `TestUnicodeFullCaseFold` checks Trino's full folds against
+   pinned Joni's 103 multi-character folds (plus `U+1E9E` and `U+1DF95`) and,
+   on Java 26+, against `String.UNICODE_CASEFOLD_ORDER` for every scalar the
+   JDK assigns. The test appends the same non-Latin-1 suffix to both strings
+   because JDK 26 compares two Latin-1 strings without folding the micro sign
+   to Greek small mu.
+5. Test failures name the property or case-equivalence class that changed so
+   JDK or Unicode upgrades can be diagnosed directly.
 
 ## Moving to a new Unicode version
 
-Moving to a new version changes every result that depends on the database.
+A version change can affect any result that depends on the database.
 
-1. Download each file the manifest lists, from the new version's `ucd/`
-   directory, into a fresh empty directory under `target/`, never into the
-   source tree:
+1. Download each file in `manifest.txt` from the new version's `ucd/` directory
+   into a fresh empty directory under `target/` (never into the source tree):
 
    ```bash
    version=19.0.0
@@ -115,28 +191,25 @@ Moving to a new version changes every result that depends on the database.
    ```
 
 2. Replace each URL and SHA-256 in `manifest.txt`.
-3. Run the generator. A row that no longer parses, a new status, or data that
-   breaks an assumption the comment at the top of `generate.py` lists fails the
-   generator, as does a binary property file that adds or drops a property;
-   review a new property before adding it to the generator's list. Change the
-   parser only for a documented change in the UCD file format.
+3. Run `python3 -I tools/unicode-database/generate.py`. Unparseable rows, new
+   statuses, broken assumptions documented in `generate.py`, or added/dropped
+   binary properties fail the generator; review any new property before adding
+   it to the generator's list, and change the parser only for a documented UCD
+   format change.
 4. Delete the previous `unicode-<version>.bin` and
-   `unicode-names-<version>.bin`, and set `UnicodeDatabase.UNICODE_VERSION` to
-   the new version.
-5. Set the version stated in both copies of `LICENSE-unicode.txt`.
-6. Update the version named in the docs, the filtered collections' Javadoc,
-   and this README; `git grep -n '18\.0'` lists them.
-7. Run the complete test suite. Explain every changed result, and record the
+   `unicode-names-<version>.bin`, and update `UnicodeDatabase.UNICODE_VERSION`.
+5. Update the version stated in both copies of `LICENSE-unicode.txt`.
+6. Update the version named in docs, filtered-collection Javadoc, and this
+   README (`git grep -n '18\.0'` lists them).
+7. Run the complete test suite. Verify that `UnicodeGroups.alphabetic()` still
+   equals the database's `Alphabetic`, explain every changed result, record
    accepted differences in `REGULATOR_DECISIONS.md` and the language
-   references. A change the new version makes to an older character, which
-   the JDK keeps until its own Unicode version catches up, is an expected
-   difference in `TestJdkUnicodeAgreement`.
-8. Check the Rust golden fixtures, which the regex crate records from its own
-   Unicode tables. A property or value name the new version adds is an
-   expected difference in `TestRustRegexpGolden`, and a hand-written case
-   whose characters the new version changes is replaced, as the
-   [golden tool's Unicode versions](../rust-regex-golden/README.md#unicode-versions)
-   describe.
+   references, and list in `TestJdkUnicodeAgreement` every change to a
+   character already assigned in the JDK's Unicode version.
+8. Check the Rust golden fixtures: add expected differences for new property or
+   value names in `TestRustRegexpGolden`, and replace any hand-written case
+   whose characters changed, as described in
+   [Unicode versions](../rust-regex-golden/README.md#unicode-versions).
 
 ## License
 
