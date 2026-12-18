@@ -7,19 +7,21 @@ and what adding support would require.
 
 ## Current execution contract
 
-Regulator's shared engine runs each search in time linear in its input, with
-bounded memory. It avoids the catastrophic worst cases of general
-ordered-backtracking engines. Operations over every match, such as `count`,
+For a fixed pattern, each engine run takes time linear in its input and uses
+bounded memory. One API call can run the engine several times.
+
+Operations over every match, such as `count`,
 repeated `find` calls, and replacement, repeat the search from each match end,
 or one character past an empty match, so their total can be quadratic when
 each search reads far past its match, as `a+b|a` does over a long run of `a`.
 RE2 and the Rust crate behave the same way.
 
-RE2's opt-in `setUtf8EmptyMatchBoundaries(true)` is an exception to
-linear-time search: a search that finds an empty match splitting a character
-searches again one byte later, so for a pattern that can match empty, a single
-one-shot search or `RegexpMatcher.find()` call can take time quadratic in its
-input.
+With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, the engine runs again
+one byte past an empty match that splits a UTF-8 character. Repeated retries
+can make a single one-shot search or `RegexpMatcher.find()` call quadratic.
+
+In Rust string mode, [ASCII `\B` or a pair of ASCII half boundaries](RUST_REGEXP.md#when-one-search-can-take-quadratic-time)
+can also trigger enough retries to make a single `find` call quadratic.
 
 `Re2`, `TrinoRegexp`, `JavaRegexp`, and `RustRegexp` reject recognized
 unsupported constructs at compilation. They do not retry with another language

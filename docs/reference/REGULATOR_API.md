@@ -356,7 +356,7 @@ a separate matcher per thread.
 | Repeated matching | Mutable `Matcher` | Mutable `RegexpMatcher` reusing captures and workspaces |
 | Replacement grammar | `$1`, `${name}`, backslash escaping | Native RE2 `\0`–`\9` in `Re2`; Trino `$1`/`${name}` (and lambda) in `TrinoRegexp`; none in `JavaRegexp` or `RustRegexp` |
 | Convenience APIs | Splits, streams, predicates, and `CharSequence` regions | Caller-owned capture buffers, multi-pattern matching, and Trino operations |
-| Worst-case execution | Ordered backtracking can take exponential time | Bounded working memory and linear time per search, except opt-in `Re2` `setUtf8EmptyMatchBoundaries(true)` can make one search quadratic. All-match loops can also be quadratic (see [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
+| Worst-case execution | Ordered backtracking can take exponential time | Each engine run takes linear time with bounded working memory. Retries can make a single `find` call quadratic with `Re2`'s opt-in `setUtf8EmptyMatchBoundaries(true)` or Rust string mode's ASCII `\B` or pair of ASCII half boundaries. All-match loops can also be quadratic (see [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
 
 After a nonempty match, iteration resumes at its end. After an empty match,
 it advances one code point in UTF-8 or one byte in RE2 Latin-1 and Rust byte
