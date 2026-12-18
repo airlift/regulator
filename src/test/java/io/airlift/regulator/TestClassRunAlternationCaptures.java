@@ -13,6 +13,7 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.joni.Regex;
 import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
 
@@ -25,6 +26,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
+import static io.airlift.regulator.TestingTrinoJoni.joniMatches;
+import static io.airlift.regulator.TestingTrinoJoni.joniPattern;
+import static io.airlift.regulator.TestingTrinoJoni.verifyOperations;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.util.stream.Collectors.joining;
@@ -46,7 +50,11 @@ public class TestClassRunAlternationCaptures
     // itself, one with named groups, one of a sparse class, one with more slots than the 64 the
     // group copy takes, and one whose branches differ in flags, admitted where the flag leaves
     // the class as it is. Then patterns that are one group around a run: a fixed run of 32, the
-    // shortest the compact route takes, a range of lengths, and one or more.
+    // shortest the compact route takes, a range of lengths, and one or more. Then repeated groups
+    // around a class whose program would write out the class at least 32 times: a fixed run of
+    // 32, a named range from one, whose one-member match is its own last member, a range with no
+    // maximum, and a range of a class that holds every non-ASCII character, so a malformed
+    // sequence can be its last member.
     private static final List<Expression> ELIGIBLE = List.of(
             new Expression(runs("\\p{L}", 14, 5)),
             new Expression(runs("\\p{Lu}", 3, 2)),
@@ -57,7 +65,11 @@ public class TestClassRunAlternationCaptures
             new Expression("((?i:\\p{L}){3})|(\\p{L}{2})", List.of(TestClassRunAlternationCaptures::java, TestClassRunAlternationCaptures::trino)),
             new Expression("(\\p{L}{32})"),
             new Expression("(\\p{L}{3,9})"),
-            new Expression("(\\p{L}+)"));
+            new Expression("(\\p{L}+)"),
+            new Expression("(\\p{L}){32}"),
+            new Expression("(?<letter>\\p{L}){1,32}"),
+            new Expression("(\\p{L}){32,}"),
+            new Expression("([^13579ACEGIKMOQSUWYacegikmoqsuwy]){2,40}"));
 
     private static final List<Slice> INPUTS = inputs();
 
@@ -76,7 +88,11 @@ public class TestClassRunAlternationCaptures
         // lengths that change class; a branch that is not a group around a run, a group inside
         // one, or a group beside the runs; a last length of zero; a pattern that is one group
         // around a fixed run of 31, one shorter than the compact route takes; a group with text
-        // before or after it, or inside another; a class too small for the compact route.
+        // before or after it, or inside another; a class too small for the compact route. Then
+        // repeated groups around a class: runs whose program would write out the class fewer than
+        // 32 times, which keep that small program, as a plus and its {1,} spelling do; a lazy
+        // range, a range or star that can match empty, which the counter does not take, a group
+        // around more than one class, a group inside the group, and text after the run.
         String overlappingWords = ELIGIBLE.getFirst().expression();
         List<Expression> ineligible = List.of(
                 new Expression("(\\p{L}{5})|(\\p{L}{6})"),
@@ -96,6 +112,19 @@ public class TestClassRunAlternationCaptures
                 new Expression("(\\p{L}+)x"),
                 new Expression("((\\p{L}+))"),
                 new Expression("([A-Za-z]{6})|([A-Za-z]{5})"),
+                new Expression("(\\p{L}){31}"),
+                new Expression("(\\p{L}){1,31}"),
+                new Expression("(\\p{L}){3,9}"),
+                new Expression("(\\p{L}){31,}"),
+                new Expression("(\\p{L}){2,}"),
+                new Expression("(\\p{L}){2,40}?"),
+                new Expression("(\\p{L})+"),
+                new Expression("(\\p{L}){1,}"),
+                new Expression("(\\p{L}){0,32}"),
+                new Expression("(\\p{L})*"),
+                new Expression("(\\p{L}\\p{L}){32}"),
+                new Expression("((\\p{L})){32}"),
+                new Expression("(\\p{L}){32}x"),
                 // Longest match, Latin-1, a case-insensitive RE2 or Unicode-case Java pattern, and
                 // Rust's swapped greed keep the program.
                 new Expression(overlappingWords, List.of(expression -> Re2.compile(utf8Slice(expression), Re2.Options.defaults().setLongestMatch(true)))),
@@ -103,6 +132,7 @@ public class TestClassRunAlternationCaptures
                 new Expression(overlappingWords, List.of(expression -> Re2.compile(utf8Slice(expression), Re2.Options.defaults().setCaseSensitive(false)))),
                 new Expression(overlappingWords, List.of(expression -> JavaRegexp.compile(utf8Slice(expression), JavaRegexp.Options.defaults().setCaseInsensitive(true).setUnicodeCase(true)))),
                 new Expression(overlappingWords, List.of(expression -> RustRegexp.compile(utf8Slice(expression), RustRegexp.Options.defaults().setSwapGreed(true)))),
+                new Expression("(\\p{L}){32}", List.of(expression -> RustRegexp.compile(utf8Slice(expression), RustRegexp.Options.defaults().setSwapGreed(true)))),
                 // RE2 and Rust fold \\p{L} to a class with more members, such as U+0345, and Trino
                 // keeps a folded class bracketed.
                 new Expression("((?i:\\p{L}){3})|(\\p{L}{2})", List.of(TestClassRunAlternationCaptures::re2, TestClassRunAlternationCaptures::rust)),
@@ -116,7 +146,8 @@ public class TestClassRunAlternationCaptures
 
     // The same expression with one more group, as a branch that never matches, keeps the program,
     // and so answers what the expression's own groups should be: an alternation gains a branch
-    // that is not a run, and a pattern that is one group around a run becomes an alternation.
+    // that is not a run, and a pattern that is one group around a run, or a repeated group around
+    // a class, becomes an alternation.
     @Test
     public void testCapturesMatchProgram()
     {
@@ -194,6 +225,35 @@ public class TestClassRunAlternationCaptures
         }
     }
 
+    // On malformed input a Trino pattern follows the shared engine rather than Joni, as
+    // TRINO_REGEXP.md describes under "Malformed UTF-8", so only well-formed inputs are compared.
+    @Test
+    public void testCapturesMatchJoni()
+    {
+        List<Slice> wellFormed = INPUTS.stream()
+                .filter(input -> Utf8.firstInvalidOffset(input) < 0)
+                .toList();
+        for (Expression eligible : ELIGIBLE) {
+            String expression = eligible.expression();
+            Regex oracle = joniPattern(expression);
+            verifyOperations(expression, TrinoRegexp.compile(utf8Slice(expression)), source -> joniMatches(oracle, source), wellFormed);
+        }
+    }
+
+    // A full match whose last member is a malformed sequence the class holds, in a Slice that
+    // starts inside its array. The shared inputs compare such a match with the program; this
+    // states its groups outright, since an offset error on both routes would agree.
+    @Test
+    public void testFullMatchInOffsetSlice()
+    {
+        Slice overlongLast = bytes("-bd", 0xE0, 0x80, 0x80, "-").slice(1, 5);
+        for (Function<String, CompiledPattern> language : LANGUAGES) {
+            int[] groups = new int[4];
+            assertThat(language.apply("([^13579ACEGIKMOQSUWYacegikmoqsuwy]){2,40}").matchesInto(overlongLast, groups)).isTrue();
+            assertThat(groups).containsExactly(0, 5, 2, 5);
+        }
+    }
+
     @Test
     public void testTrinoFunctions()
     {
@@ -221,7 +281,9 @@ public class TestClassRunAlternationCaptures
     @Test
     public void testCompilesOnCounterBudget()
     {
-        String sparseHighRuns = runs("[13579ACEGIKMOQSUWYacegikmoqsuwy\\x{100000}]", 2, 1);
+        String sparseHighClass = "[13579ACEGIKMOQSUWYacegikmoqsuwy\\x{100000}]";
+        String sparseHighRuns = runs(sparseHighClass, 2, 1);
+        String sparseHighGroup = "(" + sparseHighClass + "){1,32}";
         for (BiFunction<String, Long, CompiledPattern> language : List.<BiFunction<String, Long, CompiledPattern>>of(
                 (expression, maxMemory) -> Re2.compile(utf8Slice(expression), Re2.Options.defaults().setMaxMemory(maxMemory)),
                 (expression, maxMemory) -> JavaRegexp.compile(utf8Slice(expression), JavaRegexp.Options.defaults().setMaxMemory(maxMemory)),
@@ -245,16 +307,39 @@ public class TestClassRunAlternationCaptures
             assertThat(matcher.find()).isTrue();
             assertThat(List.of(matcher.start(1), matcher.end(1), matcher.start(2), matcher.end(2))).containsExactly(-1, -1, 2, 3);
             assertThat(matcher.find()).isFalse();
+
+            // So does a repeated group around that class, whose program of 32 copies of the class
+            // fits 160 KiB where its counter does not, and sets the group to the last member.
+            assertThat(language.apply(sparseHighGroup, (long) Re2.Options.DEFAULT_MAX_MEMORY).capturesOnClassRun()).isTrue();
+            program = language.apply(sparseHighGroup, 160L * 1024);
+            assertThat(program.capturesOnClassRun()).isFalse();
+            matcher = program.matcher(utf8Slice("AAA"));
+            assertThat(matcher.find()).isTrue();
+            assertThat(List.of(matcher.start(), matcher.end(), matcher.start(1), matcher.end(1))).containsExactly(0, 3, 2, 3);
         }
 
         // Rust's \w is a large Unicode class, and a pattern that is one group around 200 of them
-        // compiles to the counter, as the run does, where its program would need at least 39 MiB.
+        // compiles to the counter, as the run does, where its program would need about 39 MiB.
         // The group is the match.
         RustRegexp groupedRun = RustRegexp.compile(utf8Slice("(\\w{200})"));
         assertThat(groupedRun.capturesOnClassRun()).isTrue();
         RegexpMatcher wholeRun = groupedRun.matcher(utf8Slice("- " + "é".repeat(201)));
         assertThat(wholeRun.find()).isTrue();
         assertThat(List.of(wholeRun.start(), wholeRun.end(), wholeRun.start(1), wholeRun.end(1))).containsExactly(2, 402, 2, 402);
+
+        // A repeated group around the class compiles to the counter too, where its program, a copy
+        // of the class for each member, would need about 25.5 MiB. The group is the last member:
+        // here an ASCII letter after 149 two-byte ones. It compiles with the options it first
+        // failed under; the defaults take the same route.
+        Re2 repeatedGroup = Re2.compile(utf8Slice("(\\pL){150}"), Re2.Options.defaults()
+                .setExtendedUnicodeProperties(true)
+                .setAnyByteEscape(false)
+                .setUtf8EmptyMatchBoundaries(true)
+                .setEmptyMatchAfterMatch(false));
+        assertThat(repeatedGroup.capturesOnClassRun()).isTrue();
+        RegexpMatcher lastMember = repeatedGroup.matcher(utf8Slice("- " + "é".repeat(149) + "ab"));
+        assertThat(lastMember.find()).isTrue();
+        assertThat(List.of(lastMember.start(), lastMember.end(), lastMember.start(1), lastMember.end(1))).containsExactly(2, 301, 300, 301);
     }
 
     private static void assertSameMatches(RegexpMatcher actual, RegexpMatcher expected, int groupCount, String label)
@@ -336,6 +421,9 @@ public class TestClassRunAlternationCaptures
         inputs.add(bytes("абвгдеж", 0xD0));
         inputs.add(bytes("abcdef", 0xC0, 0x80, "ghijklmnopqrstuvwxyz"));
         inputs.add(bytes("abc", 0x80, "defghijklmnop", 0xE2, 0x82));
+        // An overlong encoding that a class of every non-ASCII character holds as its last member,
+        // in a Slice that starts inside its array.
+        inputs.add(bytes("-bd", 0xE0, 0x80, 0x80, "-").slice(1, 5));
         return List.copyOf(inputs);
     }
 

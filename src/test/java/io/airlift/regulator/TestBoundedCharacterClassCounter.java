@@ -426,8 +426,9 @@ public class TestBoundedCharacterClassCounter
         }
         // A lazy repeat, a repeat compiled for longest match, and a pattern with a capture build no
         // counter and keep the engine. Only the compact route decides captures on the counter, for
-        // an alternation of class runs or a pattern that is one group around a run (see
-        // TestClassRunAlternationCaptures); a run inside two groups keeps the engine.
+        // an alternation of class runs, a pattern that is one group around a run, or a repeated
+        // group around a large class (see TestClassRunAlternationCaptures). (\w)+, a plus of the
+        // group, keeps the engine, as a run inside two groups does.
         Slice words = utf8Slice("the quiet tea");
         for (Re2 re2 : List.of(Re2.compile(utf8Slice("\\w+?")), Re2.compile(utf8Slice("\\w+"), Re2.Options.defaults().setLongestMatch(true)), Re2.compile(utf8Slice("(\\w)+")), Re2.compile(utf8Slice("(?<w>\\w)+")))) {
             assertThat(re2.classMatchCounter()).as(re2.pattern().toStringUtf8()).isNull();

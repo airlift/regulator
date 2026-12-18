@@ -137,7 +137,7 @@ alternation can rule out the fixed-width matcher before the memory check.
 
 | # | Route | Admitted when | Rule |
 |---|---|---|---|
-| 1 | [Compact class counter](#class-run-counter) | Not longest-match; a large Unicode class repeat, a pattern that is one group around such a repeat, or a class-run alternation with captures (`CompiledPattern.compactRouteRegexp`, `BoundedCharacterClassCounter.analyzeCompactRoute`); counter plus a placeholder program within the forward share. Returns at once with shape `CLASS_RUN` | fits |
+| 1 | [Compact class counter](#class-run-counter) | Not longest-match; a large Unicode class repeat, a pattern that is one group around such a repeat, a repeat of 32 or more copies of one group around such a class, or a class-run alternation with captures (`CompiledPattern.compactRouteRegexp`, `BoundedCharacterClassCounter.analyzeCompactRoute`); counter plus a placeholder program within the forward share. Returns at once with shape `CLASS_RUN` | fits |
 | 2 | [Required prefix](#required-prefix) | The pattern is a concatenation of one or more start-of-text anchors followed directly by a literal (`Regexp.requiredPrefix`); a multiline `^` or a capture before the literal gives none, and a Trino full-case-fold literal qualifies only if its folds stay within ASCII | — |
 | 3 | Forward program | Always, from the suffix after any required prefix (`Compiler.compileNormalized`); prefix acceleration and the folded prefix run are configured on it, and the required prefix stays on the pattern (`CompiledPattern.requiredPrefix`) | throws if it does not fit |
 | 4 | Final-line OnePass tables released | A one-pass program has a Java or Trino final-line end. The tables return later if they yield | — |
@@ -785,7 +785,7 @@ zero in the table means the matcher keeps no groups beyond it.
 |---|---|
 | [Single-byte table](#single-byte-table-and-byte-run) | Group zero; the pattern has one |
 | Span search | Group zero; `CompiledPattern.groupZeroSpanSearch` (a `GroupZeroSpanSearch`): none with a single-byte table or class counter; else the first of the exact literal, literal alternation, literal set, dot-star literal, and fixed width |
-| [Class counter](#class-run-counter) | `CompiledPattern.classMatchCounter`, for group zero or a matcher that keeps the groups of a class-run alternation or of a pattern that is one group around a run |
+| [Class counter](#class-run-counter) | `CompiledPattern.classMatchCounter`, for group zero or a matcher that keeps the groups of a class-run alternation, of a pattern that is one group around a run, or of a repeated group around a class |
 | [Candidate start cursor](#candidate-start-cursor) | Group zero; none of the three above, and `CompiledPattern.createCandidateStartCursor` builds one |
 | [Group-zero forward cursor](#group-zero-forward-cursor) | No class counter, and the matcher keeps only group zero or the pattern has a tagged alternation program; built on first use |
 | Start-anchored [scan plan](#scan-plans) | Any matcher; no single-byte table and the plan is start-anchored |
@@ -1676,7 +1676,9 @@ One pass over runs of a character class, cut by the repeat bounds
 
 - **Compact route.** A greedy, nonempty, case-sensitive Unicode class
   repeat needs at least 32 ranges reaching past U+00FF. A fixed repeat
-  needs at least 32 copies. One capture can wrap the run, or branches
+  needs at least 32 copies. One capture can wrap the run, the run can
+  repeat the pattern's only capture around the class when it writes out
+  at least 32 copies, setting the group to the last member, or branches
   can capture fixed runs of the same class, decreasing by one at each
   branch (`ClassRunAlternationCaptures`). This leftmost-first route
   takes `CLASS_RUN` if the counter and its placeholder program fit the

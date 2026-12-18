@@ -2486,7 +2486,14 @@ comparisons and rebar's `unicode/codepoints` motivated the counter.
   Charge against the forward share. If it cannot fit, try compiling the
   program. Boolean find stops at the minimum. Anchored calls check that
   a run starts there and verify the requested boundaries.
-- **Captures.** One group around a compact run spans the match. For
+- **Captures.** One group around a compact run spans the match. A
+  counted repeat of the pattern's only group around such a class, as in
+  `(\pL){150}`, takes the counter only when its program would write out
+  the class at least 32 times, since those copies, not the capture,
+  exceed the budget. The group is the match's last member, which every
+  language sets from the last iteration. Shorter repeats and `+` of the
+  group, such as `(\pL){3,9}` and `(\pL)+`, keep their program, so grouped
+  and ungrouped runs may route differently. For
   [alternatives of captured runs](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures)
   of the same class in descending consecutive fixed lengths, the member
   count selects the group. This covers `unicode/overlapping-words`.
@@ -2559,6 +2566,13 @@ The counting loop sped up letter-run counts on r9g and r8i.
 - No-match `(\w{200})` on English loses to a fitting 96 MiB DFA on
   Graviton and Intel. At 48 MiB the program without that DFA loses to
   the counter. Plain `\w{200}` shares the counter route.
+- No-match `(\pL){40}` captures on English take 3.03 times as long on the
+  counter as on its program's DFA on r9g and 3.53 times on r8i in 2.4
+  development, because the counter reads each letter run to its end
+  before rejecting it as too short; its count is unchanged. No-match
+  `(\p{Greek}|\d){100}` captures take 1.086 times as long on r9g.
+- Routing `+` of a group to the counter slows sparse finds: rare
+  `(\p{Greek})+` in English rows took 1.64 times as long on r9g.
 - Omitting a separate DFA for sparse compact counts from 1 MiB slows
   synthetic Greek code-point counts on Graviton and Intel.
 - Skip the vector handoff after 64 or 128 run bytes. It hurt Intel

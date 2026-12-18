@@ -223,10 +223,11 @@ charges repetitions as written out and rejects most oversized expansions
 before building them. An expansion that does not fit throws
 `RegexpCompileMemoryLimitException` (so
 `(?:a{1000}){1000}` fails at the default budget). If the whole pattern is
-a long run of one large class or a group around it, as in `\w{1000}` or
-`(\w{1000})`, a class counter of about 116 KB can replace the expanded
-program. Regulator can also reject patterns the crate accepts. At the default
-24 MiB budget it rejects `\w{n}x` for `n` from 124 (just over 24 MiB) to 209
+a long run of one large class, a group around it, or a long repeat of a group
+around the class, as in `\w{1000}`, `(\w{1000})` or `(\w){1000}`, a class
+counter of about 116 KB can replace the expanded program. Regulator can also
+reject patterns the crate accepts. At the default 24 MiB budget it rejects
+`\w{n}x` for `n` from 124 (just over 24 MiB) to 209
 (the crate's max, needing about 41 MiB), and `(?:\w+\s){122}` (just over 24 MiB).
 
 ## Unsupported features

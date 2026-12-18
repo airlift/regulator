@@ -367,6 +367,18 @@ case("scan_plan_crlf_dot", "(?R)^x(.+)$", "x\u00e9b\r")
 window("scan_plan_window_anchored_after_start", "^x([^/]+)", "xx\u00e9b/c", 1, 7)
 window("scan_plan_window_url_before_end", "^https?://([^/]+)/", "https://h\u00f6st/p", 0, 13)
 
+section("Repeated groups around a class")
+# Regulator compiles a counted repeat of one group around a large class whose
+# program would write out the class at least 32 times to the class counter for
+# the run, and sets the group to the match's last member; a shorter repeat or a
+# plus of the group keeps its program.
+case("class_run_repeated_group_fixed", "(\\pL){150}", "- " + "\u00e9" * 149 + "ab")
+case("class_run_repeated_group_word", "(\\w){200}", "- " + "\u00e9" * 201)
+case("class_run_repeated_group_range", "(\\pL){3,9}", "ab \u00e9\u03bb\u042f\U0001D400\u03a9xyzw 1")
+case("class_run_repeated_group_plus", "(\\pL)+", "12 \u00e9\u03bba 3")
+case("class_run_repeated_group_named", "(?<letter>\\pL){3,9}", "\u03a9\u00e9 x\u03a9\u00e9\u03bb")
+case("class_run_repeated_group_malformed", "([^13579ACEGIKMOQSUWYacegikmoqsuwy]){2,40}", b"bd\xff\xc3\xa9f\xc3", "bytes")
+
 section("Bytes API: byte constructs")
 # Options ending in "bytes" select regex::bytes::Regex. "\xFF" in Unicode mode
 # is U+00FF, encoded as c3 bf.

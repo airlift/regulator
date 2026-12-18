@@ -34,7 +34,7 @@ import static io.airlift.regulator.ScanPlanRun.SCALAR_CANDIDATE_PREFIX_BYTES;
 final class BoundedCharacterClassCounter
 {
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(BoundedCharacterClassCounter.class);
-    private static final int COMPACT_ROUTE_MINIMUM_REPETITIONS = 32;
+    static final int COMPACT_ROUTE_MINIMUM_REPETITIONS = 32;
     private static final int COMPACT_ROUTE_MINIMUM_RANGES = 32;
     // A single member counts on the counter only where its first bytes make up at least this
     // share of English text, as those of (?s:.), [^\n], \w, and \pL do. The counter reads every
@@ -914,6 +914,20 @@ final class BoundedCharacterClassCounter
             members++;
         }
         return members;
+    }
+
+    /// Returns the offset in `input` where the last member of the run `[start, end)` begins, the
+    /// run holding at least one member. A counter that reads bytes takes each byte as a member. In
+    /// UTF-8 mode every member, malformed or not, is one ASCII byte or a lead byte followed only by
+    /// continuation bytes, so the member begins at the last byte before `end` that is not a
+    /// continuation byte.
+    int lastMemberStart(Slice input, int start, int end)
+    {
+        if (readsBytes) {
+            return end - 1;
+        }
+        int offset = input.byteArrayOffset();
+        return Utf8.previousCharacterStart(input.byteArray(), offset + start, offset + end) - offset;
     }
 
     // Returns whether the region lies within `input` and `start` lies within the region.
