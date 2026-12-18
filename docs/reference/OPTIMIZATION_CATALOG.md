@@ -1,20 +1,20 @@
 # Optimization catalog
 
-This catalog lists the performance optimizations in Regulator's engines and
-compilers and credits where each came from. An entry is a mechanism that
-skips work, does work in bulk, or swaps in a cheaper method, and it cites a
-measured win; the gates and fallbacks that guard a mechanism are part of its
-entry. Optimizations preserve each language's matching contract; Trino
-regular-expression routes agree with Joni on valid UTF-8 and with the shared
-engine on malformed input. Regulator is pure Java, with no JNI library or
-bundled native code. The only native memory it allocates is the DFA's optional
-pointer table, and only with native access; otherwise that table is a Java
-array, as [Runtime acceleration](REGULATOR_API.md#runtime-acceleration)
-describes. The [RE2 optimization registry](OPTIMIZATION_REGISTRY.md) gives the
-exact triggers of the RE2 mechanisms cited here by ID, and [Limits and
-defaults](REGULATOR_API.md#limits-and-defaults) gives the memory limits and
-defaults these optimizations work within. The [engine map](ENGINE_MAP.md)
-gives the order in which routes are chosen and what runs when one declines.
+Optimizations preserve each language's matching contract, including
+[Trino's documented differences from Joni](languages/TRINO_REGEXP.md#other-matching-differences-from-joni).
+
+Each entry explains a technique that skips work, does it in bulk or uses a
+cheaper algorithm. **Origin** credits its sources. **Where** names the main
+entry points. **Applies when** covers the conditions, gates and fallbacks
+that govern the technique. The [engine map](ENGINE_MAP.md) gives the route
+order, thresholds and fallback paths. **What it does** explains the
+mechanism and cites its measured effect.
+
+The [RE2 optimization registry](OPTIMIZATION_REGISTRY.md) gives the triggers
+for the RE2 mechanisms cited by ID. The API guide covers
+[limits and defaults](REGULATOR_API.md#limits-and-defaults) and
+[runtime acceleration](REGULATOR_API.md#runtime-acceleration), including the
+DFA's optional native pointer table.
 
 Most of these ideas were first built elsewhere: RE2, the Rust regex crate and
 its memchr and aho-corasick crates, Hyperscan, ClickHouse, .NET, Trino, and
@@ -41,10 +41,7 @@ Each entry's Origin line credits its sources with these labels:
   source.
 - **base RE2 [O-...]**: the RE2 mechanism an entry changes.
 
-Many of these optimizations were developed independently in Regulator, and we
-have done our best to find who implemented each one first. If we got one
-wrong, please [send a pull request][edit-catalog] that corrects this catalog;
-we want to give credit where credit is due.
+Please [send a pull request][edit-catalog] if a credit is missing or incorrect.
 
 ## Contents
 
@@ -68,8 +65,8 @@ we want to give credit where credit is due.
 
 ## Engine selection and early rejection
 
-Compile-time facts route each search to the cheapest engine that gives the same
-answer, or reject the input before any engine runs.
+Facts known at compile time can narrow the choice of engine or rule out a
+match before a search starts.
 
 ### Required-byte and match-length rejects
 
@@ -94,106 +91,35 @@ answer, or reject the input before any engine runs.
   [#103], [#138], [#147], [#154], [#188], [#193],
   [design][d-required-absence], [design][d-required-bytes],
   [design][d-min-inner-window]).
-- **Where:** `RequiredBytes.analyze`, `RequiredBytes.joinedLiteral`,
-  `RequiredBytes.containsLiteral`, `RequiredBytes.containsOneOf`,
-  `RequiredBytes.containsByte`,
+- **Where:** `RequiredBytes.analyze`,
   `CompiledPattern.shortWindowLacksRequiredBytes`,
-  `CompiledPattern.findOnScanPlan`,
-  `ScanKernelGenerator.ScanEmitter.emitBooleanFind`,
-  `CompiledPattern.mayCheckRequiredLiteralOnLongWindows`,
-  `CompiledPattern.checksRequiredLiteralOnLongWindows`,
   `CompiledPattern.longWindowLacksRequiredLiteral`,
-  `RegexpMatcher.restOfRegionLacksRequiredLiteral`,
-  `CompiledPattern.nearRequiredLiteralScansInLoop`, `RequiredBytes.indexIn`,
-  `RequiredBytes.admitsLongWindowSearch`, `RequiredBytes.indexOfOneOf`,
-  `InnerLiteralSearch.windowLacksLiteral`,
-  `CompiledPattern.matchOnOrdinaryEngine`, `RegexpMatcher.findGeneral`,
-  `ExpressionAnalysis.maximumSpanLength`, `CompiledPattern.count`,
-  `CompiledPattern.matchStartAnchoredScanPlan`,
-  `ScanKernelGenerator.KernelEmitter.defineAttempt`,
-  `ScanKernelGenerator.ScanEmitter.emitSpanLengthCheck`, `TrinoRegexp.count`,
-  `BoundedCharacterClassCounter.count`,
-  `BoundedCharacterClassCounter.contains`,
-  `Prog.computeByteMap`, `CompiledPattern.matchAnchoredSubmatch`,
-  `InnerLiteralSearch.search`, `InnerLiteralSearch.checksShortWindows`,
-  `CompiledPattern.findOnInnerLiteralSearch`,
-  `ScanPlan.findRequiredLiteralOperation`, `ScanPlan.containsRequiredLiteral`,
-  `VectorScanner.containsLiteral`
-- **Applies when:** Every regex language. Required bytes: windows under 256
-  bytes, and for a one-of set of two or three distinct bytes beside an inner
-  literal search only windows under that search's
-  [minimum](#reverse-inner-literal-search) where it is lower; not kept for
-  one-byte patterns that take the
-  [256-entry table](#group-zero-matcher-routes), nor, where the pattern
-  qualifies, as the single required byte a gated one-byte inner literal search
-  scans every window for, which the ordinary engine's full-Slice find runs
-  first instead; they yield to the forward DFAs, as
-  [Limits and defaults](REGULATOR_API.md#limits-and-defaults) describes.
-  Required literal on long windows: windows of 256 bytes or more in find,
-  count, the one-shot range searches, and RE2's `replaceAll`, for unanchored
-  patterns whose required bytes are an exact literal, or one of up to three
-  bytes, and that have no other literal search. An inner literal search
-  counts as one unless only the class-run proof admits it. A
-  [window literal search](#window-literal-search) also keeps the long-window
-  check, because finds that use BitState for captures, or that skip the DFA,
-  never run the window search. When the
-  [final-line reverse search](#reverse-only-search-for-a-final-line-end) is
-  available and the window ends its context, the check is deferred until that
-  search fails. A pattern whose every match spans at least 256
-  bytes keeps its literal for this check alone. A pattern kept from the check
-  by another literal route keeps the short-window check alone. If the full
-  charge does not fit beside the forward DFAs, the pattern keeps only the
-  short-window check when eligible and affordable, and otherwise no check. A
-  matcher reuses an occurrence until a find passes it. A matcher, and
-  `replaceAll` in one call, stop after eight scans in a row find the literal
-  or one-of bytes within 256 bytes of their start. Minimum length: windows
-  under 4 KiB, where longer ones skip the metadata load, matcher finds that
-  take the general route, and every count, generated or not. Maximum length:
-  patterns of bounded length anchored at both ends, in count, matcher finds,
-  start-anchored scan plans, and anchored ordinary-engine searches. First
-  byte: start-anchored, non-nullable programs with no assertion before the
-  first byte. Inner literal: find windows under the 64-byte minimum of a gated
-  search for a one-byte exact literal, which the ordinary engine's full-Slice
-  boolean find runs first, where the pattern qualifies.
-  Scan plans: unanchored plans not led by a literal, with a later
-  case-sensitive literal that every match passes
-- **What it does:** A pattern may record bytes every match holds: an ASCII
-  literal of two or more bytes, from one element or joined across adjacent
-  ones, such as `,z` in `(.*?,){13}z`, or up to three ASCII bytes of which
-  every match holds one. A window that lacks them returns no match before any
-  engine runs; Trino capture matchers and capture extractions run the check
-  before building the engine matcher. Full-Slice find of an unanchored scan
-  plan not led by a literal checks the window before the plan; a generated
-  class checks the plan's required literal there instead. The `RequiredBytes`
-  scan reads 8-byte words; when the first byte is rare, it loads the last
-  byte's word only for a word that holds the first byte. A single required
-  byte takes the same scan as the inner literal search's single-byte scan, two
-  words a step. A longer window is searched for an exact required literal
-  instead, with the vector pair scan from 1 KiB, or for any of the one-of
-  bytes, with the vector byte-set scan from 1 KiB; where an inner literal
-  search for one exact literal stands in for that check, the routes that skip
-  the search, BitState capture of groups and a skipped DFA, scan the window
-  for its literal instead. The same early answer comes
-  from three other facts. A window shorter than the pattern's minimum match
-  length fails before any engine setup, and so does a window longer than the
-  longest match of a pattern anchored at both ends (plus the final line
-  terminator its `$` or `\Z` also matches before: none in RE2 and Rust, a `\n`
-  in Trino, and up to three bytes in Java, such as U+2028). A start-anchored
-  search rejects a byte that cannot begin a match with one table load, before
-  OnePass or BitState setup. A gated one-byte inner literal search scans a
-  find window shorter than its minimum for a hit that passes the gates, so a
-  short line without one runs no DFA, and one with it falls back to the
-  ordinary engine, as for any first candidate near the window start; a
-  full-Slice find that ran the search first then runs the engine's forward
-  DFA, and where that fails its submatch engines, without running the search
-  again, or answers from the position automaton without the DFA while boolean
-  searches [skip a thrashing DFA](#thrashing-dfa-skipped-across-calls). A scan
-  plan, after its first failed attempt, checks once that a required literal
-  occurs in the rest of the input, testing its first and last
-  bytes in 16-byte blocks, and ends the search if it does not. The
-  required-byte reject takes ruff's `noqa` rows to 0.41 to 0.68 of their
+  `ExpressionAnalysis.maximumSpanLength`,
+  `ScanPlan.findRequiredLiteralOperation`
+- **Applies when:** Required bytes, length bounds or the first byte can rule out
+  a match before the engine runs.
+  [Required bytes](ENGINE_MAP.md#required-bytes),
+  [Match-length rejects](ENGINE_MAP.md#match-length-rejects).
+- **What it does:** A pattern can record an ASCII literal, including one
+  joined across adjacent elements such as `,z` in `(.*?,){13}z`, or up to
+  three ASCII bytes of which every match holds one. A missing requirement
+  rules out the entire window. Trino can even avoid building a capture
+  matcher. The `RequiredBytes` scan reads 8-byte words. When the first
+  byte is rare, it loads the last byte's word only for a word that holds
+  the first byte. A single required byte uses the inner literal scan, two
+  words a step. Long windows can use vector scans for an exact literal or
+  a set of bytes. Length bounds can also rule out a match. The maximum
+  span includes any trailing terminator allowed by a final-line assertion,
+  up to one LF in Trino or three bytes in Java (for example U+2028).
+  An anchored search can reject an impossible first byte with one table
+  lookup. A gated one-byte search can reject a short window
+  with no hit that passes its gates.
+  After its first failed attempt, a scan plan can check once for a required
+  literal in the remaining input, testing its first and last bytes in 16-byte
+  blocks. If the literal is absent, the search ends.
+  The required-byte reject takes ruff's `noqa` rows to 0.41 to 0.68 of their
   earlier time and lh3lh3's `uri-or-email` to 0.34 to 0.47
-  ([design][d-required-bytes]), and the long-window check takes the leipzig
+  ([measurements][m-required-bytes]), and the long-window check takes the leipzig
   `bounded-strings-ending-z` count-spans row from 14.7–25.6 ms to 0.48–0.57
   ms, 0.021 to 0.039 of its earlier time, in all four languages on Graviton
   and Intel ([#188]). The maximum-length reject takes rebar's
@@ -206,11 +132,11 @@ answer, or reject the input before any engine runs.
   ([SymbolicRegexMatcher.cs][dotnet-fixed-length]). Regulator: the nullable
   and one-character UTF-8 rules, and the forward DFA kept across a matcher's
   finds ([#77], [design][d-forward-cursor]).
-- **Where:** `CompiledPattern.findGroupZeroBoundary`, `Utf8.previousRuneStart`,
-  `Dfa.createGroupZeroForwardCursor`, `Dfa.searchGroupZeroForward`
-- **Applies when:** Fixed-length patterns; nullable patterns without
-  assertions, such as `.*`; one-character patterns such as `\pL` in UTF-8; the
-  kept forward DFA on repeated `find` without captures
+- **Where:** `CompiledPattern.findGroupZeroBoundary`,
+  `Dfa.searchGroupZeroForward`
+- **Applies when:** The end determines the start, or the pattern can match empty
+  at the search start without testing assertions.
+  [Group-zero cursor](ENGINE_MAP.md#group-zero-forward-cursor).
 - **What it does:** When every match has the same byte length, the start is
   the end minus that length. A nullable pattern with no assertion starts where
   the search started, and a one-character match that ends in a valid UTF-8
@@ -230,31 +156,20 @@ answer, or reject the input before any engine runs.
   the routes ahead of the ordinary engine are unchanged, and recovering group
   zero from the reverse match start ([design][d-trino-assertions]).
 - **Where:** `FinalLineEndLowering.lowerTerminalFinalLineEnds`,
-  `CompiledPattern.finalLineReverseRegexp`,
-  `CompiledPattern.matchOnOrdinaryEngine`,
   `CompiledPattern.searchFinalLineReverse`
-- **Applies when:** Trino `$`, and Java `$` and `\Z` under `UNIX_LINES`
-  (`(?d)`), are the last element of every alternative, through captures and
-  concatenations, with none anywhere else, and the program's only assertions the
-  DFA cannot run, in a pattern with no Java directional repetition (a counted
-  repeat whose match depends on the reading direction); the call is an
-  unanchored search, whether boolean, one-shot, or a matcher's find, whose
-  window ends its context; and the lowered reverse program fits the reverse
-  share. Group zero comes straight from the search only for a pattern that
-  cannot consume LF; any other call that needs groups runs the submatch engines
-  anchored at the found start. A reverse DFA that fails leaves the call to the
-  semantic program, after the long-window required-literal check deferred to it
-- **What it does:** A final-line `$` is an assertion the DFA cannot run, so
-  such a pattern had no reverse program and its unanchored searches ran
-  BitState or the Pike NFA across the whole window. Its reverse program now
-  compiles from the suffix with that `$` lowered to `\n?\z`, and the search
-  runs its longest-match DFA back from the window end, as RE2 runs an
-  end-anchored program: a window without a match is rejected, often within a
-  few bytes, a boolean call with no start to check stops at the first match
-  start it reaches, and otherwise the leftmost match start is found, where the
-  group-zero end is the window end or the final LF. When this search is
-  available and the window ends its context, the long-window required-literal
-  check is deferred until the search fails; every other window keeps it.
+- **Applies when:** Every branch ends with Trino `$` or, in Java with
+  `UNIX_LINES`, `$` or `\Z`. These are the only assertions the DFA cannot
+  run, and none occurs elsewhere. The program has no directional repetition.
+  An unanchored search reaches the end of its context.
+  [Reverse program](ENGINE_MAP.md#reverse-program),
+  [Ordinary engine](ENGINE_MAP.md#the-ordinary-engine).
+- **What it does:** The forward program keeps the final-line assertion.
+  The reverse program replaces it with `\n?\z`, so its longest-match DFA
+  can search backward from the window end. A miss often takes only a few
+  bytes. A boolean search with no start constraint can stop at the first
+  match. Otherwise the search finds the leftmost start. If the pattern
+  cannot consume LF, group zero ends at the window end or just before its
+  final LF. Other captures need an anchored pass from the start found.
   Timed against the 2.2 candidate before it and 2.1 in one round on Graviton
   and Xeon [#298], it ran Trino's rebar `\w$` and medium and hard rsc rows
   118,000 to 370,000 times faster on 1 MiB and 3,700 to 8,300 times on 32
@@ -277,29 +192,21 @@ answer, or reject the input before any engine runs.
   finds, the eligibility rule, and the bitset charged to the reverse budget
   for one operation ([design][d-match-start-set]).
 - **Where:** `RegexpMatcher.switchToMatchStartSet`,
-  `CompiledPattern.switchesToMatchStartSet`, `Dfa.collectMatchStarts`,
-  `Prog.matchStartSetDfa`
-- **Applies when:** The library's all-match operations (count and
-  `forEachMatch`, and Trino's extract-all, split, and replacements; a caller's
-  own find loop never switches) of group zero on the group-zero
-  forward cursor, whose first 64 finds advanced at most 64 bytes each on
-  average with at least 4 KiB of the region left, for a pattern whose finds
-  run both a forward and a reverse search, that has no literal route or
-  byte scan estimated selective on English text, and whose forward density
-  sample would turn no byte scan on in the rest of the region. A count
-  switches only where the pattern's own count route cannot answer, and a Trino
-  operation only where no span matcher answers it
+  `CompiledPattern.switchesToMatchStartSet`, `Dfa.collectMatchStarts`
+- **Applies when:** A library operation visits many closely spaced matches and
+  needs only group zero. A caller's own `find` loop never switches.
+  [Match start set](ENGINE_MAP.md#match-start-set).
 - **What it does:** One unanchored reverse many-match pass over the rest of
   the region marks every position where a match starts, in a bitset of at most
   1 MiB. Each later find takes the first marked start at or after its position
   and runs one anchored first-match search there for the end, in place of an
   unanchored forward search and a reverse search for the start. The switch is
-  final for the operation; a pass that quits, fills its cache, or does not fit
-  leaves the operation on its find-by-find search. A pass quits at its first
+  attempted once per operation. A pass that quits, fills its cache or fails
+  to fit leaves the operation on its find-by-find search. A pass quits at its first
   step whose transition must be read from the text, a Unicode `\b` beside a
   byte outside ASCII, so those operations keep the find-by-find search. On
   `03-date` it takes the forward DFA from 8.1 steps a find to 4.6, with one
-  reverse step a byte in place of 4.2 a find; its time is pending measurement.
+  reverse step a byte in place of 4.2 a find; these counts measure work alone.
 
 ### Prefilter tree walked from the matched atoms
 
@@ -321,15 +228,11 @@ answer, or reject the input before any engine runs.
   and no other source was found. Regulator: the find runs only for a candidate
   whose capture search can skip the DFA, so a candidate on any other route,
   even the winner, runs one search.
-- **Where:** `PrefilterTree.regexpMatches`, `PrefilterTree.Builder.build`,
-  `PrefilterTree.EntrySet`, `PrefilterTree.AndCounts`,
-  `FilteredPatterns.firstMatchResult`,
+- **Where:** `PrefilterTree.regexpMatches`, `FilteredPatterns.firstMatchResult`,
   `FilteredPatterns.Verifier.findResultSkipsDfa`
-- **Applies when:** Every filtered collection's candidate selection with at
-  least one matched atom; a collection whose prefilters are all single atoms
-  skips the AND and OR walk and collects the matched atoms' patterns directly.
-  The find before capturing applies to a `firstMatchResult` candidate with
-  capturing groups that qualifies for an anchored capture search
+- **Applies when:** At least one atom matched. Single-atom prefilters can report
+  candidates directly.
+  [Set searches](ENGINE_MAP.md#re2set-and-filtered-collections-matching).
 - **What it does:** The build numbers atoms, ORs, and ANDs in three ranges and
   packs each entry's parents and patterns into flat arrays, merging repeated
   children and replacing an operator with one distinct child by that child. A
@@ -375,24 +278,12 @@ so the automata run only where a match can be.
   after it exits, the fixed UTF-8 pair rule, the periodic-literal rule, and the
   64-byte cutoff on Trino exact-literal spans ([#14], [#87], [#140], [#141],
   [design][d-prefix-vector]).
-- **Where:** `Prog.prefixAccel`, `Prog.prefixAccelNoFoldCaseFrontAndBackSwar`,
-  `Prog.prefixAccelStrategy`, `VectorPrefixScanner.find`,
-  `VectorPrefixScanner.findPair`, `VectorPrefixScanner.findPairMasked`,
-  `VectorPrefixScanner.pairDifference`, `Prog.pairOffset`,
-  `Prog.adjacentPairOffset`, `CompiledPattern.findExactLiteralSpan`,
-  `CompiledPattern.exactLiteralSpanUsesPrefixScan`, `LiteralMatchKernel.find`
-- **Applies when:** Case-sensitive prefixes of two or more bytes in unanchored
-  searches, every regex language; the fused vector loop on windows of at least
-  1 KiB with the Vector API and the probe at byte 0, otherwise SWAR or the
-  first-byte scan; the continuation-byte pair for UTF-8 literals whose
-  non-ASCII first character ends before the literal's last byte; the adjacent
-  pair for literals whose smallest period is at most half their length; an
-  exact-literal span, in Trino's span operations and in
-  every language's group-zero matcher finds and one-shot searches, with fewer
-  than 64 bytes left in the Slice after the search start uses `Slice.indexOf`
-  instead, unless the probe byte moved;
-  the masked pair
-  compare on x86 with 64-byte vectors only
+- **Where:** `Prog.prefixAccel`, `Prog.prefixAccelStrategy`,
+  `VectorPrefixScanner.find`
+- **Applies when:** An unanchored search has a case-sensitive prefix of at least
+  two bytes.
+  [Prefix acceleration](ENGINE_MAP.md#prefix-acceleration),
+  [Exact literal](ENGINE_MAP.md#exact-literal).
 - **What it does:** A candidate must hold the prefix's first and last bytes
   before the whole prefix is compared. RE2 tests them 32 bytes at a time with
   AVX2; Regulator tests them with the Vector API on long windows, with 8-byte
@@ -446,30 +337,12 @@ so the automata run only where a match can be.
   skip bound the engines share ([#195]), and a run behind a transparent start
   literal that the literal's candidate cursor scans for in its place ([#235]);
   base RE2 [O-PROG-006].
-- **Where:** `Prog.prefixAccelFoldCase`,
-  `Prog.prefixAccelFoldCaseFrontAndBackSWAR`, `Prog.findFoldCaseSwar`,
-  `ByteFrequencies.foldedProbePair`, `VectorPrefixScanner.findFoldCase`,
-  `Prog.usesDenseFoldCaseScan`, `VectorPrefixScanner.findFoldCaseDense`,
-  `VectorPrefixScanner.findFoldCasePair`,
-  `VectorPrefixScanner.findFoldCaseDensePair`,
-  `VectorPrefixScanner.findFoldCaseSve`,
-  `VectorPrefixScanner.findFoldCaseDenseSve`,
-  `Regexp.foldedRunsForAccel`, `Compiler.foldedRunForAccel`,
-  `Regexp.foldedRunsBehindStartLiteral`, `Prog.FoldedStartRun`,
-  `Dfa.searchFoldedRunCandidateBoundary`,
-  `Prog.configureFoldCasePrefixRun`, `Prog.prefixAccelFoldCaseBehindLead`
-- **Applies when:** `(?i)` ASCII prefixes; the vector form from 1 KiB, with the
-  in-loop kernel for probe pairs that the distribution that chose them
-  predicts in 15% or more of vectors, as for common pairs in 64-byte vectors.
-  Folded runs: case-insensitive patterns under Unicode case folding with no
-  folded prefix, or whose folded prefix stops at a letter whose fold leaves
-  ASCII, such as `k` or `s`, which also match the Kelvin sign and the long s,
-  when the run's pair is rarer, and a prefix run that every match starts with
-  only where vectors hold fewer than 64 bytes. A run behind a [transparent
-  start literal](#transparent-start-literal), under any case folding, for that
-  literal's candidate cursor, when its pair is more than four times rarer than
-  the pair the literal's search probes. Either run of three bytes only when an
-  ASCII letter the selected distribution rates rare leads it
+- **Where:** `Prog.prefixAccelFoldCase`, `ByteFrequencies.foldedProbePair`,
+  `VectorPrefixScanner.findFoldCase`, `Compiler.foldedRunForAccel`
+- **Applies when:** A folded ASCII prefix or a rarer folded run can identify
+  candidates even when Unicode folds prevent a longer ASCII prefix.
+  [Prefix acceleration](ENGINE_MAP.md#prefix-acceleration),
+  [Transparent start literal](ENGINE_MAP.md#transparent-start-literal).
 - **What it does:** A case-insensitive prefix keeps RE2's 9-byte cap, but is
   scanned for two of its folded bytes a SWAR word or vector at a time. The
   pair is the prefix's first and last bytes unless two bytes at least two
@@ -531,13 +404,11 @@ so the automata run only where a match can be.
 - **Origin:** Adapted from memchr ([default_rank.rs][memchr-rank]). Regulator:
   one moved probe under a four-times-rarer rule, the uniform default, and the
   English and JSON presets ([#13]).
-- **Where:** `ByteFrequencies.probeOffset`, `ByteFrequencies.englishText`,
-  `ByteFrequencies.fromCounts`, `Prog.prefixAccelProbe`
-- **Applies when:** Case-sensitive multi-byte prefixes with an ASCII first
-  byte, and multi-byte scan-plan leading literals, opt-in through
-  `Options.setByteFrequencies`; the start literal and class filters, an inner
-  literal search's set filter and class-pair choice, and required bytes always
-  use English
+- **Where:** `ByteFrequencies.probeOffset`, `Prog.prefixAccelProbe`
+- **Applies when:** The caller supplies byte frequencies and a prefix or leading
+  scan-plan literal has a better probe than its first byte.
+  [Prefix acceleration](ENGINE_MAP.md#prefix-acceleration),
+  [Scan plans](ENGINE_MAP.md#scan-plans).
 - **What it does:** The probe moves off byte 0 only to the literal's rarest
   later byte, and only when that byte's probability under the configured byte
   distribution, which defaults to uniform, is less than a quarter of byte 0's.
@@ -555,8 +426,11 @@ so the automata run only where a match can be.
   progress plus 64 bytes, kept as one biased position ([#18], [#99]).
 - **Where:** `LiteralSearchKernel.chargeFailedCandidate`,
   `LiteralSearchKernel.findKmp`, `Prog.finishWithKmp`
-- **Applies when:** The contains search, case-sensitive prefix scans of two
-  or more bytes; scan-plan leading literals keep their own scan
+- **Applies when:** Failed verifications in a contains or case-sensitive prefix
+  search are expensive relative to the distance scanned. Leading scan-plan
+  literals use their own scan.
+  [Literal search kernel](ENGINE_MAP.md#literal-search-kernel),
+  [Prefix acceleration](ENGINE_MAP.md#prefix-acceleration).
 - **What it does:** The bytes that failed candidates compare are charged
   against the search's progress. The running total is kept as one position, so
   the check is a single compare. Once failed candidates have compared more
@@ -572,10 +446,10 @@ so the automata run only where a match can be.
   [start.rs][ra-start]). Regulator: the DFA candidate cursor and the NFA skip
   ([#96]).
 - **Where:** `Prog.buildTransparentStartLiteral`, `Prog.skipToStartCandidate`,
-  `Dfa.createLiteralCandidateStartCursor`,
-  `Dfa.searchFoldedRunCandidateBoundary`
-- **Applies when:** Shapes such as `(?m)^lit` and `\blit`, literals of 2 to 64
-  bytes
+  `Dfa.createLiteralCandidateStartCursor`
+- **Applies when:** An assertion precedes a literal that starts every match, as
+  in `(?m)^lit` or `\blit`.
+  [Transparent start literal](ENGINE_MAP.md#transparent-start-literal).
 - **What it does:** When a pattern begins with line or word assertions and
   then a literal, the scan finds the literal and the engine checks the
   assertion from the byte before each hit. The NFA skips to the literal when
@@ -608,43 +482,12 @@ so the automata run only where a match can be.
   [#152], [#193], [design][d-class-pairs], [design][d-min-inner-window],
   [design][d-count-literal-end]).
 - **Where:** `InnerLiteralSearch.analyze`, `InnerLiteralSearch.search`,
-  `InnerLiteralSearch.hasNoEarlierMatch`, `Dfa.searchAnchoredWithStop`,
-  `InnerLiteralSearch.findLiteralSetMember`,
-  `InnerLiteralSearch.usesVectorSearch`, `InnerLiteralSearch.asciiClassPair`,
-  `InnerLiteralSearch.hasNoEarlierMatchAcrossLastByte`,
-  `InnerLiteralSearch.findClassPairMember`,
-  `VectorByteSetScanner.findClassPair`, `InnerLiteralSearch.findInnerLiteral`,
-  `InnerLiteralSearch.isClassRunPrefix`,
-  `InnerLiteralSearch.minimumSearchBytes`,
-  `CompiledPattern.searchesInnerLiteralWindow`,
-  `InnerLiteralSearch.searchForCount`, `InnerLiteralSearch.countEnd`,
-  `Dfa.searchReverseCandidateExists`
-- **Applies when:** Find and count in every regex language, only when the
-  prefix cannot hold an earlier match or, in leftmost-first searches, is a
-  class run, and not for a one-byte literal that is a letter, digit, or
-  whitespace; a class run whose minimum is two or more characters needs
-  one-byte characters, and a pattern of the
-  [dot-star literal span](#dot-star-literal-span) matcher's shape, such as
-  `.*lit.*`, is left to that matcher and takes no inner literal search; the
-  vector forms from 1 KiB with the Vector API; class pairs only for required
-  pieces that are neither a literal nor a literal set; find windows and
-  counted texts of at least 64 bytes for a class pair or one-byte literal, 96
-  for a longer single literal, 256 for a literal set, and 1 KiB for a set
-  behind a class run that only the class-run proof admits, since below them
-  the literal's scan costs more than the DFA; from 64 bytes for a count of a
-  set not behind a class run, whose one search continues across many matches.
-  Guards against quadratic rescans, and a first hit that passes the byte gates
-  within 64 bytes of the start, hand the search back to the ordinary engine. A
-  count skips the forward confirmation only for exact literal bytes whose
-  matches all end at the literal's end: all members have the same byte length,
-  and the literal is followed only by elements that match nothing but the
-  empty string, without an assertion, and by `\b` after a literal ending in a
-  word byte, with an ASCII byte that is not a word byte after the hit. One of
-  five proofs must also bound the literal: a single literal the prefix cannot
-  consume every byte of, a prefix of fixed byte length, the class-pair proof,
-  the separator at the prefix's end with an ASCII byte before the hit, or the
-  class-run proof for a single literal before that `\b`, when every ASCII byte
-  of the run's class is a word byte
+  `InnerLiteralSearch.hasNoEarlierMatch`, `InnerLiteralSearch.searchForCount`,
+  `InnerLiteralSearch.countEnd`
+- **Applies when:** A required piece inside a pattern lets a search recover the
+  leftmost start by looking backward. Short windows usually favor the DFA
+  because the literal scan costs more.
+  [Inner literal search](ENGINE_MAP.md#inner-literal-search).
 - **What it does:** For a required literal in the top-level sequence, the
   search finds the literal, runs the prefix backward to the leftmost start,
   and confirms forward. A case-insensitive ASCII letter in the prefix consumes
@@ -669,12 +512,12 @@ so the automata run only where a match can be.
   and resumes at the literal's end; over the byte gates alone, that takes
   `literal-suffix-nosom` counts to 0.59 to 0.63 of their time,
   `quotes-bounded` to 0.89 to 0.90, `shing` to 0.92 to 0.94, and
-  `word-ending-nn` to 0.96 to 0.98 ([design][d-count-literal-end]). Long
+  `word-ending-nn` to 0.96 to 0.98 ([measurements][m-count-literal-end]). Long
   searches for one exact ASCII literal use the vector byte-set scan for one
   byte and the vector pair scan otherwise. Leipzig `shing` and mariomka
   `email` counts take 0.06 to 0.10 of their earlier time ([#90]), class pairs
   take `quotes-bounded` to 0.54 of the start-byte scan's time on Intel and
-  0.74 on Graviton ([design][d-class-pairs]), and the class-run proof takes
+  0.74 on Graviton ([measurements][m-class-pairs]), and the class-run proof takes
   finds of `\w+[?!.]["']` in 300-byte to 2 KiB chunks of `sherlock.txt` to
   0.03 to 0.28 of their time without it and rebar's `leipzig/word-ending-nn`
   to 0.11 to 0.12 ([#193]). With each literal kind's minimum window, per-line
@@ -691,14 +534,10 @@ so the automata run only where a match can be.
   with gate-rejected hits kept out of the near-start and reread fallbacks
   ([#152], [design][d-byte-gates]).
 - **Where:** `InnerLiteralSearch.searchGated`,
-  `InnerLiteralSearch.passesByteGates`, `InnerLiteralSearch.suffixGate`,
-  `Prog.boundaryPositionByteSets`
-- **Applies when:** Prefixes that cannot match empty, or literals followed by
-  one ASCII class or a word boundary or non-boundary; the gate on the byte
-  before the literal is dropped if it admits the literal's first byte, and the
-  following gate if it admits its last byte. A search falls back after at
-  least 64 gate-rejected hits when the bytes from the search start to the
-  current hit average fewer than 8 per rejected hit
+  `InnerLiteralSearch.passesByteGates`, `InnerLiteralSearch.suffixGate`
+- **Applies when:** The bytes next to a required literal are constrained. Dense
+  rejected hits can make the extra checks too expensive.
+  [Inner literal search](ENGINE_MAP.md#inner-literal-search).
 - **What it does:** The reverse prefix program supplies the bytes that can end
   the prefix, and those up to three bytes further back where it limits them,
   walked with assertions read as empty. A hit is skipped before either DFA
@@ -714,7 +553,7 @@ so the automata run only where a match can be.
   its earlier time and `before-after-holmes` to 0.71 to 0.76, and the gates
   further back and the `\b` gates take `word-ending-nn` counts to 0.34 to
   0.37, `tom-sawyer-huckle-fin-prefix-long` to 0.43 to 0.55, and the Holmes
-  rows to 0.91 to 0.96 ([design][d-byte-gates]).
+  rows to 0.91 to 0.96 ([measurements][m-byte-gates]).
 
 ### Window literal search
 
@@ -741,20 +580,10 @@ so the automata run only where a match can be.
   and yielding to wide start filters of one or two literals
   ([design][d-window-literal]).
 - **Where:** `WindowLiteralSearch.analyze`, `WindowLiteralSearch.search`,
-  `WindowLiteralSearch.searchExists`, `Dfa.searchAnchoredEarliestWithStop`,
-  `WindowLiteralSearch.fallsBackNearStart`,
-  `CompiledPattern.countWindowLiteralMatches`
-- **Applies when:** Unanchored, leftmost-first find and count in every regex
-  language, for patterns with no inner literal search and no transparent start
-  literal, whose every match holds one exact ASCII literal of 3 to 64 bytes
-  within 255 bytes of its start, such as an alternation whose alternatives
-  each hold it after a prefix of bounded width; find windows and counted texts
-  of at least 96 bytes; not where the first-match DFA scans a start literal
-  filter of one or two literals with 64-byte vectors. A first hit near the
-  search start, a failed DFA, or anchored work past half the bytes passed,
-  plus 64 bytes, hands the search back to the ordinary engine, and while
-  boolean searches [skip a thrashing DFA](#thrashing-dfa-skipped-across-calls)
-  a boolean find skips the search and leaves the find to that skip
+  `WindowLiteralSearch.searchExists`
+- **Applies when:** Every match contains the same literal within a bounded
+  distance of its start, even across alternatives with different prefixes.
+  [Window literal search](ENGINE_MAP.md#window-literal-search).
 - **What it does:** `Tom.{10,25}river|river.{10,25}Tom` has no literal
   prefix, but every match holds `river` within 103 bytes of its start, 28
   where a dot is one byte. The search scans for the literal and, at each hit,
@@ -816,39 +645,12 @@ These filters skip to the next byte, or byte sequence, that can begin a match.
   [#43], [#148], [#201], [design][d-small-byte-set],
   [design][d-once-per-count], [design][d-start-class-filter]).
 - **Where:** `Prog.buildStartByteCandidates`,
-  `Dfa.canUseStartByteAcceleration`, `Dfa.buildStartByteScanSet`,
-  `Dfa.searchForwardScanAcceleration`, `VectorByteSetScanner.find`,
-  `VectorByteSetScanner.findThree`, `VectorByteSetScanner.findRange`,
-  `VectorByteSetScanner.buildNibbleTables`,
-  `VectorByteSetScanner.findNibbleTable`, `Dfa.findByteSet`,
-  `ScanPlanRun.scan`,
-  `VectorScanner.findRunStop`, `ScanPlanRun.matchMinimum`,
-  `ScanPlanRun.findCandidate`, `VectorScanner.findRunCandidate`,
-  `Dfa.isByteCandidateScanProductive`,
-  `VectorByteSetScanner.shouldSampleCandidateDensity`,
-  `Dfa.selectEveryMatchCountByteScanSet`, `Dfa.countStartSampleCandidates`,
-  `StartClassFilter.build`, `Prog.buildStartOffsetByteSets`,
-  `VectorByteSetScanner.findClassSequence`, `Dfa.findByteSetCandidate`
-- **Applies when:** Unanchored forward searches whose start set is selective;
-  every scan-plan run, and run-led unanchored plans; the DFA's vector forms
-  with the Vector API from 1 KiB, and scan-plan runs' vector scans at any
-  length; the nibble form also serves the Aho-Corasick root skip and the
-  class-run counter. Before a start-byte scan from 64 KiB,
-  or a vector set scan from 4 KiB, the DFA samples four 16-byte windows spread
-  over the input, and dense samples skip the scan or demote it to a scalar
-  membership scan; sets of up to three bytes are sampled only on vectors wider
-  than 128 bits. A `count` samples once at its start, with a wider second
-  sample for borderline cases; a vector choice holds for the whole count, and
-  a scalar choice is resampled by later searches. A start literal or class
-  filter skips that sample, though long searches still sample its
-  productivity. The start class filter replaces the start set's own scan on
-  unanchored forward DFA searches of at least 1 KiB with the Vector API and no
-  start literal filter of one-bit groups. The start class filter's start set
-  needs a vector scan of its own and English text holding it at least once in
-  500 bytes, and its first two or three byte ranges, taken as independent, an
-  English estimate of at most a sixteenth as often as the start bytes and under
-  once in 500 bytes. The third offset is checked only when it narrows the
-  pair's estimate at least four times
+  `Dfa.searchForwardScanAcceleration`, `ScanPlanRun.scan`,
+  `StartClassFilter.build`
+- **Applies when:** A sparse set of bytes identifies possible starts or ends of
+  runs. Consecutive classes can narrow a common start set.
+  [Start-byte scans](ENGINE_MAP.md#start-byte-scans),
+  [Start class filter](ENGINE_MAP.md#start-class-filter).
 - **What it does:** The DFA scans to the next byte that can leave its
   unanchored start state, runs from there, and resumes the scan when it
   returns to the start state. The byte set is built on first use, and the scan
@@ -895,28 +697,11 @@ These filters skip to the next byte, or byte sequence, that can begin a match.
   nibble kernel, the density estimate and adoption gates, and the x86-only
   short shift under C2 ([#89], [#98], [#110], [#142],
   [design][d-start-filter]).
-- **Where:** `Prog.buildStartPositionByteSets`, `StartLiteralFilter.build`,
-  `StartLiteralFilter.canMerge`, `StartLiteralFilter.find`,
-  `Dfa.buildStartLiteralFilter`,
-  `VectorByteSetScanner.shouldFilterRareStartsWithTwoLiterals`,
-  `VectorByteSetScanner.findTwoLiterals`,
-  `VectorByteSetScanner.findTwoExactLiterals`,
-  `VectorByteSetScanner.findLiteralNibbles`,
-  `VectorByteSetScanner.findLiteralNibblesOneLoad`,
-  `StartLiteralFilter.buildNibbleTables`,
-  `VectorSupport.SHIFT_NIBBLES_AS_SHORTS`, `VectorSupport.hasAvx512Vbmi`
-- **Applies when:** Vector API; in the DFA, vector scanning from 1 KiB and
-  scalar filtering on shorter windows, except filters selected only for vector
-  scans; the literal alternation matcher from 64 bytes. The DFA adopts the
-  filter only when its estimated stop density is at most a quarter of the
-  start-byte scan's and the start set has at most 16 bytes; a start set with
-  estimated English frequency below 5% also needs more than three start bytes
-  that are not one range, or at most two groups and 64-byte vectors. Where a
-  start class filter is admitted, the filter takes groups of one bit, and
-  yields to the class filter when they give none. The nibble kernel needs 16
-  to 64 lanes; its one-load form needs Linux x86 with 64-byte vectors whose
-  first `/proc/cpuinfo` flags line lists `avx512vbmi`
-  (`VectorByteSetScanner.ONE_LOAD_NIBBLES`)
+- **Where:** `StartLiteralFilter.build`, `StartLiteralFilter.find`,
+  `Dfa.buildStartLiteralFilter`
+- **Applies when:** A few leading literals distinguish candidates more sharply
+  than the start bytes alone and the Vector API is available.
+  [Start literal filter](ENGINE_MAP.md#start-literal-filter).
 - **What it does:** For at most eight groups of leading literals of three or
   more bytes, the filter tests three positions per group at once and stops
   only where all three fit some group, a superset of the literals' starts; the
@@ -966,25 +751,12 @@ checks, and folded-byte scans stay on a fixed 128-bit species.
   runs on non-ASCII bytes ([#43], [#132], [#134], [#135], [#152],
   [design][d-sve]).
 - **Where:** `VectorSupport.sve128`, `VectorPrefixScanner.sveMatches`,
-  `VectorPrefixScanner.findFoldCasePair`,
-  `VectorPrefixScanner.findFoldCaseDensePair`,
-  `VectorPrefixScanner.findFoldCaseSve`,
-  `VectorPrefixScanner.findFoldCaseDenseSve`,
-  `VectorScanner.findRunStopSve`, `VectorByteSetScanner.findTwoSve`,
-  `VectorByteSetScanner.findTwoLiteralsSve`,
-  `VectorByteSetScanner.findTwoExactLiteralsXor`,
-  `VectorByteSetScanner.findClassPairSve`,
-  `VectorByteSetScanner.findClassSequencePairSve`,
-  `VectorByteSetScanner.findClassSequenceTripleSve`,
-  `VectorScanner.findRe2RunStop`,
-  `VectorScanner.findRe2SetStop`
-- **Applies when:** aarch64 with 128-bit SVE; NEON and x86 compare each probe
-  and combine with AND or OR, except that x86 with 64-byte vectors compares a
-  single literal's second prefix byte under the first byte's mask, as the
-  [front-and-back prefix scan](#front-and-back-prefix-scan) describes, and
-  takes the XOR form for the start literal filter's check of two literals
-  without case masks. The RE2 run stop runs on every platform, for runs that
-  accept non-ASCII characters, such as `[^,]*`, in RE2, Java, and Rust plans
+  `VectorByteSetScanner.findTwoExactLiteralsXor`, `VectorScanner.findRe2RunStop`
+- **Applies when:** On 128-bit SVE, scans combine probes before comparing.
+  NEON, x86 and other SVE widths compare each probe separately, with two
+  exceptions on 64-byte x86 vectors described in the engine map.
+  RE2 run stops use the XOR form on every platform.
+  [Vector API](ENGINE_MAP.md#vector-api).
 - **What it does:** Each candidate byte is XORed with its probe, the
   differences are joined with OR (all must match) or a lane-wise unsigned
   minimum (any may match), and the result is compared with zero once. This
@@ -1020,27 +792,15 @@ checks, and folded-byte scans stay on a fixed 128-bit species.
   normalization with final-line forms ([#28], [#33], [#80], [#118], [#155],
   [design][d-boolean]).
 - **Where:** `LiteralSearchKernel.skipToContainsCandidate`,
-  `LiteralSearchKernel.verifyContainsCandidates`,
-  `LiteralSearchKernel.findContains`, `Prog.findLiteral`,
-  `LiteralSearchKernel.findSingleByte`, `Prog.indexOfSWAR`,
-  `LiteralSearchKernel.findSingleByteTail`, `OrderedLiteralMatcher.matches`,
-  `CompiledPattern.selectBooleanPlans`,
-  `ExpressionAnalysis.buildLiteralSequence`
-- **Applies when:** Contains and dot-star literals in every language whose
-  table fits the DFA budget, in windows of at least 64 bytes, where shorter
-  windows take `Slice.indexOf`; outside Trino, literals of up to 64 bytes also
-  yield to the forward DFAs, as
-  [Limits and defaults](REGULATOR_API.md#limits-and-defaults) describes;
-  start, inner, and window literal searches take the fused vector pair scan
-  instead from 1 KiB with the Vector API. Ordered literals in Trino and LIKE,
-  and in RE2 and Rust finds over byte gaps; one-byte literal searches and the
-  probe-byte scan of case-sensitive prefixes; literal boolean plans for
-  patterns that normalize to one literal sequence
+  `LiteralSearchKernel.findContains`, `LiteralSearchKernel.findSingleByte`
+- **Applies when:** A search needs a literal anywhere in a gap or window, or one
+  probe byte of a prefix.
+  [Literal search kernel](ENGINE_MAP.md#literal-search-kernel).
 - **What it does:** The literal's first and last bytes are tested a word at a
   time in a loop that makes no calls. Candidates are verified out of line with
-  8-byte word compares, two 4-byte reads, or single bytes. Every language's
-  contains search, boolean contains plans, dot-star spans, and LIKE `%lit%`
-  use this scan with its KMP handoff instead of `Slice.indexOf`, whose
+  8-byte word compares, two 4-byte reads, or single bytes. Contains plans,
+  dot-star spans and LIKE `%lit%` can use this scan with its KMP handoff
+  in place of `Slice.indexOf`, whose
   repeated failed comparisons can cost the input length times the literal
   length, and `%a%b%c%` uses the ordered-literal matcher on the same kernels.
   A one-byte literal is broadcast into a word, XORed with the input, and found
@@ -1063,12 +823,12 @@ checks, and folded-byte scans stay on a fixed 128-bit species.
   load, [memchr.rs][memchr-generic]). Regulator: the words held in LIKE pattern
   fields, the rare-plan split under C2's inline limit, and the unchecked reads
   ([#10], [#24], [#81], [#153], [design][d-short-like]).
-- **Where:** `LiteralMatchKernel.shortLiteralWidth`,
-  `LiteralMatchKernel.matchesShortLiteralAt`, `ScanPlan.Step.matches`,
-  `ScanPlan.Builder.emit`,
-  `TrinoLikePattern.matches`, `TrinoLikePattern.matchesComplex`
-- **Applies when:** LIKE equality, prefix, and suffix tests, interpreted and
-  generated; scan-plan literal operations
+- **Where:** `LiteralMatchKernel.matchesShortLiteralAt`,
+  `ScanPlan.Step.matches`, `TrinoLikePattern.matches`
+- **Applies when:** A LIKE equality, prefix or suffix test, or a scan-plan
+  operation, compares a short literal at a known position.
+  [Short literal in two words](ENGINE_MAP.md#short-literal-in-two-words),
+  [Scan plans](ENGINE_MAP.md#scan-plans).
 - **What it does:** A literal of 1 to 16 bytes is compared as its first and
   last word, of the width that `shortLiteralWidth` picks, which overlap when
   needed. The reads skip `Slice` bounds checks. A LIKE pattern holds its
@@ -1091,16 +851,11 @@ checks, and folded-byte scans stay on a fixed 128-bit species.
   [#193], [#226], [design][d-like], [design][d-gen-like],
   [design][d-class-count]).
 - **Where:** `LiteralSearchKernel.skipToContainsCandidate`,
-  `LiteralSearchKernel.findSingleByte`, `RequiredBytes.containsOneOf`,
-  `BoundedCharacterClassCounter.countUtf8`, `Prog.indexOfSWAR`,
-  `Prog.indexOfEitherSWAR`, `Prog.findFoldCaseSwar`,
-  `Prog.prefixAccelNoFoldCaseFrontAndBackSwar`,
-  `Prog.prefixAccelFoldCaseFrontAndBackSWAR`,
-  `TrinoLikeKernelGenerator.LikeEmitter.lowBitsField`,
+  `BoundedCharacterClassCounter.countUtf8`,
   `TrinoLikeKernelGenerator.LikeEmitter.broadcastOperand`
-- **Applies when:** every SWAR word loop of the zero-byte test; the class-run
-  counter's on aarch64 only, as are generated LIKE's first- and last-byte
-  broadcasts
+- **Applies when:** A word loop repeatedly tests for a zero byte. The class
+  counter and generated LIKE broadcasts use the field form only on AArch64.
+  [Vector API](ENGINE_MAP.md#vector-api).
 - **What it does:** aarch64 cannot encode the subtraction of
   `0x0101010101010101` as an immediate, and C2 rebuilt the constant with four
   instructions on every word, even from a local holding the literal. Each loop
@@ -1130,11 +885,11 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   ([section 9][gm-exact-division]). Regulator: Java object rows, with the
   tagged integer table kept for cold paths and integer loops, and the
   divide-free row index ([#149], [design][d-row-index]).
-- **Where:** `Dfa.DfaInstance.stateReferences`,
-  `Dfa.searchForwardContinuation`, `Dfa.DfaInstance.computeTransition`,
-  `Dfa.DfaInstance.stateIndex`, `Dfa.DfaInstance.stateIndexMultiplier`
-- **Applies when:** Every DFA; a search steps on object rows when no pointer
-  table or paired row serves it
+- **Where:** `Dfa.DfaInstance.stateReferences`, `Dfa.searchForwardContinuation`,
+  `Dfa.DfaInstance.computeTransition`
+- **Applies when:** Every DFA has object rows. A search uses them directly when
+  no pointer table or paired row covers the step.
+  [DFA step forms](ENGINE_MAP.md#dfa-step-forms).
 - **What it does:** Each state is an `Object[]` row whose slots point at next
   rows, so a step is one load and a `null` slot leaves for the cold path. A
   parallel `int[]` holds each transition as a state offset with tagged
@@ -1143,7 +898,7 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   index by a shift for the row width's power-of-two factor and a multiply by
   the inverse of its odd part, with no divide. Flat `int[]` tables indexed by
   state and class ran about 20 to 30% slower than object rows
-  ([design][d-native]), and the divide-free index ran safe-mode
+  ([measurements][m-native]), and the divide-free index ran safe-mode
   `everything-greedy` count-spans in 0.89 to 0.90 of the divide's time on
   Graviton and 0.80 on Intel, measured before the heap pointer table took that
   row ([#149]).
@@ -1158,18 +913,12 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   chains of states, are the closest analog. Regulator: a bounded,
   budget-charged, self-disabling two-byte table in a lazy DFA ([#1], [#9],
   [design][d-paired]).
-- **Where:** `Dfa.searchForwardPairs`, `Dfa.searchForwardPairsAfterMiss`,
+- **Where:** `Dfa.searchForwardPairs`,
   `Dfa.DfaInstance.rebuildPairedTransitions`,
-  `Dfa.DfaInstance.selectPairedRows`, `Dfa.DfaInstance.recordPairedSearch`
-- **Applies when:** Forward searches of at least 256 bytes from a non-matching
-  start state, when no prefix, long anchored prefix, or
-  start-byte scan route takes the search; not reverse or many-match programs;
-  never alongside a pointer table, which waits while paired rows exist and
-  turns pairing off once allocated. After 16 paired-loop matches in a row
-  that each end fewer than 16 bytes from the search start, the next search
-  that requests paired rows or a pointer table releases the rows; pairing
-  returns at the next cache reset unless the DFA holds a pointer table, has
-  one withheld, or has given one back
+  `Dfa.DfaInstance.recordPairedSearch`
+- **Applies when:** A forward search or count can amortize composing two
+  transitions. Pairing and the pointer table share a budget and cannot coexist.
+  [DFA step forms](ENGINE_MAP.md#dfa-step-forms).
 - **What it does:** Composed two-byte transitions advance two bytes per load. A
   missing paired entry falls back to the one-byte transitions, and a
   first-match search decodes a pair that holds a match and keeps pairing with
@@ -1208,48 +957,12 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   under a linear work budget ([#1], [#9], [#84], [#120], [#144], [#152],
   [#163], [#176], [#202], [design][d-count-self-loop],
   [design][d-self-loop-skips], [design][d-candidate-cursor]).
-- **Where:** `Dfa.scanSelfLoopTransitions`,
-  `Dfa.DfaInstance.selfLoopExitByteSet`, `Dfa.DfaInstance.selfLoopStayRanges`,
-  `VectorByteSetScanner.findOutsideRanges`,
-  `Dfa.searchForwardSampledSelfLoops`, `Dfa.shouldSampleSelfLoopTransitions`,
-  `Dfa.scanMatchingSelfLoopTransitions`,
-  `Dfa.scanMatchingSelfLoopTransitionsBackward`, `Dfa.skipReverseSelfLoop`,
-  `Dfa.searchAnchoredWithStop`, `Prog.hasLoop`,
-  `VectorByteSetScanner.findLast`, `VectorByteSetScanner.findLastHighBitOr`,
-  `Dfa.searchForwardCountSelfLoopScan`,
-  `Dfa.DfaInstance.countSelfLoopExitByteSet`,
-  `VectorByteSetScanner.findHighBitOr`, `Dfa.countHandoffKeepsPairedRows`,
-  `VectorByteSetScanner.shortScanCount`, `Dfa.createCandidateStartCursor`,
-  `Dfa.searchAnchoredCandidate`,
-  `RegexpMatcher.createLongSearchCandidateStartCursor`
-- **Applies when:** The exit-byte scans need the Vector API; the sampled
-  loop's identity test, matching-run stepping, and the candidate-start cursor
-  do not. Non-matching byte-level loops such as `\C*` or Latin-1 `[^\n]*`, or
-  loops that stay on up to four byte ranges such as `[A-Z]*`, in end-anchored
-  or full-match searches of at least 64 KiB outside the paired loop, once 64
-  sampled cached transitions are at least 90% self-loops; forward matching
-  self-loops in the paired continuation, candidate-start checks, and
-  inner-literal confirmation; reverse searches of at least 64 bytes from a
-  non-matching start, with no byte limit and no earliest-match request, where
-  a reverse search looks for a matching self-loop only when the program has a
-  loop or can match empty; `count` of shapes such as `.*(x|y).*` or
-  `.*[^A-Z]|[A-Z]` from 64 bytes, which stops trying the scan after 8 searches
-  in a row that reach no eligible loop or scan only stay runs under 16 bytes;
-  a stopped scan uses an existing pointer table, where only a productive
-  search requests one and an unproductive search requests paired rows
-  instead, and a productive search takes paired rows only when no pointer
-  table can exist or paired rows are requested or built; the candidate-start
-  cursor on reusable first-match matchers of capture-free, variable-length
-  patterns without anchors or assertions, which falls back to the forward and
-  reverse searches once its confirmations exceed a linear work budget or one
-  runs past 128 transitions. After four scans in a row that each skip fewer
-  than 16 bytes, a loop steps byte by byte instead, except that a search of
-  the count route without a pending match whose scans have skipped at least
-  half its bytes, after those short scans or a walk that reaches no eligible
-  loop, steps a stretch and scans again; the stretch starts at 256 bytes,
-  doubles while the scans since the last re-arm stop paying, and starts over
-  when they pay, and once it reaches 8 KiB, scans that skip under half of the
-  bytes covered hand the search off
+- **Where:** `Dfa.scanSelfLoopTransitions`, `Dfa.searchForwardSampledSelfLoops`,
+  `Dfa.scanMatchingSelfLoopTransitions`, `Dfa.skipReverseSelfLoop`,
+  `Dfa.searchForwardCountSelfLoopScan`
+- **Applies when:** Most bytes keep the DFA in the same state. The Vector API
+  lets a search skip to the first byte outside the loop.
+  [Self-loop exit-byte scans](ENGINE_MAP.md#self-loop-exit-byte-scans).
 - **What it does:** A non-matching state that loops on every byte except 1 to
   3 exit bytes, or whose staying bytes form one to four ranges of at most 128
   bytes, vector-scans to the next byte that leaves it, and the sampled loop
@@ -1282,35 +995,27 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   literal occurrence whose check quit and resuming the cursor after it ([#64],
   [#76], [#242], [design][d-trino-assertions]).
 - **Where:** `Dfa.DfaInstance.computeTransition`, `Dfa.DfaInstance.quits`,
-  `Dfa.dfaEmptyFlags`, `Dfa.DfaInstance.startFlags`,
-  `CompiledPattern.matchOnOrdinaryEngine`, `RegexpMatcher.findGeneral`,
-  `RegexpMatcher.settleQuitCandidate`,
-  `CompiledPattern.matchQuitCandidateInto`,
-  `Dfa.searchLiteralCandidateBoundaryReportingQuits`
-- **Applies when:** Rust Unicode `\b` and `\B`; Java and Trino `\b` and `\B`.
-  After 4 DFA quits in a row, a matcher skips the DFA for the rest of its
-  input; its group-zero forward cursor counts toward the same streak and is
-  skipped with the DFA. A quit is settled only in a pattern whose matches have
-  a longest length, by a cursor that searches the literal itself, and a settle the
-  cursor's work budget cannot cover falls back; a pattern with no longest
-  match, such as `\bfoo\w*`, and a cursor that scans for a folded start run
-  keep the streak. A transition that must quit throws before taking the lock and is never
-  stored, so other readers never see a quit state
-- **What it does:** In a program whose word boundaries decode characters, the
-  DFA once quit whenever a state that needs any assertion met a non-ASCII byte
-  before or after it; it now decides those neighbors itself, as
+  `RegexpMatcher.settleQuitCandidate`
+- **Applies when:** A word assertion can require character information
+  unavailable from the current transition. A quit leaves that part of the search
+  to another engine.
+  [Lazy DFA](ENGINE_MAP.md#lazy-dfa),
+  [Candidate start cursor](ENGINE_MAP.md#candidate-start-cursor).
+- **What it does:** The DFA can decide word boundaries even when the
+  neighbors are non-ASCII, as
   [Unicode word assertions decided on the DFA](#unicode-word-assertions-decided-on-the-dfa)
-  describes, and quits only on malformed text. Elsewhere ASCII decides the
+  describes. It quits on malformed text without caching a quit transition
+  that another reader might see. On ASCII text the DFA decides the
   boundary through RE2's state flags, with the JDK's and Joni's word
   characters for Java and Trino, and a quit hands the malformed text to an
   engine that decodes characters. Rust rows with Unicode `\b`
   or CRLF anchors, once they run on the DFA and OnePass, are 4.7 to 125 times
   faster ([#64]), and Java and Trino Sherlock `word-ending-n` run in 0.044 to
-  0.056 of their earlier time ([#76]). Where a candidate cursor's check of a
-  literal occurrence quits, the matcher settles that occurrence alone on the
-  decoding engines and the cursor resumes after it, so one `É` beside an
-  early occurrence no longer sends a count of `\bgot(?i)syou` over 899 KB of
-  English to the NFA: it now runs at 0.0016 to 0.0027 of its earlier time on
+  0.056 of their earlier time ([#76]). A literal cursor with a bounded
+  match and no folded run can settle just the occurrence whose check quit
+  on the decoding engines and resume after it. With one `É` beside an
+  early occurrence, a count of `\bgot(?i)syou` over 899 KB of English
+  runs at 0.0016 to 0.0027 of its earlier time on
   Graviton and Intel, in Rust, Java, and Trino ([#242]). The group-zero forward
   cursor runs these programs too, and a find whose cursor quits skips the
   DFA on its fallback rather than running it again.
@@ -1327,15 +1032,10 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   context-keyed side table that keeps a text-dependent destination out of the
   shared byte slot.
 - **Where:** `Dfa.DfaInstance.computeDecodingTransition`,
-  `Dfa.DfaInstance.decodingDecision`,
-  `Dfa.DfaInstance.computeContextTransition`, `Dfa.DecodedWordCaches`,
-  `UnicodeGroups.WordLeads`, `EmptyOp.decodingByteKind`,
-  `Prog.computeByteMap`
-- **Applies when:** A program has a word assertion that decodes characters:
-  Rust Unicode `\b`, `\B`, `\b{start}`, `\b{end}` and the half boundaries,
-  Java `\b` and `\B` with or without `(?U)`, and Trino `\b` and `\B`. Every
-  other program, and every RE2 program, keeps its byte classes, flags, and
-  transitions. On ASCII text these programs take the same states as before.
+  `Dfa.DfaInstance.decodingDecision`, `Dfa.DfaInstance.computeContextTransition`
+- **Applies when:** Rust Unicode word assertions or Java and Trino word
+  boundaries need the characters on either side of a byte offset.
+  [Lazy DFA](ENGINE_MAP.md#lazy-dfa).
 - **What it does:** Four flag bits record what the last character was: an
   ASCII or edge neighbor, a word or non-word character, the class of the
   character whose continuation bytes are still being read, or unknown. Inside
@@ -1376,20 +1076,16 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   pattern's boolean searches, which have their own streak and 65,536-search
   window, and across the many-match searches of a tagged alternation program,
   which have another ([design][d-count-fallback]).
-- **Where:** `Dfa.DfaInstance.recordCountBail`,
-  `Dfa.DfaInstance.takeCountSkip`, `Dfa.DfaInstance.isSlowReset`,
-  `Dfa.searchJudgingSlowResets`, `CompiledPattern.matchOnOrdinaryEngine`,
+- **Where:** `Dfa.DfaInstance.recordCountBail`, `Dfa.searchJudgingSlowResets`,
   `Dfa.searchManyFullJudgingSlowResets`
-- **Applies when:** A DFA count, after two DFA counts of the pattern in a row
-  gave up; on a pattern with the
-  [position automaton](#bit-parallel-position-automaton-for-bounded-repeats),
-  an unanchored boolean search, after boolean searches saw two slow resets of
-  the forward DFA in a row; a tagged alternation program's search for a
-  match's branch, after those searches saw two slow resets of its many-match
-  DFA in a row
-- **What it does:** A pattern's next 16 DFA counts skip the DFA and fall back
-  at once, and the one after them tries it again. A reset during a boolean
-  search is slow when the progress the boolean searches were charged since the
+- **Applies when:** Counts repeatedly bail, or boolean or tagged branch searches
+  repeatedly reset their DFA with little progress.
+  [DFA failure](ENGINE_MAP.md#when-the-dfa-fails).
+- **What it does:** After two consecutive bails, the next 16 DFA counts
+  fall back immediately. A bail on the next try reopens the skip window.
+  A pattern with a [position automaton](#bit-parallel-position-automaton-for-bounded-repeats)
+  can also skip the DFA for boolean searches. A reset is slow when the
+  progress the boolean searches were charged since the
   one before (the match end each returned, the whole window when it found none,
   and nothing when the DFA failed) comes to fewer than ten bytes for each state
   the cache held at that one. After two in a row the pattern's next 65,536
@@ -1421,22 +1117,10 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   the next state-table growth when it funds more rows, computed again at each
   pointer-table growth ([#229]); base RE2 [O-DFA-003].
 - **Where:** `Dfa.DfaInstance.programStateCapacity`,
-  `Dfa.DfaInstance.allocateCachedState`,
-  `Dfa.DfaInstance.fundedStateCapacity`,
-  `Dfa.DfaInstance.reservedStateTableGrowthMemory`,
-  `Dfa.DfaInstance.allocateAbsolutePointerTransitions`,
-  `Dfa.DfaInstance.sizeAbsolutePointerTransitionGrowth`
-- **Applies when:** Tables start small in every DFA whose
-  one-row-per-instruction capacity, at least 16 and at most what its budget's
-  transitions hold, is above 256: a program of more than 256 instructions
-  under a budget that holds 256 states. Other DFAs' tables start at that
-  capacity. Every DFA under a finite budget grows its tables only by the rows
-  the budget can fill. A growth the budget funds in fewer than a thirty-second
-  of the current rows, unless the program's capacity or the transition limit
-  caps the step, or that does not fit the state budget, is handled as a full
-  cache is, by a reset or by giving the pointer table back. While the tables
-  are smaller than one row per instruction, the pointer table reserves their
-  next growth when that growth funds more rows
+  `Dfa.DfaInstance.allocateCachedState`, `Dfa.DfaInstance.fundedStateCapacity`
+- **Applies when:** The program is large enough that allocating a row per
+  instruction up front would tie up memory the DFA could use for states.
+  [Lazy DFA](ENGINE_MAP.md#lazy-dfa).
 - **What it does:** A DFA's state, transition, and self-loop exit tables start
   with room for at most 256 states and grow as states arrive, at most
   doubling, stopping once at the one-row-per-instruction capacity before
@@ -1470,9 +1154,9 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   ([design][d-own-matches]).
 - **Where:** `Dfa.DfaInstance.workQueueToCachedState`, `Dfa.searchManyIds`,
   `Dfa.searchManyFull`
-- **Applies when:** An `Re2Set` whose compiled program keeps no empty-width
-  assertion, or such a tagged alternation program; never a `FULL` set (its
-  members end in `\z`)
+- **Applies when:** A many-match program has no empty-width assertions. A `FULL`
+  set always has an end assertion.
+  [Many-match DFA](ENGINE_MAP.md#many-match-dfa).
 - **What it does:** A many-match state holds the sorted IDs of its own
   frontier's matches, which a search reports when it enters the state, rather
   than RE2's matches of the frontier one byte earlier, which made each state a
@@ -1491,10 +1175,11 @@ loops, so HotSpot's C2 JIT compiler can drop the safepoint poll on each step.
   ([set.cc][re2-set]), its C++ arrays left uninitialized. Regulator: one array
   per matching text, since a Java array is zeroed when allocated
   ([design][d-set-matches]).
-- **Where:** `Dfa.searchManyIds`, `Dfa.newManyMatches`, `Nfa.searchManyIds`,
+- **Where:** `Dfa.searchManyIds`, `Nfa.searchManyIds`,
   `Re2Set.matchingPatternIds`
-- **Applies when:** Every `Re2Set.matchingPatternIds` search, and so every
-  filtered collection's atom search
+- **Applies when:** `Re2Set.matchingPatternIds` collects matching IDs,
+  including when a filtered collection searches for its atoms.
+  [Set searches](ENGINE_MAP.md#re2set-and-filtered-collections-matching).
 - **What it does:** A search allocates no working array for its matches until
   the text's first match, then one array that holds the byte scan's buffered
   matching states followed by a bitset of the matched IDs, 65 ints plus one
@@ -1525,35 +1210,16 @@ authoritative.
   ([hybrid/dfa.rs][ra-hybrid]). Regulator: absolute row addresses in native
   memory, tags in their low bits, a zero-based heap segment so one set of
   loops serves both forms, short-search promotion, the one-time wait for
-  pairing, and giving the table back before the DFA abandons a search or when
-  its rows in use cost a quarter of the Java states at budget exhaustion
+  pairing, and giving the table back when resets are too frequent or
+  its rows in use reach a quarter of retained Java state memory and the
+  [budget release conditions](ENGINE_MAP.md#dfa-step-forms) hold
   ([#162], [#165], [design][d-native]); base RE2 [O-DFA-001], [O-DFA-002],
   [O-DFA-013].
 - **Where:** `Dfa.DfaInstance.allocateAbsolutePointerTransitions`,
-  `Dfa.DfaInstance.allocateAbsolutePointerTable`,
-  `Dfa.DfaInstance.classByteOffsets`,
-  `Dfa.searchForwardAbsolutePointers`,
-  `Dfa.DfaInstance.shouldUseAbsolutePointersForShortSearch`,
-  `Dfa.DfaInstance.setAbsolutePointerTransition`,
-  `Dfa.searchBackwardAbsolutePointers`,
-  `Dfa.DfaInstance.absolutePointerTableBytes`,
-  `Dfa.DfaInstance.releaseAbsolutePointerTransitionsForSlowReset`,
-  `Dfa.DfaInstance.releaseAbsolutePointerTransitionsForBudget`,
-  `Dfa.DfaInstance.countResetsTooOften`,
-  `Dfa.DfaInstance.countHandsResetsToLock`
-- **Applies when:** DFAs with a finite budget, except many-match sets, in
-  either memory mode, the heap form when the JVM runs without native access;
-  long forward searches when pairing is unavailable, fused counts, and
-  eligible short searches; the reverse loop on unbounded longest-match reverse
-  searches from a non-matching start. A search or count about to give up to
-  the NFA for resetting too often gives the table back instead, since its
-  per-state charge fits fewer states per reset, and continues on object rows.
-  A state the budget cannot hold gives the table back, keeping every state
-  instead of resetting, when the rows in use cost at least a quarter of the
-  generation's Java states. When the table is withheld, or its refund cannot
-  hold the state, the DFA resets instead, and the second such state in a row
-  gives the table back. The table stays given back for the life of the
-  pattern's DFA
+  `Dfa.searchForwardAbsolutePointers`, `Dfa.searchBackwardAbsolutePointers`
+- **Applies when:** A forward or reverse search can reuse a transition table
+  within a finite cache budget. Many-match searches keep object rows.
+  [DFA step forms](ENGINE_MAP.md#dfa-step-forms).
 - **What it does:** Each slot holds the next row's 64-bit address in native
   memory, or its byte offset in a heap `long[]` read through a segment whose
   base address is zero, so a step follows the next row without decoding an
@@ -1569,7 +1235,7 @@ authoritative.
   table at once, and request one after 16 such searches. The first allocation
   waits once while paired rows are still possible and no transition is
   computed. The native table ran DFA rows in 0.71 to 0.78 of object rows'
-  time ([design][d-native]); without native access, the heap form runs
+  time ([measurements][m-native]); without native access, the heap form runs
   `everything-greedy` in 0.32 to 0.33 of object rows' time, `any-one` in 0.65
   to 0.75, and `03-date` in 0.74 to 0.78 ([#162]).
 
@@ -1587,10 +1253,11 @@ those threads search.
   Adapted from RE2's write-once transitions read without a lock
   ([dfa.cc][re2-dfa]). Regulator: fresh tables at each reset in place of RE2's
   shared reader lock ([#151], [design][d-concurrency]); base RE2 [O-DFA-008].
-- **Where:** `Dfa.DfaInstance.beginSearch`,
-  `Dfa.DfaInstance.tablesAfterWrite`, `Dfa.DfaInstance.endSearch`,
-  `Dfa.search`
-- **Applies when:** Every DFA
+- **Where:** `Dfa.DfaInstance.beginSearch`, `Dfa.DfaInstance.tablesAfterWrite`,
+  `Dfa.DfaInstance.endSearch`
+- **Applies when:** Concurrent searches share a DFA cache that can reset while
+  readers are active.
+  [Lazy DFA](ENGINE_MAP.md#lazy-dfa).
 - **What it does:** A reader loads one volatile table root at the start and
   takes no lock. Each slot is written once and a reset publishes fresh tables,
   so a racy reader always sees one table generation; a missing entry retries
@@ -1626,11 +1293,10 @@ work skipped for boolean and group-zero calls is in
   leaves for assertions ([#138], [#150], [design][d-onepass-offsets]); base
   RE2 [O-1PASS-001].
 - **Where:** `Prog.computeOnePass`, `OnePass.searchBoolean`,
-  `OnePass.searchExtendedCaptures`, `CompiledPattern.matchAnchoredSubmatch`
-- **Applies when:** Every one-pass program; the call-free loop on full matches
-  with extended captures. Full matches include a matcher's start-anchored find
-  of a pattern ending in Java's or Trino's `$` on an input that ends in no line
-  terminator
+  `OnePass.searchExtendedCaptures`
+- **Applies when:** An anchored search can resolve every next step from one
+  state and the next byte.
+  [OnePass](ENGINE_MAP.md#onepass).
 - **What it does:** Each action is stored as a `long`: the low half is RE2's
   action and the high half the next state's row offset. One load per byte
   gives both, so a step needs no multiply. Eligibility still uses RE2's memory
@@ -1652,14 +1318,10 @@ work skipped for boolean and group-zero calls is in
   Java and Trino word boundaries ([#64], [design][d-onepass-assert]), and
   Java's `$` and `\Z` and Trino's `$` ([#128]).
 - **Where:** `OnePass.searchExtendedCaptures`,
-  `Prog.supportsOnePassCaptureSlots`, `OnePass.satisfyAction`,
-  `Prog.computeOnePass`
-- **Applies when:** One-pass programs with 5 to 31 explicit groups, or whose
-  text-dependent assertions are among those below. A program that is
-  one-pass only through the Java and Trino end anchors takes its tables'
-  memory after every plan and route and yields to the forward DFAs, as
-  [Limits and defaults](REGULATOR_API.md#limits-and-defaults) describes;
-  otherwise it runs on BitState or the NFA
+  `Prog.supportsOnePassCaptureSlots`, `OnePass.satisfyAction`
+- **Applies when:** A one-pass program needs more captures than fit in a packed
+  action or tests an assertion that needs text context.
+  [OnePass](ENGINE_MAP.md#onepass).
 - **What it does:** Parallel 64-bit capture masks let one-pass programs with
   more groups than RE2's packed word allows stay on OnePass; a separate loop
   visits only the set bits, and the small-capture loop is unchanged.
@@ -1687,16 +1349,10 @@ work skipped for boolean and group-zero calls is in
   earliest end that BitState or the Pike NFA searches, and the yield to the
   forward DFAs ([design][d-position-nfa]); base RE2 [O-DFA-013].
 - **Where:** `PositionNfa.build`, `PositionNfa.earliestEnd`,
-  `CompiledPattern.searchOnPositionNfa`, `CompiledPattern.selectRoutes`
-- **Applies when:** A group-zero search, boolean search, or count once the
-  forward DFA cannot initialize or abandons a search, and OnePass and BitState
-  decline the range, or a boolean search at once when it
-  [skips a thrashing DFA](#thrashing-dfa-skipped-across-calls), on a pattern
-  whose matches are bounded, assertion-free, and never empty, with at most 512
-  byte positions and at most 32 fan-in word tests a byte. UTF-8 admits
-  `[a-q][^u-z]{10,30}[x\xE0-\xFF]` but not `{20,80}`, which needs more than
-  512 positions. Its memory yields to the forward DFAs, as
-  [Limits and defaults](REGULATOR_API.md#limits-and-defaults) describes
+  `CompiledPattern.searchOnPositionNfa`
+- **Applies when:** A bounded, nonempty pattern without assertions can use a
+  small bitset to locate possible matches when the DFA cannot answer.
+  [Position automaton](ENGINE_MAP.md#position-automaton).
 - **What it does:** Each byte position of the flattened program is one bit of
   state. A step shifts the state for edges to the next position, tests it once
   against each fan-in group (the predecessors shared by targets, such as the
@@ -1719,12 +1375,11 @@ work skipped for boolean and group-zero calls is in
   ([pool.rs][ra-pool]). Regulator: slots taken and filled by compare-and-set,
   and a byte limit, the program's capture allowance, on the workspaces kept.
 - **Where:** `CaptureWorkspacePool`, `Prog.borrowBitStateWorkspace`,
-  `Prog.borrowNfaWorkspace`, `BitState.PooledWorkspace`,
-  `CompiledPattern.runSubmatchEngine`
-- **Applies when:** A BitState or capture NFA search without a matcher, such
-  as a compiled pattern's `find`, `findResult`, or `findInto`, of a program
-  planned for capture searches; a set program has no capture plan and keeps no
-  pool
+  `Prog.borrowNfaWorkspace`
+- **Applies when:** A search such as `findResult` needs BitState or NFA scratch
+  space and has no matcher to supply it.
+  [BitState](ENGINE_MAP.md#bitstate),
+  [Pike NFA](ENGINE_MAP.md#pike-nfa).
 - **What it does:** The program keeps eight slots of NFA workspaces. A search
   takes one by clearing its slot, or builds one when every slot is empty, and
   gives it back to an empty slot whether or not it matched, so the next search
@@ -1775,21 +1430,12 @@ match, as .NET's `Regex.Count` finds every match in one internal scan
   a branch-free run update ([#144]), and the member-start table, which also
   reads byte and ASCII runs ([#91], [#112]).
 - **Where:** `BoundedCharacterClassCounter.analyzeRepeat`,
-  `BoundedCharacterClassCounter.analyzeSingleMember`,
   `BoundedCharacterClassCounter.hasSparseSingleMembers`,
-  `BoundedCharacterClassCounter.create`,
-  `BoundedCharacterClassCounter.countRunStarts`,
   `BoundedCharacterClassCounter.countBytes`,
-  `BoundedCharacterClassCounter.countUtf8`,
-  `BoundedCharacterClassCounter.findSpan`,
-  `BoundedCharacterClassCounter.findMemberStart`,
-  `BoundedCharacterClassCounter.byteRunEnd`
-- **Applies when:** Non-nullable, unanchored greedy repeats of one class, and
-  counts of one member of a class, any character, or any byte whose first
-  bytes make up at least half of English text; on text of 4 KiB or more whose
-  sample finds the members sparse, such a count prefers the DFA and keeps the
-  counter for a DFA count that bails. Span searches serve matcher finds and
-  anchored matching, not counts
+  `BoundedCharacterClassCounter.countUtf8`
+- **Applies when:** An unanchored greedy repeat matches runs of one class, or a
+  single member has common starting bytes. Sparse input can favor the DFA.
+  [Class-run counter](ENGINE_MAP.md#class-run-counter).
 - **What it does:** A count of a greedy repeat of one class scans the input
   once and splits each run by the repeat's bounds, updating the run with no
   branch on membership for bytes and for ASCII and two-byte UTF-8; other text
@@ -1800,9 +1446,8 @@ match, as .NET's `Regex.Count` finds every match in one internal scan
   cannot begin a member, with a table or, for a sparse class, a vector nibble
   scan; for byte and ASCII classes, the table also reads the run. A count of
   one member of a dense class, any character, or any byte runs on the
-  counter as a repeat of one, and on text of 4 KiB or more whose sample of
-  four 256-byte windows finds the members sparse, it falls back to the DFA
-  count, which skips to their start bytes.
+  counter as a repeat of one. A sparse sample favors the DFA, which skips
+  to member starts. The counter still handles a failed DFA count.
   Counts of one `.`, `(?s:.)`, `[^\n]`, `\w` or `\pL` take 0.06 to 0.29 of
   their earlier time on Graviton in every language and 0.05 to 0.26 on Intel,
   and rebar's `unicode/codepoints` any-one row 0.36 to 0.38, where it made
@@ -1844,27 +1489,12 @@ byte operations instead of an automaton.
   group limits, retry state packed into primitive locals, the resume into a
   superset run, the work-budget and failure-density handoff, and extract
   without a matcher ([#10], [#17], [#31], [#41], [#158]).
-- **Where:** `ScanPlan.Builder.emit`, `ScanPlan.Builder.flatten`,
-  `ScanPlan.matchEndAnchored`, `ScanPlan.matchUnanchoredAt`,
-  `ScanPlan.Builder.verifyContinuations`, `ScanPlan.Builder.compact`,
-  `ScanPlan.Builder.emitFixedLiteralRepeat`, `ScanPlan.search`,
-  `ScanPlan.searchWholeLiteralCandidates`, `ScanPlan.findLiteralAtProbe`,
-  `ScanPlan.findFailureResumeOperation`, `ScanPlan.resumeAfterFailedAttempt`,
-  `ScanPlan.searchBeforeHandoff`, `ScanPlan.handOff`,
-  `ScanPlan.endsBeforeJavaFinalTerminator`,
-  `ScanPlan.Builder.stopsWhereJavaFinalEndAllows`, `TrinoRegexp.extract`
-- **Applies when:** Nonempty leftmost-first patterns in every regex language
-  that fit the operation set and limits; an unanchored plan also needs a
-  capture group, and a pattern with an ASCII-folded literal keeps the ordinary
-  engine. A variable-length run is accepted only when its members are disjoint
-  from the bytes that can follow it, so a greedy run never gives bytes back,
-  and a Java plan keeps a final `$` only when a run that can reach it admits
-  none of Java's line terminators, or all of them and is unbounded. An
-  unanchored search hands the rest of the input to the ordinary engine once its
-  failed attempts have examined more than 2048 bytes plus 4 times the distance
-  it has advanced, or, on boolean finds of ASCII plans not led by a literal
-  with at least 256 bytes left, once the failures average fewer than 32 bytes
-  apart, so plan searches stay linear
+- **Where:** `ScanPlan.Builder.emit`, `ScanPlan.Builder.verifyContinuations`,
+  `ScanPlan.search`
+- **Applies when:** A nonempty leftmost-first pattern can be split into a
+  bounded sequence of operations. A variable-length run must be able to stop
+  without giving bytes back.
+  [Scan plans](ENGINE_MAP.md#scan-plans).
 - **What it does:** A pattern is lowered to literal, optional, fork, run, save,
   and delimited capture operations, run by a dedicated interpreter or a
   generated class. Plans are capped at 32 operations plus an end operation, 4
@@ -1908,13 +1538,12 @@ byte operations instead of an automaton.
   48-byte DFA route ([#10], [#31]), a OnePass loop for each request, and one
   encoded start per NFA queue entry.
 - **Where:** `ScanPlan.findBooleanTails`, `ScanPlan.withoutSaves`,
-  `ScanPlan.allowsOrdinaryShortBooleanMatch`, `OnePass.searchBoolean`,
-  `OnePass.searchGroupZero`, `OnePass.captureFinalization`,
-  `Nfa.searchGroupZero`, `Nfa.NoSubmatchNfaImpl`
-- **Applies when:** Boolean calls on scan plans; OnePass searches that request
-  no captures, or only group zero; group-zero and boolean NFA searches. The
-  48-byte DFA route needs the plan's find to take the general route and the
-  DFA to evaluate its assertions.
+  `OnePass.searchBoolean`, `Nfa.searchGroupZero`
+- **Applies when:** A call needs only a yes or no answer or the boundaries of
+  group zero.
+  [Scan plans](ENGINE_MAP.md#scan-plans),
+  [OnePass](ENGINE_MAP.md#onepass),
+  [Pike NFA](ENGINE_MAP.md#pike-nfa).
 - **What it does:** An unanchored plan, or a start-anchored one with forks,
   answers a boolean call with a copy of the plan without saves; a plan with no
   end anchor returns once a run reaches its minimum when everything after it
@@ -1938,8 +1567,9 @@ byte operations instead of an automaton.
   the trie's bounded in-place build in primitive tables ([#31], [#41], [#50],
   [#52], [#107]).
 - **Where:** `ScanPlan.Builder.useRe2Runs`, `ScanPlanRun.re2Match`,
-  `ScanPlanRun.re2SetMatch`, `Utf8MemberTable.of`
-- **Applies when:** RE2, Java, Rust, and Trino plans with non-ASCII classes
+  `ScanPlanRun.re2SetMatch`
+- **Applies when:** A scan plan needs to test non-ASCII class members.
+  [Scan plans](ENGINE_MAP.md#scan-plans).
 - **What it does:** In RE2, Java, Rust, and Trino plans, non-ASCII classes
   become runs or set runs, so they stay on the plan. A run reads UTF-8 by RE2's
   compiled byte ranges, accepting the overlong and surrogate forms RE2 admits,
@@ -1962,11 +1592,9 @@ byte operations instead of an automaton.
 - **Where:** `VectorScanner.skipRe2Run` and `VectorScanner.findRe2LastBlockStop`
   (copies in `VectorScanKernelSupport`), and `ScanPlanRun.re2ScanBlocks` (copy
   `ScanKernelSupport.re2RunScanBlocks`)
-- **Applies when:** RE2 runs, in every language's plans, that hold every
-  non-ASCII character and every ASCII byte but at most one, such as `[^"]*`,
-  `.*`, and `(?s).*`, when the Vector API is available and at least 16 bytes
-  remain at a non-ASCII byte, or the run passed ASCII text to a non-ASCII byte
-  in the input's last 16 bytes from at least 16 bytes before the end
+- **Applies when:** A vectorized run accepts every non-ASCII character and all
+  but at most one ASCII byte, as in `[^"]*`, `.*` or `(?s).*`.
+  [Scan plans](ENGINE_MAP.md#scan-plans).
 - **What it does:** The run's ASCII stop scan stays inline; under a block of
   input it is a counted byte loop with the same one compare, so a short ASCII
   run, such as a quoted field's, never enters the walk by character, and a
@@ -2004,19 +1632,11 @@ ordinary engine would.
   regex pass ([#1]), its counts in every language ([#126]), and its unanchored
   one-shot searches ([#245], [design][d-trino-literal], [design][d-boolean]).
 - **Where:** `DotStarLiteralSpanMatcher.analyze`,
-  `DotStarLiteralSpanMatcher.findSpan`, `DotStarLiteralSpanMatcher.count`,
-  `DotStarLiteralSpanMatcher.MultipleStops`,
-  `CompiledPattern.oneShotDotStarLiteral`,
-  `CompiledPattern.matchInternalOnLiteralKernel`
-- **Applies when:** Unanchored, capture-free patterns of one case-sensitive
-  literal between greedy `.*` gaps whose dots match any character but a line
-  feed and at most seven other stops, no more than two of them ASCII, such as
-  Java's default dot and Rust's CRLF dot, in Trino span operations and in
-  these calls of RE2, Java, and Rust: counts, group-zero matcher finds, and
-  the unanchored `find` of a range, `findInto`, `findResult`, and RE2's
-  `replaceFirst`, `replaceAll`, and `extract`; anchored calls keep the engine,
-  and the matcher yields to the forward DFAs, as [Limits and
-  defaults](REGULATOR_API.md#limits-and-defaults) describes
+  `DotStarLiteralSpanMatcher.findSpan`, `DotStarLiteralSpanMatcher.count`
+- **Applies when:** Two greedy dot runs with the same stops surround one
+  literal, as in `.*lit.*`. The literal contains no stop and the caller needs no
+  captures.
+  [Dot-star literal span](ENGINE_MAP.md#dot-star-literal-span).
 - **What it does:** `.*lit.*` finds the literal's first occurrence with the
   pattern's contains search, then widens over the characters the dots match on
   each side. The walk that fixes the match start begins at the region start
@@ -2045,14 +1665,11 @@ ordinary engine would.
   byte-gap form ([#28], [#33], [#127], [design][d-trino-literal],
   [design][d-boolean]).
 - **Where:** `OrderedLiteralMatcher.analyze`, `OrderedLiteralMatcher.matches`,
-  `OrderedLiteralMatcher.findWithCharacterGaps`,
-  `CompiledPattern.createByteGapOrderedLiteralMatcher`
-- **Applies when:** Unanchored chains of case-sensitive literals: Trino
-  `contains` with dot-all gaps; full-input boolean finds in RE2 and Rust whose
-  gaps match every byte sequence (RE2 `\C*` or Latin-1 `(?s:.*)`, Rust
-  bytes-API `(?s-u).*`), which yield to the forward DFAs, as
-  [Limits and defaults](REGULATOR_API.md#limits-and-defaults) describes; and
-  LIKE `%a%b%c%`
+  `OrderedLiteralMatcher.findWithCharacterGaps`
+- **Applies when:** Only the order of literals matters, as in LIKE `%a%b%c%`.
+  Character gaps also require a check that each gap consists of whole
+  characters.
+  [Ordered literals](ENGINE_MAP.md#ordered-literals).
 - **What it does:** `(?s)a.*b.*c` finds each literal in turn at its first
   occurrence with `LiteralSearchKernel`. A UTF-8 `(?s:.)` gap keeps the
   general engine, which rejects malformed UTF-8 there, except in Trino's
@@ -2073,16 +1690,10 @@ ordinary engine would.
   Rust regex crate on everyday span rows ([#87]). Regulator: the shared
   fixed-width matcher ([#87], [design][d-boolean]).
 - **Where:** `FixedWidthByteSpanMatcher.analyze`,
-  `FixedWidthByteSpanMatcher.findSpan`, `FixedWidthByteSpanMatcher.count`,
-  `FixedWidthByteSpanMatcher.containsByte`,
-  `FixedWidthByteSpanMatcher.searchCandidateByte`,
-  `FixedWidthByteSpanMatcher.countCandidateBytes`
-- **Applies when:** Capture-free patterns, other than exact literals, of a
-  fixed count of 2 to 256 characters, in every language, whose scanned
-  position is an ASCII singleton (below) or passes the
-  [rare class scan](#fixed-width-rare-class-scan). When find also has an inner
-  literal search of two or more bytes, every language keeps that search and no
-  fixed-width matcher. A pattern that yields to the engine keeps none.
+  `FixedWidthByteSpanMatcher.findSpan`, `FixedWidthByteSpanMatcher.count`
+- **Applies when:** Each match spans a fixed number of characters and a position
+  can be scanned more cheaply than the whole pattern.
+  [Fixed-width byte span](ENGINE_MAP.md#fixed-width-byte-span).
 - **What it does:** In its candidate form the matcher scans for one position,
   then checks the others around each hit: a byte mask for ASCII, Latin-1, and
   Rust byte classes, one decoded character for a UTF-8 class above ASCII.
@@ -2122,18 +1733,11 @@ ordinary engine would.
   ([#194], [design][d-fixed-width-rare]).
 - **Where:** `FixedWidthByteSpanMatcher.analyze`,
   `FixedWidthByteSpanMatcher.yieldsToEngineScans`,
-  `FixedWidthByteSpanMatcher.countOrBail`,
-  `FixedWidthByteSpanMatcher.findSpanOrBail`,
-  `CompiledPattern.yieldsToEngineRoute`, `CompiledPattern.oneShotFixedWidth`
-- **Applies when:** Fixed-width patterns in every language that have a
-  position whose first bytes' estimated English-text frequencies sum to under
-  1 in 100, other than ASCII singleton patterns of up to 64 bytes. The pattern
-  keeps the engine when its program skips to a literal prefix, a forward DFA
-  would search a start literal filter, or the class-run counter takes a
-  pattern whose candidate has bytes above ASCII. A candidate above ASCII hands
-  the rest of one find or whole count to the engine once it has failed on at
-  least 64 candidates at more than one per 32 bytes; the next search scans
-  again
+  `FixedWidthByteSpanMatcher.findSpanOrBail`
+- **Applies when:** A fixed-width pattern has a position whose possible first
+  bytes are rare. Dense failures on non-ASCII candidates can make verification
+  too expensive.
+  [Fixed-width byte span](ENGINE_MAP.md#fixed-width-byte-span).
 - **What it does:** The matcher sums the estimated English-text frequencies
   of each position's first bytes, rating bytes above ASCII at the rarest ASCII
   byte's rate, and scans for the first bytes of the position with the lowest
@@ -2162,31 +1766,13 @@ ordinary engine would.
   literals compared at the filter's stops ([#87], [#148], [design][d-boolean]).
 - **Where:** `LiteralAlternationSpanMatcher.analyze`,
   `LiteralAlternationSpanMatcher.ExactMatcher.findSpan`,
-  `LiteralAlternationSpanMatcher.ExactMatcher.findSpanAtStop`,
-  `LiteralAlternationSpanMatcher.ExactMatcher.holdsFilterRoute`,
   `LiteralAlternationSpanMatcher.FoldedMatcher.findSpanAtStop`,
-  `LiteralAlternationSpanMatcher.FullCaseFoldAlternation.admits`,
-  `LiteralAlternationSpanMatcher.FullCaseFoldAlternation.windowEnd`
-- **Applies when:** Capture-free literal alternations with leftmost-first
-  matching, in every regex language, case-sensitive or ASCII literals whose
-  letters fold case, or are written as classes of their two cases, where the
-  language gives them exactly two cases, the folded ones only with a selective
-  filter and at most 64 bytes of literals per leading byte; a boolean find that
-  is dense from its start defers to the DFA. Trino's fully folded ASCII
-  literals take folded literals too, with escapes, a conservative set of the
-  characters outside ASCII their full case folding may match; an answer whose
-  checked range holds an escape comes from the compiled engine. Operations
-  that read every match check the whole input. For a folded match starting at
-  byte `s`, first-match operations and a matcher's finds check escape starts
-  in `[searchStart, min(source.length(), s + L))`, where `L` is the longest
-  folded literal's byte length; any earlier full-fold match would contain an
-  escape beginning in this window. With no folded match, they scan the rest
-  of the input, and contains scans only then. Where the engine's DFA searches
-  its own start literal filter, an escape scan would be a second pass over an
-  input that filter reads once: an input under 1 KiB takes one ASCII check
-  instead, all ASCII running on the folded literals and any other on the
-  engine, and a longer one runs the operations that read every match on the
-  engine
+  `LiteralAlternationSpanMatcher.FullCaseFoldAlternation.admits`
+- **Applies when:** A leftmost-first alternation has a small number of
+  capture-free literals. Folded literals need a selective filter, and Trino
+  checks for characters that may change a full fold.
+  [Literal alternation](ENGINE_MAP.md#literal-alternation),
+  [Trino operations](ENGINE_MAP.md#trino-operations).
 - **What it does:** Up to 64 alternatives of up to 64 bytes go in a byte trie
   with a root table. When the span matcher runs with a filter and at least 64
   bytes left, the start literal filter skips non-starts; a filter route whose
@@ -2219,25 +1805,12 @@ ordinary engine would.
   using a state's last edge as the sentinel ([#160]), the root skip's
   second-miss trigger and byte-set scan for larger root sets ([#120]), and the
   full-match list of literals the leftmost-first automaton omits.
-- **Where:** `LiteralSetSpanMatcher.findSpan`,
-  `LiteralSetSpanMatcher.walkTrie`, `LiteralSetSpanMatcher.findChild`,
-  `LiteralSetSpanMatcher.sparseTransition`,
-  `LiteralSetSpanMatcher.withDenseRows`,
-  `LiteralSetSpanMatcher.walkTrieSkippingRootBytes`,
-  `CompiledPattern.analyzeLiteralSetWithoutProgram`,
-  `LiteralSetSpanMatcher.findPrefixEnd`,
-  `LiteralSetSpanMatcher.ExtendingLiterals.contains`
-- **Applies when:** Unanchored leftmost-first find in every regex language;
-  every Trino operation; every operation of an RE2, Java, or Rust set of
-  nonempty literals whose program does not fit the budget, where a search
-  anchored at its start keeps the deepest literal on the goto walk and a full
-  match also reads the sorted list of the literals that extend another; the
-  root skip with a vector-scannable root set and 64 bytes or more left, which
-  then steps byte by byte after four short scans in a row, or by windows in a
-  set with a skip table; dense rows for the states up to depth 3, or the
-  deepest depth whose rows fit 1 MiB and the build's memory budget, and none
-  where they and any skip table alone would keep a forward DFA from
-  initializing
+- **Where:** `LiteralSetSpanMatcher.findSpan`, `LiteralSetSpanMatcher.walkTrie`,
+  `LiteralSetSpanMatcher.withDenseRows`
+- **Applies when:** A large alternation of exact literals needs leftmost-first
+  matches. The automaton can also answer anchored calls when the program does
+  not fit.
+  [Literal set](ENGINE_MAP.md#literal-set).
 - **What it does:** A capture-free alternation of more than 64 literals
   searches a leftmost-first Aho-Corasick automaton ported from the
   aho-corasick crate's noncontiguous NFA. A sparse trie step rejects a byte above
@@ -2263,14 +1836,10 @@ ordinary engine would.
   root's byte-set scan across text no literal starts in.
 - **Where:** `LiteralSetSpanMatcher.withSkipTable`,
   `LiteralSetSpanMatcher.skipAhead`,
-  `LiteralSetSpanMatcher.skipAheadScanningRootBytes`,
-  `LiteralSetSpanMatcher.SkipTable`
-- **Applies when:** A large literal set whose literals all have at least 4
-  bytes, whose table has distance zero for at most a quarter of its hashes,
-  and that fits the build's memory budget, on searches of 64 bytes or more;
-  none where the set yields its tables to the forward DFAs; in RE2, Java, and
-  Rust, a set with the table also answers full-Slice count beside its program,
-  in place of the first-match DFA
+  `LiteralSetSpanMatcher.skipAheadScanningRootBytes`
+- **Applies when:** All literals are long enough for a hash to rule out several
+  starts at once, and few hashes force verification.
+  [Literal set](ENGINE_MAP.md#literal-set).
 - **What it does:** Each window, up to 16 bytes, hashes its last block of two
   or three bytes to the distance within which no literal starts, and a zero
   distance walks the trie from the window start. The walks may follow 4,096
@@ -2298,10 +1867,10 @@ ordinary engine would.
   ([RegexNode.cs][dotnet-node]); Inspired by a gap against the Rust regex
   crate on dense boundary rows ([#139]). Regulator: bounded runs, with a probe
   that steps over short words ([#139], [design][d-word-run]).
-- **Where:** `WordRunMatcher.analyze`, `WordRunMatcher.search`,
-  `WordRunMatcher.searchLongRuns`
-- **Applies when:** Greedy, nonempty runs of an ASCII word-character class
-  between two word boundaries
+- **Where:** `WordRunMatcher.analyze`, `WordRunMatcher.search`
+- **Applies when:** Word boundaries enclose a greedy, nonempty run of an ASCII
+  word-character class.
+  [Word-run matcher](ENGINE_MAP.md#word-run-matcher).
 - **What it does:** `\b\w+\b` and bounded `\b\w{m,n}\b` scan maximal ASCII
   word runs and check only the two end boundaries. With a minimum greater than
   one, the scan probes ahead to step over short words. RE2 and Unicode-off
@@ -2318,18 +1887,11 @@ ordinary engine would.
   reading a pattern that is one group around a run as the run.
 - **Where:** `ClassRunAlternationCaptures.runExpression`,
   `ClassRunAlternationCaptures.materialize`,
-  `CompiledPattern.writeClassRunCaptures`,
-  `BoundedCharacterClassCounter.countMembers`
-- **Applies when:** Leftmost-first patterns, in every language, that are an
-  alternation of capturing groups, each the pattern's next group around a run
-  of one class whose fixed length is one less than the branch before it, such
-  as `(\p{L}{14})|(\p{L}{13})|...|(\p{L}{5})`, and whose run expression
-  `C{a,b}` the [class-run counter](#class-run-counter) takes in place of a
-  program, and patterns that are one group around a run the counter takes,
-  such as `(\p{L}+)` or Rust `(\w{200})`. Longest-match patterns, lengths that
-  skip a value or rise, a group with anything beside or around it, such as
-  `x(\p{L}+)` or `((\p{L}+))`, and a budget too small for the counter keep the
-  program
+  `CompiledPattern.writeClassRunCaptures`
+- **Applies when:** One capture wraps a large Unicode class run, or successive
+  branches capture runs of the same class with lengths decreasing by one, as in
+  `(\p{L}{14})|(\p{L}{13})|...|(\p{L}{5})`.
+  [Class-run counter](ENGINE_MAP.md#class-run-counter).
 - **What it does:** Under leftmost-first priority the alternation matches
   what `C{a,b}` matches, `a` the last branch's length and `b` the first's, and
   the branch that wins is the one whose length is the number of members
@@ -2363,16 +1925,16 @@ and shapes, applies to every pattern, interpreted or generated.
   profiles, and the Trino route set with direct matcher calls ([#106],
   [#108], [design][d-boolean], [design][d-trino-adapter]).
 - **Where:** `CompiledPattern.selectRoutes`, `TrinoRegexp.compile`
-- **Applies when:** All regex languages, interpreted or generated
+- **Applies when:** A pattern's structure determines which operations can use a
+  specialized implementation, whether interpreted or generated.
+  [Shape selection](ENGINE_MAP.md#shape-selectroutes),
+  [Trino selection](ENGINE_MAP.md#trino-regular-expressions).
 - **What it does:** `Re2`, `JavaRegexp`, `RustRegexp`, and `TrinoRegexp` are
   sealed. Compilation picks one shape subclass, such as exact literal, class
   run, or scan plan, whose entries each call the route chosen for that
   operation; a route may still pick among its own kernels, but a call site
   sees no strategy switch. Trino has its own sealed classes, which call their
-  matchers directly instead of through the compiled pattern's dispatch;
-  compilation tries the literal alternation and literal set before it compiles
-  a program, then the other classes in the order the
-  [engine map](ENGINE_MAP.md#trino-regular-expressions) gives.
+  matchers directly.
   With other patterns run first, short rows take 0.92 of the time of the
   shared route chain, and exact-literal `matches` 0.18 to 0.50 ([#108]).
 
@@ -2393,22 +1955,18 @@ and shapes, applies to every pattern, interpreted or generated.
   [#106], [#131], [API guide][api-binding]).
 - **Where:** `ScanKernelGenerator.generateCompiledScanPattern`,
   `ScanKernelGenerator.generateCompiledTrinoPattern`,
-  `TrinoLikeKernelGenerator.generate`,
-  `ScanKernelGenerator.ScanEmitter.definePattern`,
-  `ScanKernelGenerator.ScanEmitter.defineTrino`, `CompiledPattern.find`
-- **Applies when:** Regular-expression scan plans and every LIKE strategy; for
-  `TrinoRegexp`, only a pattern no specialized class claims; each routed public
-  operation is declared on the generated class with its route fixed, within C2's
-  325-byte hot-method inline limit; binding works on any pattern, generated or
-  not
+  `TrinoLikeKernelGenerator.generate`
+- **Applies when:** Bytecode generation is enabled for a scan plan or LIKE
+  pattern. A specialized Trino class takes precedence.
+  [Generated classes](ENGINE_MAP.md#generated-classes).
 - **What it does:** The plan compiles into one hidden class through the
   `io.airlift:classfile` library. The class extends the language's pattern
-  class, so a call site sees the generated class directly. A caller can also
-  bind an entry such as `find` to a pattern; when the handle is a constant,
-  the JIT sees the exact class and can inline its entry. With 13 other
-  patterns run first, generated RE2, Java, and Rust patterns take 0.81 to
-  0.83 of their earlier time on short rows ([#106]), and generated Trino scan
-  plans 0.88 to 0.94 on `PLAN_0` dispatch rows ([#131]).
+  class, so a call site sees the generated class directly. A caller can
+  bind an entry such as `find` to any pattern, generated or interpreted.
+  When the handle is a constant, the JIT sees the exact class and can
+  inline its entry. With 13 other patterns run first, generated RE2, Java,
+  and Rust patterns take 0.81 to 0.83 of their earlier time on short rows
+  ([#106]), and generated Trino scan plans 0.88 to 0.94 on `PLAN_0` dispatch rows ([#131]).
 
 ### Straight-line attempt code
 
@@ -2426,19 +1984,16 @@ and shapes, applies to every pattern, interpreted or generated.
   helper copies, and Spark SQL (huge-method fallback,
   [WholeStageCodegenExec.scala][spark-codegen-limit]). Regulator: class-data
   constants the JIT folds, the search's work budget, density limits, and probe
-  byte compiled in, and the code-point mask switch ([#17]).
+  byte compiled in, and the code-point mask switch ([#17], [design][d-gen-re2]).
 - **Where:** `ScanKernelGenerator.KernelEmitter.emitOperation`,
-  `TrinoLikeKernelGenerator.literalDiffers`,
   `ScanKernelGenerator.ScanEmitter.emitCandidateLoop`,
-  `TrinoLikeKernelGenerator.LikeEmitter.defineWildcard`,
-  `TrinoLikeKernelGenerator.certainlyExceedsLimit`,
-  `TrinoLikeKernelGenerator.LikeEmitter.defineFindTail`
-- **Applies when:** Generated plans and LIKE. Generated code calls its own
-  copies of the scan, vector, and LIKE helpers, so generated and interpreted
-  paths keep separate C2 profiles. LIKE generation is refused when a lower
-  bound on method size, or a finished method, exceeds HotSpot's 8000-byte
-  huge-method limit
-- **What it does:** Each plan operation becomes code under its own label, with
+  `TrinoLikeKernelGenerator.LikeEmitter.defineWildcard`
+- **Applies when:** A generated pattern can bind the plan's operations and data
+  at compile time.
+  [Generated classes](ENGINE_MAP.md#generated-classes).
+- **What it does:** Generated code uses its own copies of the scan, vector
+  and LIKE helpers to keep C2 profiles separate from interpreted calls.
+  Each plan operation becomes code under its own label, with
   runs, literals, and steps bound as class-data constants the JIT folds, and
   retries resume through a `lookupswitch`. Literals of up to 16 bytes compare
   against `int` or `long` constants with one or two loads. Unanchored plans
@@ -2448,7 +2003,7 @@ and shapes, applies to every pattern, interpreted or generated.
   points, one bit per pattern position, with a `switch` over the pattern's
   code points for masks. Generated RE2, Java, and Rust plans take 0.51 to 0.60
   of the interpreted plan's time and 0.11 to 0.13 of the ordinary engine's
-  ([design][d-gen-re2]), and generated LIKE runs the TPC-H LIKE predicates 1.4
+  ([measurements][m-gen-re2]), and generated LIKE runs the TPC-H LIKE predicates 1.4
   times faster than the interpreted plan ([#17]).
 
 ## Trino SQL LIKE
@@ -2466,13 +2021,12 @@ kernels with the regex engines.
   wildcard NFA ([NfaMatcher.java][trino-nfamatcher]). Regulator: the
   literal-gap and wildcard plans, one `matches` switch ([#1]), and the gap
   plan's malformed-input step ([#17], [design][d-like]).
-- **Where:** `TrinoLikePattern.compile`, `TrinoLikePattern.matches`,
-  `LiteralGapMatcher.analyze`, `LiteralGapMatcher.matches`,
+- **Where:** `TrinoLikePattern.compile`, `LiteralGapMatcher.analyze`,
   `TrinoLikeWildcardMatcher.matches`
-- **Applies when:** Every LIKE pattern; literal gaps for `%lit_lit…%` middles,
-  after anchored end literals, of two or more literals with a first literal of
-  at least two bytes; the wildcard NFA for other `_` and `%` patterns, except
-  those whose middle is one `_` run
+- **Applies when:** The placement of literals, `%` and `_` determines which
+  comparisons and scans a LIKE match needs.
+  [Trino LIKE](ENGINE_MAP.md#trino-like),
+  [LIKE matchers](ENGINE_MAP.md#like-matchers).
 - **What it does:** Compilation picks one plan: empty, equals, starts-with,
   ends-with, contains, ordered literals, literal gaps, or wildcard. It also
   records the minimum and maximum byte length, so `matches` rejects a value
@@ -2501,17 +2055,15 @@ engines.
   group-zero matcher, and answering a count of lone multiline `^` with that
   LF count ([#6], [design][d-trino-assertions]).
 - **Where:** `TrinoRegexp.newGroupZeroMatcher`, `TrinoRegexp.extractAll`,
-  `TrinoRegexp.split`, `TrinoRegexp.position`, `TrinoRegexp.count`,
   `TrinoRegexp.BeginLineTrinoRegexp.count`
-- **Applies when:** Count, position, split, and extract-all without a group;
-  the LF count for patterns that parse to multiline `^` alone
+- **Applies when:** A Trino operation needs only match spans, or counts
+  occurrences of a lone multiline `^`.
+  [Trino operations](ENGINE_MAP.md#trino-operations).
 - **What it does:** Operations that need only the match span use a matcher
-  with no capture groups. `regexp_extract_all` and `regexp_split` return views
-  of the input, and `regexp_position` converts byte offsets to code points
-  once at the end. `regexp_count` tries a one-byte pattern's table, the
-  compiled pattern's count (see
-  [Counting][counting-section]), and then a group-zero matcher, with no
-  capture work; a pattern that is only multiline `^` counts one plus the LF
+  with no capture groups or take spans directly from a specialized matcher.
+  `regexp_extract_all` and `regexp_split` return views of the input, and
+  `regexp_position` converts byte offsets to code points once at the end.
+  For a lone multiline `^`, `regexp_count` adds one to the number of LF
   bytes before the final byte, without matching. Dense `regexp_count` of a
   lone multiline `^` runs 6.7 to 11.5 times faster and allocates nothing
   ([#6]).
@@ -2534,28 +2086,22 @@ avoid copying input bytes, as
   Regulator: the one-byte table route and the 64-byte handoffs ([#122],
   [#123]).
 - **Where:** `RegexpMatcher.find`, `RegexpMatcher.findSpanSearch`,
-  `RegexpMatcher.findGeneral`, `CompiledPattern.findExactLiteralSpan`,
-  `CompiledPattern.oneShotExactLiteral`
-- **Applies when:** Matchers that retain no capturing groups; for an exact
-  literal, also its unanchored one-shot searches
-- **What it does:** A matcher that retains no capturing groups finds with a
-  one-byte pattern's 256-entry table while fewer than 64 bytes remain, with
-  an exact literal's own span search, with the span matchers, or with the
-  class counter, before the program's search. The exact-literal span search,
-  which also answers the unanchored one-shot searches of an exact literal
-  without captures in RE2, Java, and Rust, runs the literal's prefix scan, or
-  `Slice.indexOf` when fewer than 64 bytes remain in the Slice after the
-  search start and the probe is the literal's first byte.
-  A literal alternation hands regions of 64 bytes or more to the program's
-  search. Matcher iteration
+  `RegexpMatcher.findGeneral`
+- **Applies when:** The matcher keeps only group zero. An unanchored one-shot
+  call can also use the exact-literal shortcut.
+  [Matcher iteration](ENGINE_MAP.md#matcher-iteration),
+  [Exact literal](ENGINE_MAP.md#exact-literal).
+- **What it does:** The matcher can read match boundaries directly from
+  a single-byte table, a class counter or a span search. Exact literals
+  can reuse the program's prefix scan. A span search that hands off to the
+  program can still use a cursor across finds. Matcher iteration
   of one-byte patterns on short rows runs in 0.33 to 0.37 of its earlier time
   ([#122]), and of fixed-width patterns in 0.31 to 0.69 ([#123]).
 
 ## Compile time and memory
 
-The entry below covers compile speed. The regex planning budget, which charges
-the retained program and optional plans before matching starts, is described
-in [Limits and defaults](REGULATOR_API.md#limits-and-defaults).
+The entry below covers compile speed. The [memory budget](MEMORY_USAGE.md#the-memory-budget)
+covers the retained program and optional plans as well as DFA caches.
 
 ### Quadratic compile paths removed
 
@@ -2575,17 +2121,11 @@ in [Limits and defaults](REGULATOR_API.md#limits-and-defaults).
   `x{1}` ([#8], [#34], [#39], [#40], [#42], [#119], [#208]); base RE2
   [O-PROG-001], [O-PROG-002].
 - **Where:** `Simplifier.simplifyAlternateForParse`,
-  `Simplifier.factorAlternationForParse`,
-  `Simplifier.simplifyAlternateForFull`,
-  `RegexpParser.Parser.tryParsePosixCharClass`,
-  `CharClassBuilder.addCharClass`, `CharClassBuilder.addPending`,
-  `RuneRangeSet.union`, `RuneRangeSet.intersection`, `Prog.optimize`,
-  `Prog.isNopChain`, `Prog.isMatch`, `Compiler.shouldSkipDominatorPass`,
-  `Prog.markDominator`, `ExpressionAnalysis.buildLiteralSequence`
-- **Applies when:** Long literal runs, deep alternations, many `[:`; every
-  class, nested Java and Trino classes, and Rust set operations; every
-  program; counted repetitions and nested concatenations; the dominator check
-  on programs of at least 1024 instructions
+  `CharClassBuilder.addCharClass`, `RuneRangeSet.union`, `Prog.optimize`,
+  `Compiler.shouldSkipDominatorPass`
+- **Applies when:** Large or nested expressions can require repeated work during
+  parsing, simplification and compilation.
+  [Program analysis](ENGINE_MAP.md#analysis-buildwithprogram).
 - **What it does:** Concatenations buffer literal code points in an `int`
   array, factoring works through views and an explicit stack, and a failed
   POSIX `:]` search is remembered. Full simplification links an alternation
@@ -2608,39 +2148,27 @@ in [Limits and defaults](REGULATOR_API.md#limits-and-defaults).
 
 ## RE2 optimizations used as ported
 
-Regulator's engines are RE2's. Its lazy DFA builds states from work queues
-into a state cache over byte classes, with dead and full-match sentinel states
-and an earliest-match exit, and falls back to the submatch engines when cache
-resets thrash: OnePass for an anchored one-pass search, BitState on a short
-window, the
-[bit-parallel position automaton](#bit-parallel-position-automaton-for-bounded-repeats)
-for a group-zero or boolean search of a pattern it admits (bounded matches and
-at most 512 positions, among other gates), else the Pike NFA.
-It caches start states per context as RE2 does ([O-DFA-014]), with
-Trino-line, after-CR (as regex-automata has it, [start.rs][ra-start]), and
-after-non-ASCII start contexts added ([#6], [#64]). With RE2's and .NET's
-match-every-byte shortcut ([prog.cc][re2-altmatch], [dfa.cc][re2-dfa],
-[RegexCompiler.cs][dotnet-any-star], [O-RE2-016]), a full match of a pattern
-that accepts every byte string, such as `\C*` in UTF-8, returns at once,
-decided at compile time ([design][d-match-every-byte]). A count whose DFA
-search gives up as too slow counts its text with finds that skip the forward
-DFA and its cursors, and a DFA that thrashes across calls is
-[skipped for later calls](#thrashing-dfa-skipped-across-calls). A search runs
-forward to a match end and back to its start on a lazily compiled reverse
-program, and an end-anchored pattern without a start anchor searches only
-backward. The DFA and NFA skip ahead to a literal prefix. Captures run on
-OnePass, BitState, and the NFA in RE2's order. `Re2Set` runs its patterns as
-one many-match DFA, and `FilteredRe2` filters by prefilter atoms. Regulator
-also compiles a leftmost-first program that is not one-pass and has the form
-`(a)|(b)|…`, one capture around each capture-free branch, the way `RE2::Set`
-does ([set.cc][re2-set]), with no request from the caller: its matches name
-their branch, as the Rust regex crate's pattern IDs do
-([regex.rs][ra-pattern-ids]), and the winning branch's group is set from
-group zero's span. The compiler keeps RE2's reductions, simplification, and
-instruction flattening. The [registry](OPTIMIZATION_REGISTRY.md) gives each
-mechanism's trigger, and the table below gives where it lives; where
-Regulator changed a mechanism, its row says what changed or names where the
-change is described.
+The table links each RE2 mechanism to its [registry](OPTIMIZATION_REGISTRY.md)
+entry and its implementation in Regulator. See the [ordinary engine](ENGINE_MAP.md#the-ordinary-engine)
+for search order, [DFA failure](ENGINE_MAP.md#when-the-dfa-fails) for
+fallbacks and [set searches](ENGINE_MAP.md#re2set-and-filtered-collections-matching)
+for how a many-match DFA handles resets.
+
+Regulator extends several of these mechanisms.
+
+- The DFA caches start states per context as RE2 does ([O-DFA-014]).
+  Regulator adds Trino-line, after-CR (as regex-automata has it,
+  [start.rs][ra-start]) and after-non-ASCII contexts ([#6], [#64]).
+- With RE2's and .NET's match-every-byte shortcut ([prog.cc][re2-altmatch],
+  [dfa.cc][re2-dfa], [RegexCompiler.cs][dotnet-any-star], [O-RE2-016]),
+  the compiler can mark a program such as `\C*` in UTF-8 as accepting
+  every byte string. A full match requesting at most group zero can
+  then skip scanning the remaining bytes ([design][d-match-every-byte]).
+- For alternatives such as `(a)|(b)|…` with one capture per branch,
+  Regulator can build a [tagged alternation program](ENGINE_MAP.md#tagged-alternation-program)
+  the way `RE2::Set` does ([set.cc][re2-set]). Its matches name their
+  branch, as the Rust regex crate's pattern IDs do ([regex.rs][ra-pattern-ids]).
+  The winning branch's group takes group zero's span.
 
 | Mechanism | Registry IDs | Where |
 | --- | --- | --- |
@@ -2650,12 +2178,12 @@ change is described.
 | Prefix acceleration in the DFA and NFA | [O-DFA-005], [O-RE2-004], [O-NFA-008] | `Prog.prefixAccel`, `Prog.prefixAccelSingleByteNoFoldCase`, `Prog.skipToStartCandidate` |
 | Byte classes; Regulator's builder skips small merged groups after 32 merges and renumbers active classes past 256 | [O-DFA-006], [O-PROG-003], [O-RE2-015] | `Prog.computeByteMap` |
 | Lock-free transition reads; publication changed in [Copy-on-reset readers](#copy-on-reset-readers) | [O-DFA-008] | `Dfa.DfaInstance.computeTransition` |
-| Engine fallback when the cache thrashes; the pointer-table give-back is in [Absolute-pointer table](#absolute-pointer-table), and a group-zero or boolean search of a pattern the [bit-parallel position automaton](#bit-parallel-position-automaton-for-bounded-repeats) admits runs it instead | [O-DFA-013], [O-RE2-011] | `Dfa.searchForwardContinuation`, `Dfa.countMatches` |
+| Ordinary search fallback when the cache thrashes, including [pointer table release](#absolute-pointer-table) and the [position automaton](#bit-parallel-position-automaton-for-bounded-repeats) where eligible. [Set searches](ENGINE_MAP.md#re2set-and-filtered-collections-matching) continue through resets | [O-DFA-013], [O-RE2-011] | `Dfa.searchForwardContinuation`, `Dfa.countMatches` |
 | Per-kind DFA budgets and a minimum state count; Regulator counts a longest-match state's marks and a reversed program's stack by the program's lists and instruction kinds, as [Memory Budgets And DFA Caching](../../REGULATOR_DECISIONS.md#memory-budgets-and-dfa-caching) describes | [O-DFA-017] | `Dfa.DfaInstance.minimumMemory`, `Dfa.DfaInstance.markSlots`, `Dfa.DfaInstance.stackLength` |
 | State kept across a cache reset | [O-DFA-018] | `Dfa.DfaInstance.resetAndRestore` |
 | Many-match DFA; a state of a program without empty-width assertions holds its own matches, as [Many-match states that hold their own matches](#many-match-states-that-hold-their-own-matches) describes | [O-DFA-019] | `Dfa.searchManyIds` |
 | Reverse program compiled lazily with swapped assertions | [O-COMP-017] | `CompiledPattern.reverseProg` |
-| Options defaults: UTF-8 and leftmost-first; the default budget is 24 MiB, where RE2's is 8 MiB, as [Compiled patterns](REGULATOR_API.md#compiled-patterns) describes | [O-RE2-001] | `Re2.Options` |
+| Options defaults: UTF-8 and leftmost-first; the default memory budget is 24 MiB, where RE2's is 8 MiB, as [Memory usage](MEMORY_USAGE.md#the-memory-budget) describes | [O-RE2-001] | `Re2.Options` |
 | Forward and reverse memory split | [O-RE2-002] | `CompiledPattern.build`, `CompiledPattern.reverseProgramMemory` |
 | Required literal prefix split | [O-RE2-003] | `CompiledPattern.build`, `CompiledPattern.matchesRequiredPrefix` |
 | Capture engine cascade and DFA result checks | [O-RE2-005], [O-RE2-006], [O-RE2-007], [O-RE2-010] | `CompiledPattern.runSubmatchEngine`, `CompiledPattern.matchOnOrdinaryEngine` |
@@ -2769,6 +2297,12 @@ change is described.
 [#292]: https://github.com/airlift/regulator/pull/292
 [#298]: https://github.com/airlift/regulator/pull/298
 [d-boolean]: ../../REGULATOR_DECISIONS.md#boolean-partial-match-specializations
+[m-byte-gates]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#inner-literal-byte-gates
+[m-class-pairs]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#inner-literal-class-pairs
+[m-count-literal-end]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#inner-literal-counts-to-the-literal-end
+[m-gen-re2]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#generated-re2-scan-kernels
+[m-native]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#bounded-dfa-pointer-transition-table
+[m-required-bytes]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#short-window-required-bytes-reject
 [d-byte-gates]: ../../REGULATOR_DECISIONS.md#inner-literal-byte-gates
 [d-candidate-cursor]: ../../REGULATOR_DECISIONS.md#bounded-candidate-start-cursor
 [d-class-count]: ../../REGULATOR_DECISIONS.md#bounded-character-class-counting
@@ -2812,7 +2346,6 @@ change is described.
 [d-window-literal]: ../../REGULATOR_DECISIONS.md#window-literal-search
 [d-word-run]: ../../REGULATOR_DECISIONS.md#word-run-plan
 [api-binding]: REGULATOR_API.md#binding-a-compiled-pattern
-[counting-section]: #counting
 [scan-plan-coverage]: ../benchmarks/SCAN_PLAN.md#coverage
 [O-DFA-001]: OPTIMIZATION_REGISTRY.md#o-dfa-001-deadstate-sentinel-critical
 [O-DFA-002]: OPTIMIZATION_REGISTRY.md#o-dfa-002-fullmatchstate-sentinel-critical
