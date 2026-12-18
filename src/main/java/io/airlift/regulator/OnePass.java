@@ -48,6 +48,13 @@ final class OnePass
     private static final int CAP_MASK = ((1 << REAL_MAX_CAP) - 1) << REAL_CAP_SHIFT;
     private static final int EMPTY_ALL_FLAGS = (1 << EMPTY_SHIFT) - 1;
     private static final int IMPOSSIBLE = EmptyOp.EMPTY_WORD_BOUNDARY | EmptyOp.EMPTY_NO_WORD_BOUNDARY;
+    // The marks Prog puts on a condition, and on a full EmptyOp mask in a parallel assertion
+    // array, that needs one of EmptyOp.CHARACTER_BOUNDARY_ASSERTIONS in a program whose empty
+    // assertions stay on character boundaries; Prog.ONEPASS_CHARACTER_BOUNDARY_CONDITION explains
+    // why neither collides with another bit. Only satisfy and satisfyAssertions test them, so the
+    // search loops carry nothing for the rule.
+    private static final int CHARACTER_BOUNDARY_CONDITION = 1 << (CAP_SHIFT + MAX_CAP);
+    private static final int CHARACTER_BOUNDARY_NEED = EmptyOp.EMPTY_TRINO_END_LINE;
 
     @SuppressWarnings("LabelledBreakTarget")
     public static boolean search(Prog prog, Slice context, int start, int end, boolean anchored, Prog.MatchKind matchKind, int[] submatch)
@@ -148,7 +155,7 @@ final class OnePass
         }
 
         byte[] bytes = context.byteArray();
-        byte[] bytemap = prog.bytemapArray();
+        byte[] bytemap = prog.onePassBytemapArray();
         int[] stateMatchCond = prog.onePassMatchCond();
         long[] stateStep = prog.onePassStep();
         int[] actionAssertions = prog.onePassActionAssertions();
@@ -269,7 +276,7 @@ final class OnePass
     private static boolean searchBoolean(Prog prog, Slice context, int textBegin, int textEnd, Prog.MatchKind matchKind)
     {
         byte[] bytes = context.byteArray();
-        byte[] bytemap = prog.bytemapArray();
+        byte[] bytemap = prog.onePassBytemapArray();
         int[] stateMatchCondition = prog.onePassMatchCond();
         long[] stateStep = prog.onePassStep();
         int[] actionAssertions = prog.onePassActionAssertions();
@@ -340,7 +347,7 @@ final class OnePass
     static int searchGroupZeroEnd(Prog prog, Slice context, int start, int end, Prog.MatchKind matchKind)
     {
         byte[] bytes = context.byteArray();
-        byte[] bytemap = prog.bytemapArray();
+        byte[] bytemap = prog.onePassBytemapArray();
         int[] stateMatchCondition = prog.onePassMatchCond();
         long[] stateStep = prog.onePassStep();
         int[] actionAssertions = prog.onePassActionAssertions();
@@ -432,7 +439,7 @@ final class OnePass
         }
 
         byte[] bytes = context.byteArray();
-        byte[] bytemap = prog.bytemapArray();
+        byte[] bytemap = prog.onePassBytemapArray();
         long[] stateStep = prog.onePassStep();
         int[] actionAssertions = prog.onePassActionAssertions();
         long[] stateActionCapture = prog.onePassActionCapture();
@@ -687,12 +694,20 @@ final class OnePass
 
     private static boolean satisfyAssertions(int need, Slice context, int position)
     {
+        if ((need & CHARACTER_BOUNDARY_NEED) != 0) {
+            int satisfied = EmptyOp.contextFlags(context, position, need & ~CHARACTER_BOUNDARY_NEED);
+            satisfied = (satisfied & ~EmptyOp.assertionsFailingInsideCharacter(context, position)) | CHARACTER_BOUNDARY_NEED;
+            return (need & ~satisfied) == 0;
+        }
         return (need & ~EmptyOp.contextFlags(context, position, need)) == 0;
     }
 
     private static boolean satisfy(int cond, Slice context, int p)
     {
         int satisfied = Prog.emptyFlags(context, p);
+        if ((cond & CHARACTER_BOUNDARY_CONDITION) != 0) {
+            satisfied &= ~EmptyOp.assertionsFailingInsideCharacter(context, p);
+        }
         int need = cond & EMPTY_ALL_FLAGS;
         return (need & ~satisfied) == 0;
     }

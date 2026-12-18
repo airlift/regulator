@@ -64,8 +64,9 @@ native memory when native access is enabled (see
   memory budget and byte frequencies for regex patterns. Compiled instances
   can serve as cache keys.
   `Re2Set` compares patterns in ID order, syntax settings, budget, and
-  match mode. It ignores byte frequencies, bytecode generation, longest-match
-  and empty-match settings for equality. Filtered collections compare their
+  match mode, and in UTF-8 `setUtf8EmptyMatchBoundaries`. It ignores byte
+  frequencies, bytecode generation, longest-match and `setEmptyMatchAfterMatch`
+  for equality. Filtered collections compare their
   compiled patterns in ID order, minimum atom length, and atom-search budget.
 - **Memory budget.** Each regex compiler defaults to a 24 MiB **memory budget**
   (`Re2.Options.DEFAULT_MAX_MEMORY`), configurable via `setMaxMemory`
@@ -131,7 +132,7 @@ Presets: `defaults()` (UTF-8, Perl-like syntax, leftmost-first), `posix()`
 | `setOneLine(boolean)` | `false` | Makes `^` and `$` match only text start/end in POSIX mode |
 | `setExtendedUnicodeProperties(boolean)` | `false` | Outside POSIX mode, enables extended Unicode 18.0 `\p`/`\P` properties (`Cn`, `Script_Extensions`, `Age`, binary properties, `name=value`) |
 | `setAnyByteEscape(boolean)` | `true` | Allows the `\C` any-byte escape outside POSIX mode |
-| `setUtf8EmptyMatchBoundaries(boolean)` | `false` | Requires empty matches at UTF-8 character boundaries (including matcher region edges). Ignored in Latin-1. May make a single search quadratic for empty-matching patterns |
+| `setUtf8EmptyMatchBoundaries(boolean)` | `false` | Requires empty matches at UTF-8 character boundaries (including matcher region edges). Ignored in Latin-1. Also keeps `\B` on character boundaries unless the compiled program contains `\C`, so on malformed input a non-empty match such as `é\B` cannot end before a stray continuation byte, and a pattern with `\B` may need a little more memory budget. May make a single search of a pattern with `\C` quadratic |
 | `setEmptyMatchAfterMatch(boolean)` | `true` | Allows `find()` iteration, `count` and `forEachMatch` to return an empty match where the previous match ended. `replaceAll` always skips it |
 
 #### `RustRegexp.Options`
@@ -358,7 +359,7 @@ a separate matcher per thread.
 | Repeated matching | Mutable `Matcher` | Mutable `RegexpMatcher` reusing captures and workspaces |
 | Replacement grammar | `$1`, `${name}`, backslash escaping | Native RE2 `\0`–`\9` in `Re2`; Trino `$1`/`${name}` (and lambda) in `TrinoRegexp`; none in `JavaRegexp` or `RustRegexp` |
 | Convenience APIs | Splits, streams, predicates, and `CharSequence` regions | Caller-owned capture buffers, multi-pattern matching, and Trino operations |
-| Worst-case execution | Ordered backtracking can take exponential time | Each engine run takes linear time with bounded working memory. Retries can make a single `find` call quadratic with `Re2`'s opt-in `setUtf8EmptyMatchBoundaries(true)` or Rust string mode's ASCII `\B` or pair of ASCII half boundaries. All-match loops can also be quadratic (see [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
+| Worst-case execution | Ordered backtracking can take exponential time | Each engine run takes linear time with bounded working memory. Retries can make a single `find` call quadratic for a `Re2` pattern with `\C` under the opt-in `setUtf8EmptyMatchBoundaries(true)`. All-match loops can also be quadratic (see [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
 
 After a nonempty match, iteration resumes at its end. After an empty match,
 it advances one code point in UTF-8 or one byte in RE2 Latin-1 and Rust byte
@@ -486,8 +487,11 @@ int[] matches = patterns.matchingPatternIds(input);
   rejects in `add` any pattern whose structure allows an empty match (such as
   `\B`, `a*`, or even `\b\B|a` whose assertions never hold together) with
   `IllegalArgumentException`. `LOOKING_AT` and `FULL` sets match only at offset
-  0 (a character boundary) and accept every pattern. `Re2Set` ignores
-  `setEmptyMatchAfterMatch`.
+  0 (a character boundary) and accept every pattern. With the option, a UTF-8
+  set of any mode keeps `\B` on character boundaries as `Re2` does, unless its
+  program contains `\C`. That changes non-empty matches on malformed input,
+  such as `é\B` before a stray continuation byte, and can make `build()` need a
+  little more budget. `Re2Set` ignores `setEmptyMatchAfterMatch`.
 
 ### Filtered collections
 

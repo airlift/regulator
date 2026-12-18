@@ -39,7 +39,7 @@ public class TestProgByteMap
         prog.add(r1); // 2
         prog.add(Prog.matchWord(0)); // 3
 
-        prog.computeByteMap();
+        prog.computeByteMap(true);
 
         assertThat(prog.dumpByteMap()).isEqualTo(
                 "[00-09] -> 0\n" +
@@ -61,7 +61,7 @@ public class TestProgByteMap
         prog.add(lower);  // 3
         prog.add(Prog.matchWord(0)); // 4
 
-        prog.computeByteMap();
+        prog.computeByteMap(true);
 
         assertThat(prog.dumpByteMap()).isEqualTo(
                 "[00-2f] -> 0\n" +
@@ -79,7 +79,7 @@ public class TestProgByteMap
         Prog prog = new Prog();
         prog.add(Prog.emptyWidthWord(EmptyOp.EMPTY_WORD_BOUNDARY, 0));
 
-        prog.computeByteMap();
+        prog.computeByteMap(true);
 
         assertThat(prog.dumpByteMap()).isEqualTo(
                 "[00-2f] -> 0\n" +
@@ -105,7 +105,7 @@ public class TestProgByteMap
         prog.add(r1);
         prog.add(Prog.matchWord(0));
 
-        prog.computeByteMap();
+        prog.computeByteMap(true);
 
         assertThat(prog.dumpByteMap()).isEqualTo(
                 "[00-5e] -> 0\n" +
@@ -142,7 +142,7 @@ public class TestProgByteMap
         lead4 = Prog.withInstLast(lead4);
         prog.add(lead4);
 
-        prog.computeByteMap();
+        prog.computeByteMap(true);
 
         assertThat(prog.dumpByteMap()).isEqualTo(
                 "[00-09] -> 0\n" +

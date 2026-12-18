@@ -5331,6 +5331,14 @@ final class Dfa
     private static final int FLAG_HALF_CRLF = 1 << 16;
     private static final int FLAG_LAST_NON_ASCII = 1 << 17;
     private static final int FLAG_NEED_SHIFT = 18;
+    // A reverse DFA whose assertions stay on character boundaries (see
+    // Prog#emptyAssertionsStayOnCharacterBoundaries) and that never quits on a byte outside ASCII
+    // leaves FLAG_LAST_NON_ASCII otherwise unused, and keeps in that bit whether the last byte it
+    // consumed, the byte after its position in the text, is a continuation byte. A DFA that can
+    // quit needs no such bit: a transition whose needs sit beside such a byte quits, or, in a DFA
+    // that decides decoding assertions, computeContextTransition reads the byte from the text. A
+    // forward DFA needs none either, since the byte after its position is the one it consumes.
+    private static final int FLAG_LAST_CONTINUATION = FLAG_LAST_NON_ASCII;
 
     // A DFA that decides its decoding word assertions keeps, in place of FLAG_LAST_NON_ASCII, a
     // four-bit field that describes the character before the state's position when that is not
@@ -5369,6 +5377,9 @@ final class Dfa
     private static final int CLAIM_REFUSED = Integer.MIN_VALUE + 1;
     // Bit 12 of a decoded word cache key, which a context transition's key leaves clear.
     private static final long CLAIM_REFUSAL_MARK = 1L << 12;
+    // Bit 13 of a reverse context transition's key: the byte after the position in the text is
+    // a continuation byte, where an assertion that stays on character boundaries fails.
+    private static final long CONTINUATION_AFTER_MARK = 1L << 13;
 
     // Transition table sentinel values (stored in transitions[])
     static final int T_UNCOMPUTED = -3;    // not yet computed (must have sign bit set for isAbnormal)
@@ -5784,8 +5795,9 @@ final class Dfa
         final StateData[][] startTrinoLine;
         final StateData[][] startAfterWord;
         final StateData[][] startAfterNonWord;
-        // Only programs with Rust CRLF anchors have the first, and only programs with a word
-        // assertion that decodes the text have the second.
+        // Only programs with Rust CRLF anchors have the first. Only programs with a word
+        // assertion that decodes the text, and reverse DFAs that keep FLAG_LAST_CONTINUATION,
+        // have the second.
         final StateData[][] startAfterCarriageReturn;
         final StateData[][] startAfterNonAscii;
         // Paired rows, built whole before publication and never written after, indexed by
@@ -5914,7 +5926,8 @@ final class Dfa
     // tables share and a reset replaces: the forward start states after a whole valid character
     // outside ASCII, by its class, and the transitions computed from the text around a position.
     // A context transition is keyed by its source state, byte class, the decoding assertions that
-    // hold at the position, and the field of the state it reaches, and never takes the byte's
+    // hold at the position, the field of the state it reaches, and, in a reverse DFA whose
+    // assertions stay on character boundaries, CONTINUATION_AFTER_MARK. It never takes the byte's
     // slot in the shared table, which stays uncomputed. Only the holder of the cache mutation lock
     // adds one; a search reads them without it, as it reads the shared table.
     @SuppressFBWarnings(
@@ -6962,6 +6975,13 @@ final class Dfa
         // Whether the program has a word assertion that decodes the text, and so a DFA that can
         // quit on a byte outside ASCII.
         private final boolean quitsOnNonAscii;
+        // A reverse search that starts before a byte whose signed value is below this one takes
+        // the start states after a byte outside ASCII. In a DFA that quits beside such a byte it is 0, so
+        // every byte outside ASCII qualifies; in one that keeps FLAG_LAST_CONTINUATION it is
+        // (byte) 0xC0, so only a continuation byte does; otherwise it is Byte.MIN_VALUE, so none
+        // does. Held in a byte, which fits in padding the instance already has, so the start
+        // lookup every find runs reads one field.
+        private final byte reverseNonAsciiStartBelow;
         // Set when the DFA decides those assertions next to bytes outside ASCII instead of
         // quitting there, quitting only where a lead turns out not to start a valid character.
         private final WordDecoding wordDecoding;
@@ -7157,6 +7177,7 @@ final class Dfa
             this.crlfSecondByte = prog.reversed() ? '\r' : '\n';
             this.hasRustWordAssertions = (textDependentAssertions & EmptyOp.RUST_WORD_ASSERTIONS) != 0;
             this.quitsOnNonAscii = prog.dfaQuitsOnNonAscii();
+            this.reverseNonAsciiStartBelow = quitsOnNonAscii ? 0 : tracksLastContinuation() ? (byte) 0xC0 : Byte.MIN_VALUE;
             int[] byteKinds = decodingByteKinds(prog);
             this.wordDecoding = byteKinds == null ? null : new WordDecoding(
                     textDependentAssertions & EmptyOp.DECODING_WORD_ASSERTIONS,
@@ -7509,6 +7530,14 @@ final class Dfa
             return (long) nextSize * Integer.BYTES + 2 * REFERENCE_BYTES + Long.BYTES;
         }
 
+        // Whether the states keep FLAG_LAST_CONTINUATION: a reverse DFA whose assertions stay on
+        // character boundaries and that never quits. Read from the program where transitions are
+        // built, so an instance holds no field for it.
+        private boolean tracksLastContinuation()
+        {
+            return prog.reversed() && !quitsOnNonAscii && prog.emptyAssertionsStayOnCharacterBoundaries();
+        }
+
         private CacheTables newCacheTables(int stateCapacity)
         {
             return CacheTables.create(
@@ -7516,7 +7545,7 @@ final class Dfa
                     nextSize,
                     trinoLineFlag != 0 && !prog.reversed(),
                     hasCrlfLineAssertions,
-                    quitsOnNonAscii);
+                    quitsOnNonAscii || tracksLastContinuation());
         }
 
         CacheTables cacheTablesForTesting()
@@ -9908,7 +9937,7 @@ final class Dfa
             if (bytes[textEnd] == '\r' && hasCrlfLineAssertions) {
                 return tables.startAfterCarriageReturn;
             }
-            if (bytes[textEnd] < 0 && quitsOnNonAscii) {
+            if (bytes[textEnd] < reverseNonAsciiStartBelow) {
                 return tables.startAfterNonAscii;
             }
             return tables.startAfterNonWord;
@@ -9975,7 +10004,8 @@ final class Dfa
             if (bytes[textEnd] == '\r' && hasCrlfLineAssertions) {
                 return crlfStartFlags('\r');
             }
-            if (bytes[textEnd] < 0 && quitsOnNonAscii) {
+            // FLAG_LAST_CONTINUATION is the same bit.
+            if (bytes[textEnd] < reverseNonAsciiStartBelow) {
                 return FLAG_LAST_NON_ASCII;
             }
             return 0;
@@ -10375,7 +10405,12 @@ final class Dfa
             else {
                 field = decodingFieldAt(bytes, contextBegin, contextEnd, position + 1);
             }
-            long key = ((long) stateOffset << 32) | ((long) cls << 16) | ((long) Integer.compress(assertions, wordDecoding.assertions) << 4) | field;
+            // The byte after a reverse position, which the state does not record here; see
+            // FLAG_LAST_CONTINUATION.
+            boolean continuationAfter = prog.emptyAssertionsStayOnCharacterBoundaries() &&
+                    prog.reversed() &&
+                    EmptyOp.assertionsFailingInsideCharacter(bytes, contextBegin, contextEnd, position) != 0;
+            long key = ((long) stateOffset << 32) | ((long) cls << 16) | (continuationAfter ? CONTINUATION_AFTER_MARK : 0) | ((long) Integer.compress(assertions, wordDecoding.assertions) << 4) | field;
             boolean exclusive = cacheMutationLock.isHeldByCurrentThread();
             int existing = decodedWordCachesGet(tables, key);
             // An entry added since tables that grew can name a state beyond them; only an
@@ -10400,7 +10435,7 @@ final class Dfa
             if (!hasFreeStateMemory(growthMemory)) {
                 return Integer.MIN_VALUE;
             }
-            int transValue = computeNextState(this.tables.stateData[stateIndex(stateOffset)], c, assertions, field);
+            int transValue = computeNextState(this.tables.stateData[stateIndex(stateOffset)], c, assertions, field, continuationAfter);
             if (transValue == Integer.MIN_VALUE) {
                 return Integer.MIN_VALUE;
             }
@@ -10430,7 +10465,7 @@ final class Dfa
                 decodingAssertionsHolding = (int) (context >>> 32);
                 decodingField = (int) context;
             }
-            int transValue = computeNextState(state, c, decodingAssertionsHolding, decodingField);
+            int transValue = computeNextState(state, c, decodingAssertionsHolding, decodingField, false);
             if (transValue == Integer.MIN_VALUE) {
                 return Integer.MIN_VALUE;
             }
@@ -10474,9 +10509,10 @@ final class Dfa
 
         // The transition from `state` over `c`, with the decoding assertions `holdingAssertions`
         // holding at its position and `decodingField` describing the character before the next,
-        // both 0 unless the DFA decides its decoding word assertions. Returns Integer.MIN_VALUE if
-        // allocation fails.
-        private int computeNextState(StateData state, int c, int holdingAssertions, int decodingField)
+        // both 0 unless the DFA decides its decoding word assertions. `continuationAfter` says,
+        // for a reverse transition read from the text, that the byte after the position is a
+        // continuation byte. Returns Integer.MIN_VALUE if allocation fails.
+        private int computeNextState(StateData state, int c, int holdingAssertions, int decodingField, boolean continuationAfter)
         {
             // Convert state into work queue
             stateToWorkQueue(state, q0);
@@ -10539,6 +10575,24 @@ final class Dfa
                 beforeflag |= isLastWord ? FLAG_WORD_BEFORE : FLAG_NON_WORD_BEFORE;
                 beforeflag |= isWord ? FLAG_WORD_AFTER : FLAG_NON_WORD_AFTER;
             }
+            // An assertion that stays on character boundaries fails before a continuation byte in
+            // the text, except at the context's edges: forward, `c` is that byte, and the start
+            // state at the context's start carries EMPTY_BEGIN_TEXT; reverse, it is the byte the
+            // DFA read last, and `c` is BYTE_END_TEXT at the context's start. A decoding word
+            // assertion that the state's needs name by one of the flags cleared here is checked
+            // against holdingAssertions instead, so the clearing leaves it alone.
+            if (prog.emptyAssertionsStayOnCharacterBoundaries() && c != BYTE_END_TEXT) {
+                boolean insideCharacter;
+                if (!prog.reversed()) {
+                    insideCharacter = (c & 0xC0) == 0x80 && (state.flag() & EmptyOp.EMPTY_BEGIN_TEXT) == 0;
+                }
+                else {
+                    insideCharacter = tracksLastContinuation() ? (state.flag() & FLAG_LAST_CONTINUATION) != 0 : continuationAfter;
+                }
+                if (insideCharacter) {
+                    beforeflag &= ~(EmptyOp.EMPTY_NO_WORD_BOUNDARY | (prog.reversed() ? FLAG_NON_WORD_BEFORE : FLAG_NON_WORD_AFTER));
+                }
+            }
 
             // A decoding assertion is evaluated apart from the DFA's own flags, which hold the ASCII
             // forms; the state's needs name it by the flag it maps to.
@@ -10576,6 +10630,9 @@ final class Dfa
             }
             else if (quitsOnNonAscii && c >= 0x80 && c != BYTE_END_TEXT) {
                 flag |= FLAG_LAST_NON_ASCII;
+            }
+            else if (c != BYTE_END_TEXT && (c & 0xC0) == 0x80 && tracksLastContinuation()) {
+                flag |= FLAG_LAST_CONTINUATION;
             }
 
             StateData ns;

@@ -58,11 +58,24 @@ longer or differently numbered atoms than upstream `FilteredRE2`
     empty alternative can shadow a `\C` alternative at the same offset. Pair
     with `setAnyByteEscape(false)` to prevent nonempty matches from splitting
     valid UTF-8 too.
-    Retrying one byte past a skipped empty match can make one `find` call
-    quadratic in the input length.
-    `FilteredRe2` honors this option. For a UTF-8 `Re2Set` in `FIND` mode,
-    `Builder.add` rejects any pattern whose structure allows an empty match.
-    `LOOKING_AT` and `FULL` sets ignore this option.
+    The option also keeps `\B` on character boundaries: `\B` holds before a
+    continuation byte only at an edge of the search context, the whole `Slice`
+    or the matcher region. So a search selects an empty `\B` inside a
+    character only at a region edge inside one, never at a `find(int)` start,
+    and stays linear. On malformed UTF-8, `\B` fails before a stray
+    continuation byte strictly inside the context, and no match ends there
+    through `\B`: `\B` on the lone byte `80` matches at offsets 0 and 1, on
+    the bytes `61 80 80` only at offset 3, and `é\B` does not match `é`
+    followed by `80`. A region edge inside a character cuts it into such
+    bytes, so `\B` on `a☃` in the region `[0,3)` matches only at offset 3. A
+    pattern whose compiled program contains `\C` keeps only the filter, and
+    an unanchored search that retries one byte past each skipped empty match
+    can make one `find` call quadratic in the input length.
+    `FilteredRe2` honors this option. A UTF-8 `Re2Set` applies the same `\B`
+    rule unless its compiled program contains `\C`. For a UTF-8 `Re2Set` in
+    `FIND` mode, `Builder.add` rejects any pattern whose structure allows an
+    empty match. `LOOKING_AT` and `FULL` sets match only at the input start,
+    so they accept such patterns and take only the `\B` rule.
 - **Anchors and line terminators.** In default Perl mode, `^` and `$` match only
   text start and end. `\A` and `\z` always do. With `(?m)` (or in
   POSIX mode unless `setOneLine(true)`), `^` and `$` match line boundaries on

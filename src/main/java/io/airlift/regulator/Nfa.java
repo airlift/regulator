@@ -1270,6 +1270,9 @@ final class Nfa
             if (carriageReturnBeforeContext) {
                 flags &= ~EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
             }
+            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
+                flags &= ~EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
+            }
             return flags;
         }
     }
@@ -1413,6 +1416,9 @@ final class Nfa
                             }
                             if (emptyFlags == Integer.MIN_VALUE) {
                                 emptyFlags = EmptyOp.contextFlags(bytes, textBegin, textEnd, position, prog.textDependentAssertions());
+                                if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
+                                    emptyFlags &= ~EmptyOp.assertionsFailingInsideCharacter(bytes, textBegin, textEnd, position);
+                                }
                             }
                             id = (empty[id] & ~emptyFlags) == 0 ? outLastValue >>> 1 : 0;
                         }
@@ -2237,6 +2243,9 @@ final class Nfa
             int flags = EmptyOp.contextFlags(bytes, ctxBegin, ctxEnd, position, prog.textDependentAssertions());
             if (carriageReturnBeforeContext) {
                 flags &= ~EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
+            }
+            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
+                flags &= ~EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
             }
             return flags;
         }

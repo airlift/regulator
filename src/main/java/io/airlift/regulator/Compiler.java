@@ -142,12 +142,12 @@ final class Compiler
     /// @throws RegexpCompileException if compilation fails for a non-memory reason
     static Prog compile(Regexp regexp, boolean reversed, long maxMemory)
     {
-        return compile(regexp, reversed, maxMemory, false, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform());
+        return compile(regexp, reversed, maxMemory, false, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform(), false);
     }
 
     static Prog compileNormalized(Regexp regexp, boolean reversed, long maxMemory)
     {
-        return compile(regexp, reversed, maxMemory, true, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform());
+        return compile(regexp, reversed, maxMemory, true, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform(), false);
     }
 
     /// Compiles `regexp`, which [Simplifier#simplify(Regexp,CaseFolding,Compiler.Dialect,long)] has
@@ -155,15 +155,31 @@ final class Compiler
     /// only the Java dialect compiles them.
     static Prog compileNormalized(Regexp regexp, boolean reversed, long maxMemory, Dialect dialect, CaseFolding caseFolding)
     {
-        return compile(regexp, reversed, maxMemory, true, dialect, caseFolding, ByteFrequencies.uniform());
+        return compile(regexp, reversed, maxMemory, true, dialect, caseFolding, ByteFrequencies.uniform(), false);
     }
 
-    /// Compiles `regexp`, simplified for `dialect` as
-    /// [#compileNormalized(Regexp,boolean,long,Dialect,CaseFolding)] requires, with
-    /// `byteFrequencies` choosing the probe byte of a forward program's literal prefix scan.
-    static Prog compileNormalized(Regexp regexp, boolean reversed, long maxMemory, Dialect dialect, CaseFolding caseFolding, ByteFrequencies byteFrequencies)
+    /// Compiles `regexp` as [#compileNormalized(Regexp,boolean,long,Dialect,CaseFolding)] does,
+    /// with `emptyAssertionsStayOnCharacterBoundaries` asking for the rule
+    /// [Prog#emptyAssertionsStayOnCharacterBoundaries()] describes. The program takes the rule
+    /// when it is UTF-8, compiles no `\C`, and holds one of the assertions the rule changes.
+    static Prog compileNormalized(Regexp regexp, boolean reversed, long maxMemory, Dialect dialect, CaseFolding caseFolding, boolean emptyAssertionsStayOnCharacterBoundaries)
     {
-        return compile(regexp, reversed, maxMemory, true, dialect, caseFolding, byteFrequencies);
+        return compile(regexp, reversed, maxMemory, true, dialect, caseFolding, ByteFrequencies.uniform(), emptyAssertionsStayOnCharacterBoundaries);
+    }
+
+    /// Compiles `regexp` as
+    /// [#compileNormalized(Regexp,boolean,long,Dialect,CaseFolding,boolean)] does, with
+    /// `byteFrequencies` choosing the probe byte of a forward program's literal prefix scan.
+    static Prog compileNormalized(
+            Regexp regexp,
+            boolean reversed,
+            long maxMemory,
+            Dialect dialect,
+            CaseFolding caseFolding,
+            ByteFrequencies byteFrequencies,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
+    {
+        return compile(regexp, reversed, maxMemory, true, dialect, caseFolding, byteFrequencies, emptyAssertionsStayOnCharacterBoundaries);
     }
 
     static long estimatedProgramMemory(Prog program)
@@ -339,35 +355,74 @@ final class Compiler
         return cache.placement();
     }
 
-    private static Prog compile(Regexp regexp, boolean reversed, long maxMemory, boolean normalized, Dialect dialect, CaseFolding caseFolding, ByteFrequencies byteFrequencies)
+    private static Prog compile(
+            Regexp regexp,
+            boolean reversed,
+            long maxMemory,
+            boolean normalized,
+            Dialect dialect,
+            CaseFolding caseFolding,
+            ByteFrequencies byteFrequencies,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
-        Prog program = compileInternal(regexp, reversed, maxMemory, CompileStage.BYTEMAP, true, normalized, dialect, caseFolding, byteFrequencies);
+        Prog program = compileInternal(
+                regexp,
+                reversed,
+                maxMemory,
+                CompileStage.BYTEMAP,
+                true,
+                normalized,
+                dialect,
+                caseFolding,
+                byteFrequencies,
+                emptyAssertionsStayOnCharacterBoundaries);
         if (!reversed) {
             program.prepareOnePass();
         }
         return program;
     }
 
-    static Prog compileSet(Regexp regexp, boolean unanchored, boolean anchorBoth, long maxMemory)
+    /// Compiles an RE2 set. `emptyAssertionsStayOnCharacterBoundaries` asks for the rule
+    /// [Prog#emptyAssertionsStayOnCharacterBoundaries()] describes, which the set's program takes
+    /// as [#compileNormalized(Regexp,boolean,long,Dialect,CaseFolding,boolean)] describes; a
+    /// compiled `\C` in any pattern of the set keeps it off the whole program, while a `\C` that
+    /// simplifies away, as in `é\B\C{0}`, does not.
+    static Prog compileSet(Regexp regexp, boolean unanchored, boolean anchorBoth, long maxMemory, boolean emptyAssertionsStayOnCharacterBoundaries)
     {
-        return compileSet(regexp, unanchored, anchorBoth, maxMemory, Dialect.RE2, CaseFolding.RE2, true);
+        return compileSet(regexp, unanchored, anchorBoth, maxMemory, Dialect.RE2, CaseFolding.RE2, true, emptyAssertionsStayOnCharacterBoundaries);
     }
 
-    /// Compiles a set as [#compileSet(Regexp,boolean,boolean,long)] does for a caller that
-    /// drops the program when it does not fit, so a rejection does not keep what it would need
-    /// to measure the budget the program needs.
-    static Prog compileOptionalSet(Regexp regexp, boolean unanchored, boolean anchorBoth, long maxMemory, Dialect dialect, CaseFolding caseFolding)
+    /// Compiles a set as [#compileSet(Regexp,boolean,boolean,long,boolean)] does for a caller
+    /// that drops the program when it does not fit, so a rejection does not keep what it would
+    /// need to measure the budget the program needs.
+    static Prog compileOptionalSet(
+            Regexp regexp,
+            boolean unanchored,
+            boolean anchorBoth,
+            long maxMemory,
+            Dialect dialect,
+            CaseFolding caseFolding,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
-        return compileSet(regexp, unanchored, anchorBoth, maxMemory, dialect, caseFolding, false);
+        return compileSet(regexp, unanchored, anchorBoth, maxMemory, dialect, caseFolding, false, emptyAssertionsStayOnCharacterBoundaries);
     }
 
-    private static Prog compileSet(Regexp regexp, boolean unanchored, boolean anchorBoth, long maxMemory, Dialect dialect, CaseFolding caseFolding, boolean measuresRejection)
+    private static Prog compileSet(
+            Regexp regexp,
+            boolean unanchored,
+            boolean anchorBoth,
+            long maxMemory,
+            Dialect dialect,
+            CaseFolding caseFolding,
+            boolean measuresRejection,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
         requireNonNull(regexp, "regexp is null");
         CompilerState compiler = new CompilerState(caseFolding);
         compiler.setup(regexp.parseFlags(), maxMemory, dialect);
         compiler.setAnchorBoth = anchorBoth;
         compiler.measuresRejection = measuresRejection;
+        compiler.runsOnePass = false;
 
         Regexp simplifiedRegexp = Simplifier.simplify(regexp, caseFolding, dialect, maxMemory);
         Fragment compiledFragment = compiler.compileTree(simplifiedRegexp, 2 * compiler.maxInstructions);
@@ -381,13 +436,14 @@ final class Compiler
         compiler.program.setCanMatchEmpty(compiledFragment.nullable);
         compiler.program.setStart(compiledFragment.begin);
         compiler.program.setStartUnanchored(compiledFragment.begin);
+        compiler.recordCharacterBoundaryRule(emptyAssertionsStayOnCharacterBoundaries);
         return compiler.finish(CompileStage.BYTEMAP);
     }
 
     static Prog compileForBenchmark(Regexp regexp, boolean reversed, long maxMemory, CompileStage stage)
     {
         // Benchmark-only hook to isolate Compiler pipeline stages.
-        return compileInternal(regexp, reversed, maxMemory, stage, false, false, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform());
+        return compileInternal(regexp, reversed, maxMemory, stage, false, false, Dialect.RE2, CaseFolding.RE2, ByteFrequencies.uniform(), false);
     }
 
     static Prog compileNormalizedForBenchmark(Regexp regexp, boolean reversed, long maxMemory, CompileStage stage)
@@ -398,7 +454,7 @@ final class Compiler
     static Prog compileNormalizedForBenchmark(Regexp regexp, boolean reversed, long maxMemory, CompileStage stage, Dialect dialect, CaseFolding caseFolding)
     {
         // Benchmark-only hook to isolate stages after AST normalization.
-        return compileInternal(regexp, reversed, maxMemory, stage, false, true, dialect, caseFolding, ByteFrequencies.uniform());
+        return compileInternal(regexp, reversed, maxMemory, stage, false, true, dialect, caseFolding, ByteFrequencies.uniform(), false);
     }
 
     private static Prog compileInternal(
@@ -410,7 +466,8 @@ final class Compiler
             boolean normalized,
             Dialect dialect,
             CaseFolding caseFolding,
-            ByteFrequencies byteFrequencies)
+            ByteFrequencies byteFrequencies,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
         requireNonNull(regexp, "regexp is null");
         requireNonNull(stage, "stage is null");
@@ -465,6 +522,7 @@ final class Compiler
         }
         compiler.program.setStartUnanchored(compiledFragment.begin);
         compiler.program.setCanMatchEmpty(canMatchEmpty);
+        compiler.recordCharacterBoundaryRule(emptyAssertionsStayOnCharacterBoundaries);
         compiler.skipDominatorPass = stage.ordinal() >= CompileStage.FLATTENED.ordinal() &&
                 shouldSkipDominatorPass(simplifiedRegexp, reversed, compiler.program.size());
 
@@ -923,6 +981,10 @@ final class Compiler
         // Whether the pattern compiled a repetition loop. An unanchored search's leading loop is
         // not the pattern's, and does not count.
         private boolean compiledLoop;
+        // Whether the pattern compiled an any-byte match, such as RE2's \C or Rust's non-Unicode
+        // dot with newline matching enabled, (?s-u:.), which can consume a byte inside a
+        // character.
+        private boolean compiledAnyByte;
 
         boolean reversed;
         boolean setAnchorBoth;
@@ -930,6 +992,8 @@ final class Compiler
         // Whether a flattened program that does not fit measures, when asked, what it needs. A
         // caller that drops such a program has no use for the measurement.
         boolean measuresRejection = true;
+        // Whether the program may run OnePass; a set program never does.
+        boolean runsOnePass = true;
         Dialect dialect;
 
         Encoding encoding = Encoding.UTF8;
@@ -1081,7 +1145,10 @@ final class Compiler
                         (regexp.parseFlags() & Regexp.FOLD_CASE) != 0,
                         (regexp.parseFlags() & Regexp.LATIN1) != 0);
                 case ANY_CHAR -> anyChar();
-                case ANY_BYTE -> byteRange(0x00, 0xFF, false);
+                case ANY_BYTE -> {
+                    compiledAnyByte = true;
+                    yield byteRange(0x00, 0xFF, false);
+                }
                 case CHAR_CLASS -> charClass(regexp.charClass(), encoding == Encoding.LATIN1 || (regexp.parseFlags() & Regexp.LATIN1) != 0);
                 case BEGIN_LINE -> emptyWidth(beginLineAssertion(regexp, reversed));
                 case END_LINE -> emptyWidth(endLineAssertion(regexp, reversed));
@@ -1183,6 +1250,16 @@ final class Compiler
             return (regexp.parseFlags() & Regexp.RUST_WORD_HALF) != 0 ? nonWordSide | validSide : nonWordSide | wordSide;
         }
 
+        // Gives the program the rule Prog.emptyAssertionsStayOnCharacterBoundaries describes when
+        // the caller asks for it and the program is UTF-8 without \C; computeByteMap drops it
+        // from a program without an assertion it changes. A \C keeps RE2's filter alone: the
+        // rule would let a \C alternative match where the filter skips an empty alternative
+        // that shadows it.
+        void recordCharacterBoundaryRule(boolean emptyAssertionsStayOnCharacterBoundaries)
+        {
+            program.setEmptyAssertionsStayOnCharacterBoundaries(emptyAssertionsStayOnCharacterBoundaries && encoding == Encoding.UTF8 && !compiledAnyByte);
+        }
+
         private Prog finish(CompileStage stage)
         {
             if (stage.ordinal() >= CompileStage.OPTIMIZED.ordinal()) {
@@ -1207,7 +1284,7 @@ final class Compiler
                 }
             }
             if (stage.ordinal() >= CompileStage.BYTEMAP.ordinal()) {
-                program.computeByteMap();
+                program.computeByteMap(runsOnePass);
             }
             if (stage == CompileStage.BYTEMAP) {
                 long dfaMemory = DEFAULT_DFA_MEMORY;

@@ -456,7 +456,7 @@ public class TestRe2Options
         assertThat(anyByte).isNotNull();
         assertThat(anyByte.start() + ":" + anyByte.end()).isEqualTo("1:2");
 
-        // Skipping a mid-character empty match continues searching and finds later matches
+        // \B fails inside é, so the search goes on to the later x
         Slice aAcuteX = utf8("a\u00E9x");
         Re2 alt = Re2.compile(utf8("\\B|(x)"), options);
         assertThat(alt.find(aAcuteX)).isTrue();
@@ -477,17 +477,83 @@ public class TestRe2Options
     }
 
     @Test
+    public void testUtf8EmptyMatchBoundariesRuleForNonWordBoundaryOnly()
+    {
+        // \B is the one assertion that holds inside a character while failing at the boundaries
+        // around it, so only a program with \B keeps its empty matches on character boundaries.
+        // The others hold inside a character only where they also hold at the boundary after it,
+        // where the search that skipped the split finds its next match.
+        Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
+        Slice text = utf8("a\u2603\n\u2603b");
+        List<BoundaryRuleCase> cases = List.of(
+                new BoundaryRuleCase("\\B|.+z", true, List.of("4:4", "5:5")),
+                new BoundaryRuleCase("\\b|.+z", false, List.of("0:0", "1:1", "8:8", "9:9")),
+                new BoundaryRuleCase("^|.+z", false, List.of("0:0")),
+                new BoundaryRuleCase("$|.+z", false, List.of("9:9")),
+                new BoundaryRuleCase("(?m)^|.+z", false, List.of("0:0", "5:5")),
+                new BoundaryRuleCase("(?m)$|.+z", false, List.of("4:4", "9:9")),
+                new BoundaryRuleCase("\\A|.+z", false, List.of("0:0")),
+                new BoundaryRuleCase("\\z|.+z", false, List.of("9:9")),
+                new BoundaryRuleCase("|.+z", false, List.of("0:0", "1:1", "4:4", "5:5", "8:8", "9:9")),
+                new BoundaryRuleCase("x*|.+z", false, List.of("0:0", "1:1", "4:4", "5:5", "8:8", "9:9")));
+        for (BoundaryRuleCase testCase : cases) {
+            Re2 pattern = Re2.compile(utf8(testCase.pattern()), options);
+            assertThat(pattern.forwardProgramForDiagnostics().emptyAssertionsStayOnCharacterBoundaries()).as(testCase.pattern()).isEqualTo(testCase.ruled());
+            assertThat(forEachMatchSpans(pattern, text)).as(testCase.pattern()).isEqualTo(testCase.spans());
+        }
+        // The DFA ends no match of \B|.+z inside ☃, so no search skips one and rescans what .+z
+        // reads.
+        Prog noBoundaryOrZ = Re2.compile(utf8("\\B|.+z"), options).forwardProgramForDiagnostics();
+        assertThat(Dfa.search(noBoundaryOrZ, utf8("a\u2603"), false, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(4);
+
+        // With \C, the filter alone skips the split, so the empty match still shadows \C there
+        RegexpMatcher anyByte = Re2.compile(utf8("\\B|\\C"), options).matcher(utf8("\u00E9"));
+        assertThat(anyByte.find(1)).isTrue();
+        assertThat(anyByte.start() + ":" + anyByte.end()).isEqualTo("2:2");
+    }
+
+    @Test
+    public void testUtf8EmptyMatchBoundariesKeepOnePassTables()
+    {
+        // OnePass checks the rule against the byte in the text, not a byte class, so a program
+        // with the rule has tables the size of the same program's without it, and the least
+        // budget that makes the program without it one-pass makes the program with it one-pass
+        String expression = "a\\B([a-z]{100})";
+        Re2 unruled = TestingPatternShapes.compileAtSmallestBudget(
+                maxMemory -> Re2.compile(utf8(expression), Re2.Options.defaults().setMaxMemory(maxMemory)),
+                pattern -> pattern.forwardProgramForDiagnostics().isOnePass());
+        Prog ruled = Re2.compile(utf8(expression), Re2.Options.defaults().setMaxMemory(unruled.maxMemoryBytes()).setUtf8EmptyMatchBoundaries(true)).forwardProgramForDiagnostics();
+        assertThat(ruled.emptyAssertionsStayOnCharacterBoundaries()).isTrue();
+        assertThat(ruled.bytemapRange()).isEqualTo(unruled.forwardProgramForDiagnostics().bytemapRange() + 1);
+        assertThat(ruled.isOnePass()).isTrue();
+        assertThat(ruled.onePassMemory()).isEqualTo(unruled.forwardProgramForDiagnostics().onePassMemory());
+
+        // A capture search past upstream's capture-bit capacity runs its own loop over those
+        // classes, and applies the rule: the final \B fails before a stray continuation byte
+        Re2 groups = Re2.compile(utf8("(\\B)()()()()()\u00E9\\B"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true));
+        Prog groupsProgram = groups.forwardProgramForDiagnostics();
+        assertThat(groupsProgram.isOnePass()).isTrue();
+        int[] slots = new int[14];
+        assertThat(groups.lookingAtInto(utf8("\u00E9"), slots)).isTrue();
+        assertThat(slots).containsExactly(0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        Slice acuteThenContinuation = Slices.wrappedBuffer((byte) 0xC3, (byte) 0xA9, (byte) 0x80);
+        assertThat(OnePass.search(groupsProgram, acuteThenContinuation, 0, 2, true, Prog.MatchKind.FULL_MATCH, new int[14])).isFalse();
+        assertThat(groups.matchesInto(acuteThenContinuation, 0, 2, new int[14])).isFalse();
+    }
+
+    @Test
     public void testUtf8EmptyMatchBoundariesFailedFindKeepsRetryPosition()
     {
         // A failed find keeps the retry position of the last match it returned, not of an empty
         // match it skipped, so once the caller edits the input, the next find searches it all.
-        // Editing the input under the matcher is the only way to observe that position.
+        // Editing the input under the matcher exposes that position. The \C keeps \B off the
+        // rule, so the find selects the empty match inside é and skips it.
         Slice editable = utf8("a\u00E9a");
-        RegexpMatcher retrying = Re2.compile(utf8("\\B|(x)"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true)).matcher(editable);
+        RegexpMatcher retrying = Re2.compile(utf8("\\B|(x\\C)"), Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true)).matcher(editable);
         assertThat(retrying.find()).isFalse();
         editable.setByte(0, 'x');
         assertThat(retrying.find()).isTrue();
-        assertThat(retrying.start() + ":" + retrying.end()).isEqualTo("0:1");
+        assertThat(retrying.start() + ":" + retrying.end()).isEqualTo("0:2");
     }
 
     @Test
@@ -557,6 +623,15 @@ public class TestRe2Options
         assertThat(empty.matches(fourContinuations, 3, 3)).isTrue();
         Slice encodedSurrogate = Slices.wrappedBuffer(new byte[] {(byte) 0xED, (byte) 0xA0, (byte) 0x80});
         assertThat(empty.matches(encodedSurrogate, 1, 1)).isTrue();
+
+        // \B holds before a continuation byte only at the edge of the text, even before one that
+        // continues no character, so neither an empty match nor the end of a match lands there
+        Slice asciiThenTwoContinuations = Slices.wrappedBuffer(new byte[] {'a', (byte) 0x80, (byte) 0x80});
+        assertThat(forEachMatchSpans(Re2.compile(utf8("\\B"), options), asciiThenTwoContinuations)).containsExactly("3:3");
+        assertThat(Re2.compile(utf8("\u00E9\\B"), options).find(acuteThenContinuation)).isFalse();
+        // At the edges of the text \B still holds before a stray continuation byte, and the
+        // filter takes the text's start as a character boundary
+        assertThat(forEachMatchSpans(Re2.compile(utf8("\\B"), options), loneContinuation)).containsExactly("0:0", "1:1");
     }
 
     @Test
@@ -712,4 +787,6 @@ public class TestRe2Options
     {
         return Slices.wrappedBuffer(value.getBytes(StandardCharsets.UTF_8));
     }
+
+    private record BoundaryRuleCase(String pattern, boolean ruled, List<String> spans) {}
 }

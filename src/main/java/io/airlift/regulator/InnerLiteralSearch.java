@@ -285,7 +285,7 @@ final class InnerLiteralSearch
         }
         Prog reversePrefixProgram;
         try {
-            reversePrefixProgram = Compiler.compileNormalized(innerLiteral.prefix(), true, memory, dialect, caseFolding);
+            reversePrefixProgram = Compiler.compileNormalized(innerLiteral.prefix(), true, memory, dialect, caseFolding, forwardProgram.emptyAssertionsStayOnCharacterBoundaries());
         }
         catch (RegexpCompileException ignored) {
             // An optional search must not reject a valid semantic program.

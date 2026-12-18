@@ -294,7 +294,7 @@ public sealed class JavaRegexp
     private static JavaRegexp compileParsed(Slice pattern, ParseResult parsed, int parseFlags, Options options, ScanPlanMode scanPlanMode)
     {
         CompileInputs inputs = new CompileInputs(pattern, parseFlags, options.maxMemory(), options.byteFrequencies(), options.generateBytecode(), scanPlanMode);
-        JavaRegexp compiled = create(analyzeParsed(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.JAVA, scanPlanMode), inputs);
+        JavaRegexp compiled = create(analyzeParsed(pattern, parsed, parseFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.JAVA, scanPlanMode, false), inputs);
         if (inputs.generateBytecode()) {
             JavaRegexp generated = CompiledScanJavaRegexp.create(compiled);
             if (generated != null) {

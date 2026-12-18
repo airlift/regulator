@@ -41,9 +41,10 @@ public final class Re2Set
     }
 
     /// The inputs of a set's compile, which decide equality: the patterns in ID order and every
-    /// option the set compiles with. The empty-match options decide only which patterns a set
-    /// accepts, not how it matches them, so they take no part.
-    private record CompileInputs(List<Slice> patterns, int parseFlags, byte syntaxOptions, long maxMemory, MatchMode matchMode) {}
+    /// option the set compiles with. A set ignores `setEmptyMatchAfterMatch`, so it takes no part;
+    /// `setUtf8EmptyMatchBoundaries` takes part in a UTF-8 set, whose assertions it keeps on
+    /// character boundaries.
+    private record CompileInputs(List<Slice> patterns, int parseFlags, byte syntaxOptions, long maxMemory, MatchMode matchMode, boolean utf8EmptyMatchBoundaries) {}
 
     private static final int INSTANCE_SIZE = SizeOf.instanceSize(Re2Set.class);
     private static final int COMPILE_INPUTS_INSTANCE_SIZE = SizeOf.instanceSize(CompileInputs.class);
@@ -69,12 +70,14 @@ public final class Re2Set
 
     /// Creates a single-use builder. The supplied options are copied immediately. A set has no
     /// literal prefix scan, scan plan, or match iteration, so it ignores the options' byte
-    /// frequencies, bytecode generation, and `setEmptyMatchAfterMatch`. A [MatchMode#LOOKING_AT]
-    /// or [MatchMode#FULL] set matches only at the input start, which is a character boundary,
-    /// so it also ignores `setUtf8EmptyMatchBoundaries`. A UTF-8 [MatchMode#FIND] set cannot skip
-    /// an empty match, so with that option its [Builder#add(Slice)] rejects a pattern whose
-    /// structure allows an empty match, even one such as `\b\B|a` whose assertions never hold
-    /// together.
+    /// frequencies, bytecode generation, and `setEmptyMatchAfterMatch`. In UTF-8,
+    /// `setUtf8EmptyMatchBoundaries` keeps `\B` on character boundaries as it does for [Re2], so
+    /// on malformed input too a set matches a pattern where [Re2] with the same options does,
+    /// except that a set whose compiled program contains `\C` leaves `\B` as upstream defines
+    /// it for every pattern in the set.
+    /// A UTF-8 [MatchMode#FIND] set cannot skip an empty match, so with that option its
+    /// [Builder#add(Slice)] rejects a pattern whose structure allows an empty match, even one such
+    /// as `\b\B|a` whose assertions never hold together.
     public static Builder builder(Re2.Options options, MatchMode matchMode)
     {
         return new Builder(options, matchMode);
@@ -220,6 +223,9 @@ public final class Re2Set
     {
         private final Re2.Options options;
         private final MatchMode matchMode;
+        // Whether the options apply setUtf8EmptyMatchBoundaries, which keeps the set's assertions
+        // on character boundaries as it does for a UTF-8 Re2; see builder.
+        private final boolean utf8EmptyMatchBoundaries;
         // Whether add rejects a pattern that can match empty; see builder.
         private final boolean rejectsEmptyMatches;
         private final List<Regexp> patterns = new ArrayList<>();
@@ -232,7 +238,8 @@ public final class Re2Set
                     .copy()
                     .setNeverCapture(true);
             this.matchMode = requireNonNull(matchMode, "matchMode is null");
-            this.rejectsEmptyMatches = matchMode == MatchMode.FIND && this.options.encoding() == Re2.Options.Encoding.UTF8 && this.options.utf8EmptyMatchBoundaries();
+            this.utf8EmptyMatchBoundaries = this.options.appliesUtf8EmptyMatchBoundaries();
+            this.rejectsEmptyMatches = matchMode == MatchMode.FIND && utf8EmptyMatchBoundaries;
         }
 
         /// Adds a copied pattern and returns its stable pattern ID. If validation or parsing fails,
@@ -318,7 +325,7 @@ public final class Re2Set
             built = true;
 
             int parseFlags = options.parseFlags();
-            CompileInputs compileInputs = new CompileInputs(List.copyOf(sources), parseFlags, options.syntaxOptions(), options.maxMemory(), matchMode);
+            CompileInputs compileInputs = new CompileInputs(List.copyOf(sources), parseFlags, options.syntaxOptions(), options.maxMemory(), matchMode, utf8EmptyMatchBoundaries);
             sources.clear();
             int patternCount = patterns.size();
             if (patternCount == 0) {
@@ -335,7 +342,7 @@ public final class Re2Set
             // program can measure.
             Prog program;
             try {
-                program = Compiler.compileSet(regexp, matchMode == MatchMode.FIND, matchMode == MatchMode.FULL, options.maxMemory());
+                program = Compiler.compileSet(regexp, matchMode == MatchMode.FIND, matchMode == MatchMode.FULL, options.maxMemory(), utf8EmptyMatchBoundaries);
             }
             catch (RegexpCompileMemoryLimitException e) {
                 throw Compiler.withRequiredBudget(e, options.maxMemory(), Compiler.requiredSetBudget(e, options.maxMemory(), regexp, matchMode == MatchMode.FIND));

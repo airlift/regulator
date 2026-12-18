@@ -72,12 +72,10 @@ several times.
   match), so total time can be quadratic when each search reads far past its
   match (for example, `a+b|a` over a long run of `a`). RE2 and the Rust crate
   behave the same way.
-- **RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`** retries one byte past
-  an empty match that splits a UTF-8 character. Repeated retries can make a
+- **RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`** retries an unanchored
+  search one byte past an empty match that splits a UTF-8 character. Only for
+  a pattern whose compiled program contains `\C` can repeated retries make a
   single `find` call quadratic.
-- **Rust string mode** also retries empty matches that split a character.
-  With [ASCII `\B` or a pair of ASCII half boundaries](../reference/languages/RUST_REGEXP.md#when-one-search-can-take-quadratic-time),
-  a single `find` call can take quadratic time.
 
 For short inputs or one-off counts, iterating with a matcher can cost
 less than `count`. The first count may initialize tables, and a count

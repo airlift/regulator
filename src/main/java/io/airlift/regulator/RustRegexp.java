@@ -380,7 +380,11 @@ public sealed class RustRegexp
         // past an empty match never applies, and the analysis declines every byte construct that
         // can match a byte above 0x7F: byte classes and literals by their Latin-1 node flag, and
         // the any-byte dot, which has no such flag, by its kind.
-        RustRegexp compiled = create(analyzeParsed(pattern, parsed, compileFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.RUST, scanPlanMode), inputs);
+        // Outside byte mode, a search skips an empty match that splits a character, so the
+        // assertions that could select one stay on character boundaries.
+        boolean outsideByteMode = (compileFlags & Regexp.LATIN1) == 0;
+        Analysis analysis = analyzeParsed(pattern, parsed, compileFlags, inputs.maxMemory(), inputs.byteFrequencies(), Compiler.Dialect.RUST, scanPlanMode, outsideByteMode);
+        RustRegexp compiled = create(analysis, inputs);
         if (inputs.generateBytecode()) {
             RustRegexp generated = CompiledScanRustRegexp.create(compiled);
             if (generated != null) {
@@ -545,7 +549,12 @@ public sealed class RustRegexp
     }
 
     // Every unanchored search of a range comes here. Outside byte mode, the crate skips an empty
-    // match that splits a UTF-8 character and searches again one byte later.
+    // match that splits a UTF-8 character and searches again one byte later. The program keeps
+    // the assertions that can hold inside a character while failing at the boundaries around it
+    // off splits (see Prog#emptyAssertionsStayOnCharacterBoundaries). An empty match that still
+    // splits one, from a search that starts inside it or from an assertion that holds at its end
+    // too, such as (?-u:\b{start-half}), is followed by a match at that end, or the range runs
+    // out first, so a search on valid UTF-8 searches again at most three times.
     private boolean search(Slice input, int start, int end, int[] groups)
     {
         if (bytes || !canMatchEmpty()) {

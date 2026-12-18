@@ -480,7 +480,10 @@ abstract sealed class CompiledPattern
     /// dialect, a Rust pattern in the Rust dialect, and an RE2 pattern in the RE2 dialect. The
     /// caller passes a private snapshot that it never mutates. `scanPlanMode` decides whether the
     /// scan plan of an eligible shape is built, and how it runs.
-    static Analysis analyzeParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies, Compiler.Dialect compilerDialect, ScanPlanMode scanPlanMode)
+    /// `emptyAssertionsStayOnCharacterBoundaries` asks for the rule
+    /// [Prog#emptyAssertionsStayOnCharacterBoundaries()] describes, for a frontend whose searches
+    /// skip an empty match that splits a character.
+    static Analysis analyzeParsed(Slice pattern, ParseResult parsed, int flags, long maxMemory, ByteFrequencies byteFrequencies, Compiler.Dialect compilerDialect, ScanPlanMode scanPlanMode, boolean emptyAssertionsStayOnCharacterBoundaries)
     {
         requireNonNull(pattern, "pattern is null");
         requireNonNull(parsed, "parsed is null");
@@ -488,7 +491,7 @@ abstract sealed class CompiledPattern
         if (maxMemory <= 0) {
             throw new IllegalArgumentException("maxMemory must be greater than zero: " + maxMemory);
         }
-        return build(pattern, parsed, flags, maxMemory, byteFrequencies, false, compilerDialect, scanPlanMode);
+        return build(pattern, parsed, flags, maxMemory, byteFrequencies, false, compilerDialect, scanPlanMode, emptyAssertionsStayOnCharacterBoundaries);
     }
 
     /// Analyzes a pattern parsed by the Trino frontend. The caller passes a private snapshot that
@@ -522,7 +525,7 @@ abstract sealed class CompiledPattern
             if (fixedWidthMatcher.yieldsToEngineScans() ||
                     innerLiteralPrecedesFixedWidth(InnerLiteralSearch.predictMinimumLiteralLength(normalizedRegexp, caseFolding, byteFrequencies))) {
                 try {
-                    Analysis analysis = buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, false, Compiler.Dialect.TRINO, scanPlanMode);
+                    Analysis analysis = buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, false, Compiler.Dialect.TRINO, scanPlanMode, false);
                     // The pattern takes the route without a program where the program fits but
                     // no route of it precedes the matcher. That route reserves the matcher's memory
                     // from the forward budget. A matcher that scans a rare candidate takes it where
@@ -557,7 +560,7 @@ abstract sealed class CompiledPattern
                 return analysis;
             }
         }
-        return buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, false, Compiler.Dialect.TRINO, scanPlanMode);
+        return buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, false, Compiler.Dialect.TRINO, scanPlanMode, false);
     }
 
     /// Returns the analysis of a Trino fixed-width pattern that answers every operation from
@@ -634,7 +637,8 @@ abstract sealed class CompiledPattern
     /// automaton. Trino takes its set before it compiles anything, and analyzes its pattern in
     /// [#analyzeParsedForTrino]. A pattern that does not fit `maxMemory` throws
     /// [RegexpCompileMemoryLimitException] reporting a lower bound on the budget it needs by
-    /// either route.
+    /// either route. `emptyAssertionsStayOnCharacterBoundaries` is as
+    /// [#analyzeParsed] describes.
     static Analysis build(
             Slice pattern,
             ParseResult parsed,
@@ -643,10 +647,11 @@ abstract sealed class CompiledPattern
             ByteFrequencies byteFrequencies,
             boolean longestMatch,
             Compiler.Dialect compilerDialect,
-            ScanPlanMode scanPlanMode)
+            ScanPlanMode scanPlanMode,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
         try {
-            return buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, compilerDialect, scanPlanMode);
+            return buildWithProgram(pattern, parsed, flags, maxMemory, byteFrequencies, longestMatch, compilerDialect, scanPlanMode, emptyAssertionsStayOnCharacterBoundaries);
         }
         catch (RegexpCompileMemoryLimitException e) {
             // A route added here needs a required budget beside requiredLiteralSetWithoutProgramBudget.
@@ -869,7 +874,8 @@ abstract sealed class CompiledPattern
             ByteFrequencies byteFrequencies,
             boolean longestMatch,
             Compiler.Dialect compilerDialect,
-            ScanPlanMode scanPlanMode)
+            ScanPlanMode scanPlanMode,
+            boolean emptyAssertionsStayOnCharacterBoundaries)
     {
         long reverseMemory = Math.max(1, maxMemory / 3);
         long forwardMemory = forwardMemory(maxMemory);
@@ -937,7 +943,9 @@ abstract sealed class CompiledPattern
         // The program is compiled before the expression is analyzed: the check counts each copy of
         // a class as one instruction, and the analysis reads every range of the class at each
         // copy, so only the compiler's limits keep that reading proportional to the budget.
-        Prog semanticProgram = Compiler.compileNormalized(normalizedSuffixRegexp, false, forwardMemory, compilerDialect, caseFolding, byteFrequencies);
+        // Every other program of the pattern, which compiles from a part of the same expression,
+        // takes the rule from this one.
+        Prog semanticProgram = Compiler.compileNormalized(normalizedSuffixRegexp, false, forwardMemory, compilerDialect, caseFolding, byteFrequencies, emptyAssertionsStayOnCharacterBoundaries);
         // The entire expression adds only its leading anchors and the stripped literal prefix to a
         // suffix whose expansion passed that check, so simplifying it needs no budget of its own.
         Regexp normalizedRegexp = suffixRegexp == entireRegexp ? normalizedSuffixRegexp : Simplifier.simplify(entireRegexp, caseFolding, compilerDialect, 0);
@@ -5868,7 +5876,7 @@ abstract sealed class CompiledPattern
         // Compile from the stored normalized suffix instead of re-parsing or re-simplifying.
         Prog prog;
         try {
-            prog = Compiler.compileNormalized(normalizedReverseRegexp, true, reverseProgramMemory(), compilerDialect(), caseFolding());
+            prog = Compiler.compileNormalized(normalizedReverseRegexp, true, reverseProgramMemory(), compilerDialect(), caseFolding(), partialProg.emptyAssertionsStayOnCharacterBoundaries());
         }
         catch (RegexpCompileMemoryLimitException ignored) {
             return null;

@@ -35,6 +35,7 @@ fallback semantics.
 - **[Languages](#languages)**
   — [RE2 any-byte escape](#re2-any-byte-escape-option)
   · [Empty matches](#re2-empty-match-options)
+  · [Character boundaries](#empty-assertions-on-character-boundaries)
   · [Never-capture](#re2-never-capture-option)
   · [Rust](#rust-frontend)
   · [Java](#java-regular-subset-frontend)
@@ -329,17 +330,121 @@ the previous match end. `replaceAll` skips it like RE2's `GlobalReplace`.
 Upstream permits empty matches inside UTF-8 characters.
 `setUtf8EmptyMatchBoundaries(true)` filters the selected match in UTF-8
 mode. When an empty match splits a character, an anchored search fails.
-An unanchored search retries one byte later, so it can skip another
-alternative at that position and a single call can take quadratic time.
-A UTF-8 `FIND` set has no spans to filter, so it rejects
-potentially empty patterns at `add` under this option. See the
+An unanchored search retries one byte later. The option also keeps
+[`\B` on character boundaries](#empty-assertions-on-character-boundaries),
+which keeps those retries linear and changes some results on malformed input.
+A pattern with `\C` keeps only the filter, so its search can skip another
+alternative at a split position and retry from each split, and a single call
+can take quadratic time. A UTF-8 `FIND` set has no spans to filter, so it
+rejects potentially empty patterns at `add` under this option. See the
 [RE2 reference](docs/reference/languages/RE2.md) for context boundaries.
-Rust string mode also retries by default for
-[ASCII `\B` or a pair of ASCII half boundaries](docs/reference/languages/RUST_REGEXP.md#when-one-search-can-take-quadratic-time).
 
 Only patterns that can match empty and need a filter use a separate subclass.
 Linking it on every compile cost HotSpot inlining and slowed default one-shot
 misses on Intel.
+
+### Empty Assertions On Character Boundaries
+
+A Rust search outside byte mode, and an RE2 UTF-8 search with
+`setUtf8EmptyMatchBoundaries(true)`, skip an empty match that splits a
+character only after selecting it, then search again one byte later. ASCII
+`\B` can hold inside a character while failing at the boundaries around it.
+So can the ASCII half-boundary pair `\b{start-half}\b{end-half}` between word
+bytes: inside `☃` both halves hold, but after `a` the start half fails, and
+before `a` the end half does. So `(?-u:\B)|.+z` over `(a☃)^k` found a split
+in every character, and each new search reread the text that `.+z` kept
+alive: one `find` over 16,000 bytes took 32,016,000 loop steps and 8,000
+retries. The crate
+also skips such matches, but searches again one byte past its previous search
+start, and can rescan the rest of the text repeatedly.
+
+The compiler gives such a program a rule: ASCII `\B`, and the ASCII non-word
+side after a position that `\b{end-half}`, `\b{end}` and `\>` read, hold
+before a continuation byte (0x80–0xBF) only at an edge of the engine's
+context. Every other assertion bit is unchanged. The work becomes linear: the
+`find` above takes 8,001 steps and no retries, and `count`, `forEachMatch`,
+matcher loops and RE2's `replaceAll` become linear with it. A program that contains `\C` does not take the
+rule, because the rule would let `\C` match where a skipped empty
+alternative shadows it. A UTF-8 `Re2Set` takes the rule unless its program
+contains `\C`.
+
+- **Engines.** The NFA, BitState, OnePass and the DFA's state construction
+  apply the rule where they compute assertion flags. The forward DFA reads the
+  byte it consumes next. A reverse DFA's position follows the last byte it
+  consumed, so it records a continuation byte in state bit 17, which marks a
+  non-ASCII byte only in a DFA that quits on one and is unused otherwise. A
+  reverse search that starts before a continuation byte takes the start
+  states kept for a start after a non-ASCII byte. A decoding reverse DFA reads
+  the byte from the text instead. The DFA's byte map keeps 0x80–0xBF out of
+  every other class. The UTF-8 compiler splits no byte range across those
+  edges, so this adds at most one class, and only to a program with one of
+  these assertions.
+- **OnePass.** OnePass builds its tables from the byte classes before that
+  split. It marks each condition that needs the rule, and its empty-width
+  check tests a marked condition against the byte in the text. Its tables
+  keep their size, and its node limit, eligibility and charge are those of the
+  program without the rule. When the split adds a class, a one-pass program
+  retains the map without it.
+- **Filter.** The post-selection filter stays for a search that starts inside
+  a character, and for an assertion that holds both inside a character and at
+  its end, such as ASCII `(?-u:\b{start-half})`, or an empty pattern. On valid
+  UTF-8 the retry finds its next match at the character's end, unless the
+  range ends first, so either costs at most three retries, from the second
+  byte of a four-byte character. On stray continuation bytes, a retry can
+  happen once per byte.
+
+On valid UTF-8 one result changes, as a fix. A failed Rust `find(int)` no
+longer leaves the retry position past an empty match it skipped, so for
+`(?-u:\B)` on `aaéa`, `find(2)` fails and the next `find()` returns `1-1`, as
+the [API](docs/reference/REGULATOR_API.md#findint-and-post-failure-state)
+promises. Before, it found nothing. RE2 already restored that position.
+
+Malformed input is stricter, though the rule holds only strictly inside the
+context: RE2 `\B` on a lone `80` still matches at 0 and 1. RE2 `\B` on
+`61 80 80` matches only at 3. A match cannot end before a stray continuation
+byte through the rule's assertions either, so Rust `é(?-u:\B)` and RE2 `é\B`
+no longer match `é` followed by the byte `80`, and Rust `a(?-u:\b{end})` no
+longer matches `a` followed by it. An RE2 matcher region that starts or ends inside a character
+cuts it into malformed bytes, so `\B` on `a☃` in the region `[0,3)` matches
+only at 3. A region edge is then the only place where RE2 can still select an
+empty `\B` inside a character; a `find(int)` start is not an edge.
+
+**Costs.** OnePass's empty-width check now tests the rule's marker, and that
+check is inlined into every OnePass search. The marker never fires for a
+program without the rule, and the inner loops gain no instructions or stack
+traffic, but the compiled search's frame grows by 16 bytes and its loops
+move. In 2.4 development on r8i.large, OnePass capture patterns without the
+rule took 1.3% longer with native memory and 2.5% longer with safe memory, in
+the slower of the two code states the JIT produces. OnePass patterns with the
+rule pay more, for the check itself, and an everyday RE2 OnePass row on
+Graviton reaches the faster code state less often. A one-pass program whose
+split adds a class also retains its separate 272-byte OnePass map.
+
+The extra DFA class and the reverse start states move a few small-budget
+thresholds. A search that loses a DFA there runs another engine with the same
+results, and default budgets are unaffected. With compressed references:
+
+- At 14 KiB, `(?-u:\B)` loses its first-match DFA: its initialization grows
+  from 3,228 to 3,468 bytes, and its least budget from 14,113 to 14,833 bytes.
+  `(?-u:\b{end})` and `(?-u:\>)` move from 14,131 to 14,851 bytes.
+- At budgets in [15,682, 15,922), a count of `(?-u:\B)[a-z]+` over CJK or
+  emoji text falls back to matcher iteration, because its DFA count now needs
+  15,922 bytes.
+- The dense count's match-start-set pass needs 216 bytes more for
+  `(?-u:\B)|.+z` and 1,080 more for `(?-u:\B)[a-z]*`.
+- A UTF-8 `Re2Set` with the option and `\B` needs 80 to 240 bytes more when
+  the rule adds a class. In `FIND` mode, `é\B` needs 6,958 bytes instead of
+  6,718, so `build()` throws at a budget in between.
+
+**Rejected alternatives**
+
+- Reading the byte from the text in the DFA needs decoding transitions there.
+- Making `\B` a decoding assertion halved OnePass node limits.
+- Rewriting `(?-u:\B)` as `(?-u:\B)(?:\b|\B)` cost such programs OnePass.
+- Lowering the full boundaries to `\b` and a word side moved OnePass routes.
+- A second copy of the OnePass loops breaks the one-path rule.
+- The rule in the shared assertion evaluator moves the layout risk into code
+  every engine shares and shifts the OnePass budgets of ruled patterns.
 
 ### RE2 Never-Capture Option
 
@@ -390,7 +495,10 @@ Both modes keep the whole input as assertion context even for matcher
 regions, like the crate's `Input::range`. Iteration skips an empty match at
 the previous match end. Outside byte mode a search also skips empty matches
 inside characters. An unanchored search retries one byte later. An anchored
-call cannot move ahead and fails at a split character.
+call cannot move ahead and fails at a split character. The ASCII `\B` and
+non-word side
+[stay on character boundaries](#empty-assertions-on-character-boundaries), so
+the retries keep a search linear.
 
 Rust's CRLF anchors and word assertions run on the DFA and
 [OnePass](#text-dependent-assertions-in-onepass). ASCII `\b` and `\B` use
@@ -3658,7 +3766,10 @@ node. Mark a text-dependent check with one of the six and read its full
 `EmptyOp` mask from parallel match and transition arrays. A match stores
 its own node index in the next-node field to locate the mask. Compare
 full masks when building the table. Conflicting assertions rule out
-OnePass. Programs without these checks use only the six bits.
+OnePass. Programs without these checks use only the six bits. Under the
+[character-boundary rule](#empty-assertions-on-character-boundaries), the
+unused bit above the capture bits, or the Trino line-end bit of a full mask,
+marks a check that needs the rule.
 
 Charge the masks to OnePass. Tables needing final-terminator assertions [yield
 to the forward DFAs](#memory-budgets-and-dfa-caching) and other plans and

@@ -90,7 +90,8 @@ final class TaggedAlternationProgram
                     false,
                     availableForwardMemory,
                     compilerDialect,
-                    caseFolding);
+                    caseFolding,
+                    semanticProgram.emptyAssertionsStayOnCharacterBoundaries());
         }
         catch (RegexpCompileException ignored) {
             // This program is optional; the semantic capture engines remain the fallback.
