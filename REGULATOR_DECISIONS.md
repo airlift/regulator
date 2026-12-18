@@ -218,184 +218,94 @@ RE2 behavior in tests. C++ logging and debug assertions are outside the API.
 
 ### Pinned Unicode Properties
 
-- Unicode properties in every language come from the database that
-  `tools/unicode-database` generates from pinned Unicode 18.0 UCD files, so
-  they do not change with the JDK. Pinned upstream RE2's generated Unicode
-  tables are intentionally not retained.
-- The database holds only Unicode data. By default, RE2 names it by upstream's
-  rule, as RE2 Unicode Property Groups describes. Java layers the JDK's names
-  on it, resolved by `Pattern`'s rules: category short names and `LC`, `LD`,
-  and `L1`, scripts with their ISO 15924 codes, blocks with the JDK's
-  identifiers, the `In`, `Is`, `gc=`, `general_category=`, `sc=`, `script=`,
-  `blk=`, and `block=` forms, binary properties, `java...` properties,
-  and its POSIX classes. Each JDK property is the JDK's own computation over
-  the database, as Language Authorities describes, and a JDK choice that is
-  not Unicode data is a constant citing the JDK. Rust layers the regex crate's
-  names on it, as Rust Frontend describes.
-- Trino layers pinned jcodings' names on the database, built by the rule of
-  jcodings' table generator: each Unicode name or alias of a category,
-  script, or binary property other than Bidi_Mirrored, which jcodings never
-  reads, or block name (`In` form), lowercased without spaces, hyphens, or
-  underscores, plus each cumulative Age (`age=6.0` form), matched in any
-  ASCII casing. So `InLatin1Supplement`, `WSpace`, and `age=1.1` resolve and
-  `InLatin-1Supplement` and the JDK's `Titlecase` do not. Names Unicode added
-  after pinned jcodings' 6.1 tables follow the same rule, and the 40-character
-  limit of Trino's fork is not copied. The names Trino's fork adds in
-  [airlift/jcodings e81c0a3](https://github.com/airlift/jcodings/commit/e81c0a3cc942bee1c8e4c07127b6b7f50d6c3b05)
-  are kept; its `java...` names are Java's computation.
-- Trino's POSIX names, such as `\p{Alpha}` and `[[:alpha:]]`, use the
-  definitions of Trino's pinned Joni over the database, such as Alphabetic
-  for alpha. Pinned Joni's bracket punct is Unicode punctuation alone, so
-  `[[:punct:]]` rejects ASCII symbols such as `$` that POSIX `punct` includes
-  and a user expects it to match. That omission is a bug, as Trino
-  Compatibility Adapter describes, so the Trino language adds the nine ASCII
-  symbols ``$+<=>^`|~``, as modern Joni does from 2.1.14; non-ASCII symbols
-  stay out, as in both Jonis. `\p{Word}` and `[[:word:]]` keep pinned Joni's
-  definition as intended behavior, without the Join_Control that modern Joni
-  adds from 2.2.7; Oniguruma's `doc/RE` gives the same definition.
-- Properties are built lazily from the database's ranges into immutable
-  `CharClass` values and cached by canonical identity. Matching uses only the
-  resulting ranges and compiled instructions.
-- Java, Trino, and Rust match-time word boundaries read a table of the
-  database's word characters, nonspacing marks, and letters and digits, built
-  once, when the first pattern with such a word boundary compiles.
-- Java's `\N{name}` accepts the names `Character.codePointOf` accepts, built
-  from the database's character names, the earlier Unicode names of controls,
-  and blocks by the JDK's rule. The JDK's two choices for controls that are not
-  Unicode data are constants citing the JDK's build tool. The names are read on
-  the first `\N{name}`.
-- Java normalizes property and character names with the database's case
-  mappings, including the unconditional mappings of `SpecialCasing.txt`, as
-  the JDK's `String` and `Character` conversions do. Trino, as Joni does,
-  accepts only ASCII property names, so they fold by ASCII case alone, and
-  Trino's capture names cannot start with the database's decimal digits.
-- RE2's ASCII definitions of shorthand classes remain regex-language semantics,
-  not Unicode data. Java-specific shorthand modes and other syntax extensions
-  require separate explicit decisions.
+All four regex languages read one database generated from Unicode 18.0.
+Using the running JVM would change results on upgrade. Copying each
+authority's tables would give the same character different properties in
+different languages. Older snapshots can differ, including new names and
+reclassified characters. The [Unicode guide](docs/integrations/UNICODE.md)
+lists those differences.
+Follow the generator's [version procedure](tools/unicode-database/README.md#moving-to-a-new-unicode-version)
+when updating the tables.
 
-Java and Trino properties, word boundaries, and name normalization, and Java's
-character names, previously came from the running JVM's `Character` and
-`String` APIs, so their results changed with each JDK upgrade. Java's
-properties, name normalization, and character names, Trino's `java...` names,
-and both languages' word boundaries now agree with the JDK at every code point
-its own Unicode version assigns, 16.0 on Java 25 and 17.0 on Java 26, apart
-from two changes Unicode 17.0 made to older characters: U+0295 moved from `Ll`
-to `Lo`, and 689 code points that are not emoji, such as U+2605 BLACK STAR,
-lost Extended_Pictographic.
-Name case conversions agree where their input and output contain only
-characters assigned in the JDK's Unicode version; Unicode 18.0 also uppercases
-some older characters to newer ones, such as U+0277 to U+A7DD, but neither is
-ASCII, so no name resolves differently. Characters and names Unicode added
-after the JDK's version, such as the Unicode 18.0 scripts Jurchen and Seal and
-the names of their characters, resolve only in Regulator. This agreement is of
-property membership, which is the JDK's computation over the pinned database
-for Java and for Trino's `java...` names, and the database's values for
-Trino's other names apart from its POSIX names. Java accepts the property
-spellings `Pattern` accepts, and Trino's are pinned jcodings' names.
+Keep data in the database and language rules in the frontends.
 
-This intentionally differs from pinned upstream's Unicode snapshot while
-preserving its matching algorithms, byte semantics, and resource guarantees.
+- Java follows the JDK's property predicates, name normalization and
+  `Character.codePointOf` algorithm for `\N{name}`. Name normalization uses
+  pinned case mappings, including the unconditional mappings in
+  `SpecialCasing.txt`. Constants for control names come from the JDK's
+  `CharacterName` generator.
+- Rust builds aliases by the `regex` crate's generator rules, so new Unicode
+  properties can be named without waiting for new crate tables.
+- Trino follows jcodings' generator, including its omission of `Bidi_Mirrored`,
+  and keeps [Trino's additions](https://github.com/airlift/jcodings/commit/e81c0a3cc942bee1c8e4c07127b6b7f50d6c3b05).
+  Its `java...` properties use Java's computations. ASCII-only property
+  names need only ASCII case conversion. Regulator accepts property names
+  longer than the fork's 40-character limit. Capture names exclude initial
+  Unicode decimal digits.
+- Trino uses pinned Joni's POSIX definitions, including `Alphabetic` for
+  `alpha`. It keeps pinned Joni's `Word` without `Join_Control`, as
+  Oniguruma's `doc/RE` defines it, despite Joni 2.2.7 adding it. Omitting
+  ASCII symbols from `[[:punct:]]` breaks POSIX expectations, so only the
+  bracket form adds those symbols, following Joni 2.1.14. See the [Trino
+  reference](docs/reference/languages/TRINO_REGEXP.md).
+- RE2's shorthand classes start with ASCII sets. Unicode folding can widen
+  `\w`, but word boundaries stay ASCII.
+
+Build immutable property ranges on demand and cache by canonical identity.
+Matching uses compiled ranges. Java, Rust and Trino also share a table for
+word assertions, initialized when first needed. Java character names load
+separately so patterns without `\N{name}` need no name table.
 
 ### Pinned Unicode Case Folding
 
-Every language folds case with data from the database that
-`tools/unicode-database` generates from pinned Unicode 18.0 UCD files, so case
-folding does not change with the JDK. Each language keeps the rule of its
-reference engine.
+Use the same pinned data for matching and for canonicalizing filtered
+collections so a prefilter cannot discard a match. The [Unicode
+guide](docs/integrations/UNICODE.md) compares the rules.
 
-RE2 patterns and UTF-8 `FilteredRe2` canonicalization fold with Unicode 18.0
-simple case folding (`CaseFolding.txt` statuses C and S). This is the rule of
-upstream RE2's generated tables, so upstream tests that expect it, such as
-`(?i)i` not matching dotted capital `İ` or dotless small `ı`, apply unchanged.
-Rust patterns and `FilteredRustRegexp` canonicalization fold with the same
-rule, which is the regex crate's.
+Upstream RE2 uses Unicode 15.1 and the Rust crate uses 16.0. In Regulator's
+Unicode 18.0 data, U+1DF95 joins the simple fold class of `ß`. As a result,
+`(?i)[\x00-\x{FFFD}]` also matches U+1DF95 here.
 
-Pinned upstream's tables are Unicode 15.1 data. From 15.1 to 18.0, simple case
-folding only gained folds for characters added after 15.1. Most form new
-orbits; nine join the orbit of an existing letter, such as U+A7CB, which folds
-to U+0264, and U+1DF95, which folds to `ß`. One upstream expectation changes
-for this reason: `(?i)[\x00-\x{FFFD}]` also matches U+1DF95.
+- UTF-8 RE2 and Unicode-mode Rust use Unicode simple folding
+  (`CaseFolding.txt` C and S). Latin-1 RE2 and Rust without Unicode mode fold
+  only ASCII letters.
+- Java's Unicode case classes group characters by the simple lowercase of
+  their simple uppercase. Ranges also need the JDK's `GenerateCaseFolding`
+  closing characters, including its explicit mappings from `İ` to `i` and
+  `ı` to `I`. See the [Java reference](docs/reference/languages/JAVA_REGEXP.md).
+- Trino follows Joni's full folding rule (C and F). Single-character classes
+  can share RE2's tables because each S pair has the same full fold.
+  [Trino full folding](#trino-text-dependent-assertions-and-full-case-folding)
+  also handles sequences.
 
-Java patterns and `FilteredJavaRegexp` canonicalization fold with the rule of
-`java.util.regex` `UNICODE_CASE`: code points with the same simple lower-case
-mapping of their simple upper-case mapping share a class, computed from the
-database's `UnicodeData.txt` mappings. Trino patterns and `FilteredTrinoRegexp`
-canonicalization fold with Unicode 18.0 full case folding (`CaseFolding.txt`
-statuses C and F), Joni's rule; its single-code-point classes are the RE2
-orbits, and status F supplies its multi-code-point folds.
-
-Both rules previously read the running JVM's case mappings. On the JVM's own
-Unicode version they agree with the database: on JDK 26, whose data is Unicode
-17.0, the previous Trino rule differed from Unicode 17.0 full case folding only
-by putting dotted capital I and dotless small i in the class of I, and the Java
-rule equals the JVM's case classes wherever the JVM assigns every member of a
-class. Java case classes therefore differ from the JVM's only for characters
-Unicode added after the JVM's version, and their case partners. Trino case
-classes differ for the same characters, and also keep dotted capital I and
-dotless small i out of the class of I, as Joni does. Moving to another Unicode
-version follows the Unicode database generator's
-[version procedure](tools/unicode-database/README.md#moving-to-a-new-unicode-version).
-
-Java case-insensitive ranges also match their closing characters, as the
-[Java reference](docs/reference/languages/JAVA_REGEXP.md) describes. They come
-from the database's simple case folding by the rule of the JDK's
-`GenerateCaseFolding`, and the generator's two entries that the database cannot
-supply, dotted capital I to i and dotless small i to I, are constants citing it.
-
-An ASCII letter pair, such as `[Kk]` or a Java letter folded without
-`UNICODE_CASE`, matches only its two letters, and every language merges it as
-written into a class with neighboring alternatives. For Java that is the JDK's
-result. Upstream RE2's alternation factoring folds the merged pair again by its
-whole orbit, so there `[Kk]|x` matches the Kelvin sign though `[Kk]` alone does
-not. Regulator departs from upstream here so that an explicit pair means the
-same thing whatever its neighbors. Unicode case-insensitive letters, such as
-RE2's `(?i)k|x` or Java's `(?iu)k|x`, keep their whole orbit.
+An explicit ASCII pair must keep its meaning beside other alternatives.
+Upstream RE2 folds `[Kk]` again when merging `[Kk]|x`, adding the Kelvin sign.
+Regulator merges only the two letters, as it does for Java's ASCII folding.
+A Unicode case-insensitive letter still includes its whole case class.
 
 ### RE2 Unicode Property Groups
 
-By default, RE2 `\p` and `\P` groups come from the pinned Unicode 18.0 database
-by the rule of upstream's generator, `make_unicode_groups.py`: one group for
-every General_Category value that appears in `UnicodeData.txt`, one for the
-union of each major class, such as `L` for `Lu`, `Ll`, `Lt`, `Lm`, and `Lo`,
-and one for every script in `Scripts.txt` under its long name, plus `Any`,
-which `parse.cc` adds. Default lookup is an exact, case-sensitive name match,
-so RE2 accepts `\pL`, `\p{Greek}`, `\p{^Greek}`, `\PL`, and `\P{Greek}`, and
-rejects `\p{greek}`, `\p{IsGreek}`, `\p{InGreek}`, `\p{Letter}`, `\p{Cn}`,
-`\p{LC}`, and `\p{Unknown}` with upstream's bad character range error.
-Unassigned code points are in no category, so `\p{C}` is `Cc`, `Cf`, `Co`, and
-`Cs`.
+Default `\p` and `\P` lookup follows upstream `make_unicode_groups.py` and
+`parse.cc`. Exact category abbreviations, major classes, long script names
+and `Any` keep the RE2 vocabulary independent of Java aliases. Unassigned
+characters have no entry in `UnicodeData.txt`, so `C` excludes them.
 
-Opt-in `Re2.Options.setExtendedUnicodeProperties(true)` extends RE2 `\p` and
-`\P` lookup beyond upstream to the Rust language's property names and sets, as
-the [Rust language reference](docs/reference/languages/RUST_REGEXP.md#unicode-properties)
-lists them, over the same pinned database, so a caller who needs properties
-such as `White_Space` or `Emoji`, or loose names and `name=value` forms, need
-not leave RE2 syntax for the Rust language. RE2 keeps its `\p{Cs}` group, which
-the crate leaves out, and its `\p{^...}` negation. Every name the default
-lookup accepts keeps its group under the option except `C`, which gains the
-unassigned code points, so `^\pC$` matches U+0378 only with the option set.
-
-RE2 previously resolved its property names through the JVM registry that
-serves Java and Trino, so it accepted their aliases, blocks, and binary
-properties, and its results followed the JDK's Unicode version. Upstream's
-tables are Unicode 15.1 data; default groups now differ from upstream only where
-Unicode 18.0 assigned or reclassified code points, such as the scripts added
-since 15.1, including Garay, Jurchen, Proto_Cuneiform, and Seal.
+`setExtendedUnicodeProperties(true)` lets callers use
+[Rust property names and sets](docs/reference/languages/RUST_REGEXP.md#unicode-properties)
+without changing regex syntax. It preserves RE2's `Cs` and `\p{^...}`.
+The one default name whose membership changes is `C`, which gains unassigned
+characters. See the [RE2 reference](docs/reference/languages/RE2.md).
 
 ### UTF-8 Encoding By Code Point
 
-Every UTF-8 encoder chooses its one- to four-byte form by comparing the code
-point with U+007F, U+07FF, and U+FFFF, never by testing a length computed first.
-This works around JDK-8376400, a HotSpot C2 miscompilation, and is needed on
-every JDK that lacks its fix. The fix is in jdk-27+21 and was backported in
-25.0.5 (jdk25u 5803dd3e80f4); no JDK 26 update through 26.0.2.1 has it, and the
-JDK's regression test fails as far back as JDK 17.
-
-Once the encoder is inlined into a compiled caller, C2 can push the length tests
-through the constants the length computation returns and fold them into a
-narrower range test, and a trap taken there resumes in the interpreter with the
-wrong length. A pattern compiled at that moment encoded U+1F600 as the two bytes
-`d8 80`, so `^(😀)$` did not match 😀.
+Choose the encoding width by comparing the code point directly with U+007F,
+U+07FF and U+FFFF. Testing a computed length instead triggers HotSpot
+[JDK-8376400](https://bugs.openjdk.org/browse/JDK-8376400) on JDKs without the
+fix. JDK 25 has it from 25.0.5 and JDK 27 from build 21. JDK 26 lacks it
+through 26.0.2.1.
+After inlining, C2 can narrow a range test and resume in the interpreter
+with the wrong length on a trap. That can encode U+1F600 as `d8 80` and
+make `^(😀)$` miss its own literal.
 
 ## Languages
 
