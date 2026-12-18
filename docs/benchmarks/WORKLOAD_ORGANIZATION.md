@@ -324,13 +324,14 @@ Display grouping follows the workload's purpose, not its timing or source
 directory. Reviewed display exceptions do not alter recorded populations or
 measurements; the renderer and its tests define those exceptions.
 
-The README shows separate everyday-expression and text-processing summaries
-for C9g with native access enabled. It uses the dashboard's classification and
-equivalent-work checks, then computes the geometric mean of the eligible row
-candidate/comparator time ratios. Each row has equal weight. Family and
-collection labels do not change that weight; families with more eligible rows
-contribute more to the summary. This describes the benchmark collection, not
-an application workload distribution or total elapsed time saved.
+The README shows separate everyday-expression and text-processing summaries for
+R9g with native access enabled, or C9g for the preliminary 1.0 capture. It uses
+the dashboard's classification and equivalent-work checks, then computes the
+geometric mean of the eligible row candidate/comparator time ratios. Each row
+has equal weight. Family and collection labels do not change that weight;
+families with more eligible rows contribute more to the summary. This describes
+the benchmark collection, not an application workload distribution or total
+elapsed time saved.
 
 Each row keeps its existing aggregation of paired-host measurements. Do not
 pool raw timing repetitions across workloads. Compute the geometric mean in

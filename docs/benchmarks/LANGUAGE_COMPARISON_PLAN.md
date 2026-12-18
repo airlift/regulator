@@ -162,8 +162,9 @@ comparator version creates a new campaign identity.
 ## Report structure
 
 The interactive report provides a language selector with the selected language,
-platform, and memory mode encoded in the URL. C9g and native-memory Regulator
-remain the defaults. Each language view contains:
+platform, and memory mode encoded in the URL. R9g (C9g for the preliminary 1.0
+capture) and native-memory Regulator remain the defaults. Each language view
+contains:
 
 1. ordinary shared execution workloads
 2. compiled patterns where measured

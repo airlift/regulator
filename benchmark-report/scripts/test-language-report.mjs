@@ -536,6 +536,16 @@ const applicationSection = renderToStaticMarkup(React.createElement(LanguageRepo
 delete context.window;
 assert.match(applicationSection, /Regulator loop rows are a control: each rule tried in order, without the prefilter\. Expand a row for how JDK Pattern runs the rules\./);
 assert.match(applicationSection, /<summary>browser parse<\/summary>/);
+// The Rust page's applications compare with regex-filtered, not the regex crate of the rest of the page.
+context.window = { location: { hash: '#language=rust&cpu=c9g&memory=native' } };
+const rustApplicationPage = renderToStaticMarkup(React.createElement(LanguageReport, { data: { ...data, languages: { ...data.languages, rust: rustData.languages.rust }, rows: rustApplications } }));
+const rustApplicationSection = rustApplicationPage.split('<h2>Applications</h2>')[1].split('</section>')[0];
+delete context.window;
+assert.match(rustApplicationSection, /Expand a row for how regex-filtered runs the rules\./);
+assert.match(rustApplicationSection, /vs regex-filtered/);
+assert.doesNotMatch(rustApplicationSection, /regex crate/);
+// The quality summary pools those measurements with the page's, so it names both comparators.
+assert.match(rustApplicationPage, /<th>Rust regex crate and regex-filtered<\/th>/);
 const controlDetails = renderToStaticMarkup(React.createElement(RowEvidence, { row: applications[0], comparator: 'JDK Pattern' }));
 assert.match(controlDetails, /<h4>Performance context<\/h4><p>Control: Regulator without its prefilter\. Java has no prefilter like the ones RE2, the Rust crate and Regulator use\. Products such as Elasticsearch and uap-java run uap-core this way, which is why it is measured this way\.<\/p><p>Build the parser of the OS rules from their text\.<\/p>/);
 
