@@ -132,10 +132,8 @@ AWS qualification or measured performance.
 
 ## Host matrix
 
-Use dedicated, non-burstable AWS instances with local execution on:
-
-- one Intel R8i instance
-- one Graviton5 R9g instance as the Arm target
+Use dedicated, non-burstable AWS instances on both platforms, Intel R8i and
+Arm Graviton5 R9g.
 
 The exact instance types, AMIs, and JDKs are pinned in
 [`platforms.tsv`](../../tools/re2-benchmark/baseline/platforms.tsv).
@@ -356,16 +354,16 @@ Keep one immutable working directory per candidate commit containing:
 - raw JMH and Google Benchmark JSON
 - allocation, JFR, profiler, and assembly artifacts used in conclusions
 - normalized comparison tables generated from raw data
-- a gap ledger with status, root cause, evidence, and disposition
-- a final report separating engine, Slice API, and Trino-operation conclusions
+- investigation notes for any gaps, with status, cause, evidence, and disposition
 
 Keep any conditional diagnostic campaign in a separate directory with its own
 inventory and budget. Do not merge its rows into the publication inventory.
 
-Commit the final decision-focused report, normalized machine-readable tables,
-environment manifests, workload checksum, and comparator revisions. Large raw
-profiles and benchmark output may be stored externally when the report records
-stable checksums and retrieval information.
+Commit the [versioned report data and manifest](../../benchmark-report/data/)
+and the private archive index in `results-<version>/raw-archives.json`.
+Keep the complete campaign, including raw measurements, profiles and any gap
+ledger, in the private archive. Record checksums and retrieval information in
+the index.
 
 Keep scripts that create the hosts, build all comparators, run the randomized
 matrix, validate result checksums, and generate tables. Manual shell history is
@@ -378,16 +376,14 @@ not a reproducible campaign.
 2. Add or update benchmark harnesses and run local smoke tests only.
 3. Provision Intel and Graviton hosts and capture environment manifests.
 4. Run correctness preflight on both architectures.
-5. Run three independent randomized publication sessions per architecture.
-6. Normalize results and open a gap ledger before changing code.
+5. Measure three replicas of each work unit per platform on distinct instances.
+6. Normalize results and record any gaps before changing code.
 7. Investigate and fix gaps one at a time with both correctness and benchmark
    gates.
 8. If the candidate changed, recollect the invalidated coverage according to
    the entry gate; otherwise retain the completed qualification.
-9. Publish the accepted campaign's rows except those the
-   [publication boundary](METHODOLOGY.md#publication-boundary) hides, archive
-   the complete campaign privately, and commit the decision-focused report and
-   required reproduction metadata.
+9. Apply the [publication boundary](METHODOLOGY.md#publication-boundary) and
+   retain the [required artifacts](#required-artifacts).
 
 ## Measurement-quality follow-up
 
