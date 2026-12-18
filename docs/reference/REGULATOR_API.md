@@ -78,7 +78,9 @@ native memory when native access is enabled (see
   Copies in a branch removed because it can never match are not counted, nor
   are copies after the first of a repeated assertion or, in Java, of any body
   that matches only the empty string, which simplification collapses to one
-  copy.
+  copy. A long greedy run of one large Unicode class, such as `\pL{150}`,
+  `(\pL{150})` or `(\pL){150}`, compiles to a class counter instead and is
+  charged the counter.
 - **Regex errors.** Invalid syntax, malformed UTF-8 in the pattern (except
   RE2 Latin-1), and unsupported constructs throw `RegexpParseException` with
   `errorCode()` and `byteOffset()` (logical pattern byte offset, or `-1` if

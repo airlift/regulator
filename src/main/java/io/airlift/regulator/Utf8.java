@@ -210,8 +210,8 @@ final class Utf8
     /// Returns where the character that [#re2DecodeClassCharacter] would read ending at `end`
     /// starts: the last byte before `end` that is not a continuation byte, at or after `start`
     /// and at most four bytes back, or else the earliest of those bytes, where no character can
-    /// start. Requires `start < end`. The caller reads the character there and checks that it
-    /// ends at `end`.
+    /// start. Requires `start < end`. A caller that does not know `end` to end a character reads
+    /// the character there and checks that it ends at `end`.
     static int previousCharacterStart(byte[] bytes, int start, int end)
     {
         int position = end - 1;
