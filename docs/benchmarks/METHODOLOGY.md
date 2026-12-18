@@ -1,77 +1,67 @@
-# Regulator benchmarking methodology
+# Investigating Regulator performance
 
-Use this guide to compare engines and investigate performance gaps. For the
-published results, see [How we measure](HOW_WE_MEASURE.md).
+Start with a material gap in the [report](https://airlift.github.io/regulator/benchmarks/)
+or representative production evidence. Read [How we measure](HOW_WE_MEASURE.md)
+to identify what the row times. Use [release qualification](QUALIFICATION_PLAN.md)
+when you need to collect a complete report.
+
+## Investigation workflow
+
+1. **Reproduce the exact operation.** Pin the source and comparator revisions,
+   input bytes, sizes, seeds, pattern options, anchor, outputs and memory
+   budgets. Verify identical results and [equivalent work](#comparison-contracts).
+2. **Trace the public call.** Identify the selected plan, engine, fallback,
+   capture recovery and output construction. Check other languages sharing
+   the path and include nonzero Slice offsets.
+3. **Establish a baseline on R8i and R9g.** Check warmup, tier-4 compilation,
+   allocation and scaling across sizes. Include a source-identical control
+   and representative unaffected paths. Separate cold compilation, first
+   use, cache growth and steady-state matching.
+4. **Explain the gap.** Profile the complete call, then isolate the scanner
+   or engine. For native RE2 comparisons, read the pinned C++ path. Check
+   the algorithm and route first, then representation and allocation,
+   memory access, and finally vectorization, SWAR or branch shape.
+5. **Test the explanation.** Write a deterministic test for the intended
+   route or representation. Verify that it fails before the change and
+   passes afterward. Run the
+   [correctness gate](../MAINTAINING_REGULATOR.md#correctness-gate).
+6. **Decide on the complete operation.** Remeasure the motivating case,
+   protected controls and affected qualification shards. Apply the
+   [performance gate](../MAINTAINING_REGULATOR.md#performance-gate) and
+   document accepted trade-offs in [the decisions](../../REGULATOR_DECISIONS.md).
 
 ## Analysis principles
 
-A benchmark difference must be explained at the algorithm, allocation, memory,
-or generated-code level. "JVM overhead" is not an explanation.
+Report baseline and candidate times, absolute delta and ratio together.
+Convert the delta to approximate cycles using the host frequency. Estimate
+the fixed cost separately from the slope per byte, match, capture or state.
+A large ratio on a short call can cost only a few cycles. A small per-byte
+loss grows with every input.
 
-1. Verify semantic and input equivalence before timing.
-2. Convert elapsed time to an approximate cycle budget.
-3. Account for scaling: O(1), O(n), and state-growth differences matter more
-   than a single point ratio.
-4. Confirm C2 compilation and sufficient warmup.
-5. Consume every result and guard against constant folding.
-6. Read the pinned C++ implementation before claiming a Java-specific limit.
-7. Measure the complete public operation before retaining an isolated win.
-8. Include source-identical controls and important unaffected paths.
-9. Run all performance measurements on the designated AWS R8i and R9g hosts.
-   Do not use developer Macs for screening, directionality, profiling, generated-code
-   conclusions, or retained evidence. Local execution is limited to build and correctness
-   checks because Apple Silicon, macOS, and its JVM code generation are not representative
-   of either target architecture.
-10. When JMH runs with `-f 0`, install JMH's generated compiler-command file on
-    the host JVM before it starts. Otherwise benchmark inlining, stub exclusion,
-    and compiler-blackhole controls differ from forked JMH even when all visible
-    heap, warmup, and measurement arguments match.
-11. Evaluate relative and absolute changes together. Always report the baseline,
-    candidate, and absolute delta alongside a ratio or percentage. A large ratio
-    on a single-digit-nanosecond operation can represent only a few cycles and
-    does not by itself justify a specialized implementation, additional dispatch,
-    or a more complicated execution plan.
-12. Treat branch profiles from tiny isolated benchmarks cautiously. A fixed input
-    can train branches differently from a production stream containing different
-    data sources, lengths, and outcomes. When choosing between otherwise suitable
-    implementations, account for the ability of simple branch-free code to inline
-    and combine with its callers; retain extra branches only when an absolute
-    end-to-end benefit justifies them.
-13. Treat 2% as an investigation threshold, not an automatic veto. Determine
-    whether a difference is fixed overhead or a scaling-slope change, normalize
-    scalable effects per byte, match, capture, or state, and let the integrated
-    public operation decide whether an isolated kernel change is useful.
-14. Record an accepted trade-off's measured mechanism and counterfactual. Future
-    maintainers should be able to identify the extra instruction, dependent
-    load, allocation, code-size effect, or algorithmic work and should not need
-    to repeat a rejected experiment merely to understand the decision.
+Treat 2% as an investigation threshold, not an automatic veto. Explain
+regressions in terms of work, instructions, dependent loads, allocation or code
+size. Compare branch profiles on changing inputs before adding a branch for one
+predictable case. Record the measured mechanism and what happened when you
+changed it.
 
-## Publication boundary
+## Bounded investigations
 
-See [what we publish](HOW_WE_MEASURE.md#what-we-publish). The capture builder
-applies the hide list automatically. After a reviewed change to that list,
-regenerate the publication from the complete capture with
-`publication_data.py --campaign … --output …`, then
-[import it and regenerate the README](../../benchmark-report/README.md).
+Agree on a machine-hour budget, a round limit and a stopping rule. Test one
+hypothesis per round. For a bracketed comparison run the candidate, exact
+source control and candidate again on the same host. Separate campaign
+candidates do not guarantee that placement.
 
-Do not routinely collect internal diagnostics during a release run. Add a
-separate diagnostic campaign only when a qualification gate fails or a stated
-measurement-quality question requires it. Freeze its inventory and budget
-separately. The report generator drops the hidden rows from the complete
-accepted campaign, and import validation rejects a publication that contains
-one.
+Stop at parity, a budget or round limit, or when the evidence rules out a
+plausible improvement. Stop on a correctness, lifecycle or accounting failure
+or a protected regression that fails the agreed rule. A gain on a different
+workload needs its own justification.
 
 ## Comparison contracts
 
-Getting the same answer does not prove that both engines did comparable work.
-Before timing, record each side's input representation, pattern and flags,
-anchor, requested outputs, setup, reuse, and output construction. Different
-algorithms for the same operation are fair. Asking only one engine to recover
-captures, construct values, or find a boundary is not a fair engine comparison.
-
-Corrected call contracts use new Java and native benchmark names so old raw
-results cannot satisfy a new comparison. Archived manifests and captured
-results stay unchanged.
+Check what each benchmark asks the engine to do. For example,
+`searchEasy0Re2` asks the public API whether the text matches.
+`searchEasy0DfaBoolean` asks the DFA directly and checks for resource failure.
+Equal booleans do not establish that the public call took the DFA route.
 
 | Benchmark | Requested work on both sides |
 |---|---|
@@ -80,61 +70,42 @@ results stay unchanged.
 | `search*DfaBoolean` | Internal boolean DFA search, no match boundary, explicit resource-failure check |
 | `search{Success,Success1,AltMatch}Re2FullMatch` | Public full-string match, no requested captures |
 
-New language collectors record `benchmark_contract_version` before timing and
-export a `work_contract` for each comparison. Report assembly rejects mixed
-contracts across hosts. Exports without that provenance remain historical;
-running a new exporter must not upgrade old measurements to a new API contract.
+Record representation, setup, reuse, search window, requested groups,
+encoding, caching and output construction on each side. Match the work
+required by the API. Different algorithms may implement it. Do not add
+artificial work to make the implementations look alike.
 
-Current language comparisons use these work contracts:
+Follow the [language verification gate](LANGUAGE_COMPARISON_PLAN.md#verification-gate).
+Use new benchmark identities when changing the timed contract. Preserve
+`benchmark_contract_version` and each exported `work_contract`. Report
+assembly rejects mixed contracts across hosts. Never upgrade missing
+provenance, compare incompatible work or turn a timeout into a syntax error.
+Keep the raw evidence even when a comparison fails.
 
-- Bulk span sums in every language sum the spans that public `forEachMatch`
-  passes, which creates one matcher per source inside timing and may switch
-  dense matches to a match start set; they carry the `public-for-each-match-v1`
-  work contract. Trino bulk capture counts visit capture participation through
-  matchers on both sides. Each Trino or Joni side creates one matcher per
-  source inside timing and reuses it for that source's matches; neither
-  constructs extraction lists or replacement output for these operations.
-- Trino extraction, split, and callback suites use Slice-based outputs on both
-  sides. The comparator's `JoniSliceOperations` retains pinned Trino's Joni
-  operation loops but returns Slice lists and passes Slice-list captures to
-  callbacks instead of constructing SQL Blocks. Separate correctness checks
-  compare this adapter with Trino's SQL functions.
-- Rust counts, span sums, and capture counts follow the crate's iteration on
-  both sides, which skips an empty match ending where the previous match ended.
-  The crate side makes one call per input from C++ into the pinned `regex`
-  crate's `str` API, or its bytes API where Regulator uses byte mode (a source
-  that turns Unicode off, or a haystack that is not UTF-8), and reuses its
-  capture locations across matches.
-- LIKE construction uses prepared Slice patterns on Regulator and prepared String
-  patterns on Trino LikeMatcher. This is a compiler-API comparison, not complete
-  Slice-to-Trino-SQL conversion. JDK regex similarly receives prepared Strings.
-- For [application rows](WORKLOAD_ORGANIZATION.md#applications), preserve
-  rule order and compare the same rule set and result fields.
+### Bulk and application operations
 
-  Regulator reads pre-encoded UTF-8 Slices and the JDK reads Strings, both
-  prepared outside the timed region. Every engine writes each parse to storage
-  the pass reuses: a field taken from a group is copied into its own buffer, and
-  a fixed replacement is prepared with its hash when the parser is built.
-
-  The RE2 comparator builds its atom set as Python's `re2.Filter` does, confirms
-  the winning rule with `FirstMatch`, and then searches that rule again for its
-  captures, the route uap-rust also takes. On the browser parse of the rules as
-  written, native RE2's default 8 MiB memory budget resets one rule's DFA once
-  per pass, which 24 MiB and the simplified rules do not; every engine runs on
-  its own default budget, as [Memory budgets](#memory-budgets) describes.
-
-  Java user-agent libraries cache results by user agent; no benchmark engine
-  caches results, so the rows measure the uncached parse. Each comparator's
-  parse of every text must equal Regulator's byte for byte before its own
-  timings are collected.
-
-Retain results from unequal-work or obsolete API comparisons as historical
-evidence, without speedups, deltas, win/loss colors, or crossover claims. Do not
-add artificial comparator work or a production API just to make a chart
-symmetric. First decide whether the comparison measures matching, extraction,
-replacement, or full SQL integration. Preserve the raw measurements regardless
-of the outcome. For timing variability, show the status and measured times
-directly rather than a footnote symbol or an unsupported winner.
+- Select the Rebar model once per timed call, outside line and match loops.
+  For span sums, time the public `forEachMatch` on each source, including
+  its matcher setup (`public-for-each-match-v1`). A dense match stream can
+  switch to a match start set. For Trino capture counts, both sides create
+  a matcher per source and count participating groups without constructing
+  an extraction list.
+- Follow Rust's iteration rule on both sides. Skip an empty match ending
+  where the previous match ended. Cross from C++ into the crate once per
+  input and reuse capture locations. See the
+  [input contracts](HOW_WE_MEASURE.md#what-the-clock-includes) for byte mode
+  and the prepared String inputs to the JDK and Trino LIKE compilers.
+- For [applications](WORKLOAD_ORGANIZATION.md#applications), compare every
+  output byte before timing. Preserve rule order. Disable user-agent result
+  caching. Reuse field storage across the pass, copy captured fields into
+  their buffers and prepare fixed replacements and hashes at parser build.
+  Native RE2 finds atoms, uses `FirstMatch` to select a rule and searches
+  that rule again for captures. Check for DFA resets under the default budget
+  before attributing a gap to the matching loop. On the browser rules as
+  written, one rule resets native RE2's DFA once per pass at 8 MiB. The
+  simplified rules avoid this reset, as does a diagnostic run with a
+  24 MiB budget. Keep each
+  engine's default for the application comparison.
 
 ### Memory budgets
 
@@ -171,82 +142,47 @@ engine itself is unchanged.
 
 ## Harness protocol
 
-Every harness that produces a report row charges each engine the same small,
-stated cost to reach its next input. Before this protocol, the JMH harnesses
-picked each input through a list, a record, and a modulo or mask, about 15–40
-cycles per input. The native runners spent about 4. On 30-byte inputs that
-difference was several nanoseconds, charged only to the JVM engines. Results
-measured under the earlier per-call rotation are not comparable with results
-under this protocol, and the language work contract records which applies.
+Use `pass-v1` for language lifecycle matching, everyday Trino operations
+and specialized patterns. Check that the recorded contracts agree before
+comparing runs. Per-call input rotation has a different harness cost.
 
-The protocol, pass-v1, applies to the language lifecycle, everyday Trino
-operation, and specialized-pattern harnesses, on the JVM and native sides alike:
+1. Prepare a flat array of eight inputs in workload order using each
+   engine's own representation. Read loop-invariant state before the loop.
+2. Run one pass per JMH invocation or Google Benchmark iteration. Load
+   one input, call the operation and consume its result immediately with
+   a compiler blackhole or `benchmark::DoNotOptimize`. Keep engine selection
+   outside the loop. Avoid per-input list traversal and index arithmetic.
+3. Keep one out-of-line call per input. Use `@CompilerControl(DONT_INLINE)`
+   on JVM operations and no cross-boundary link-time optimization for
+   native calls. Inline harness helpers inside the operation. Reload engine
+   state within the call so work cannot move across inputs.
+4. Report time per input. JMH uses `@OperationsPerInvocation` and the native
+   collector divides by `inputs_per_iteration`. Compile-only measures one
+   compile per operation. Single use compiles once for each input.
 
-- Each case's inputs are prepared before timing as a flat array of the engine's
-  own input type: Slice for Regulator and Joni, String for the JDK, and a
-  byte-string view for native RE2 and the `regex` crate.
-- One JMH invocation, or one Google Benchmark iteration, is one pass over all
-  the case's inputs. One operation is one input: JMH divides by the input count
-  through `@OperationsPerInvocation`, and the native runners report
-  `inputs_per_iteration`, which the collectors divide by.
-- Every harness passes the same eight inputs in the same order, the order of the
-  workload file. Each engine's branch predictors therefore learn the same cycle.
-- Each result is consumed as it is produced: by a JMH `Blackhole` with compiler
-  blackholes, or by `benchmark::DoNotOptimize`. Nothing is accumulated.
-- Loop-invariant engine state, such as the pattern, matcher, capture group,
-  and scratch, is read before the loop. The loop body loads an input, calls the
-  engine, and consumes the result.
-- Each side pays one call per input. Every JVM per-input operation is a
-  compiled call that the JIT may not inline into the pass, through JMH's
-  `@CompilerControl(DONT_INLINE)`, as each native engine is an out-of-line
-  call. The native runners call RE2 and the crate's C interface with no
-  link-time optimization across either boundary. The engine is fully compiled
-  inside its call, and harness helpers between the operation and the engine's
-  API are always inlined into it. Each call reloads the engine's own state, so
-  no engine work is hoisted across inputs or passes. AWS measured a HotSpot
-  call at about 0.4–0.7 ns per input more than a native call: the JVM null
-  took 1.52 ns on r9g and 1.20 ns on r8i, against 0.71–0.88 ns for the native
-  nulls.
-- Compilation stays one compile per operation. Single use compiles once for
-  each input of the pass.
+Include the JDK matcher reset, Joni's Slice array, offset and length reads
+and matcher construction, and all requested result construction. Include
+the Rust C interface call with no unwinding or UTF-8 recheck. Validate
+text inputs during loading.
 
-These per-call costs belong to an engine's public API, so they stay inside
-timing:
+Check overhead with the harness's null engine, which returns input byte
+length through the same call boundary. The lifecycle collector measures
+`engine=null` and the native controls on one case for the three reused
+operations. Everyday and specialized JMH classes expose `nullEngine`.
+Keep native controls in their own translation unit so adding a control
+does not change the crate shim's code layout. Keep overhead separate from
+ranked comparisons.
 
-- The JDK's `Matcher.reset` for each input String.
-- Joni's construction of a matcher for each input, as Trino's byte-array route
-  does, and Joni's reading of the Slice's array, offset, and length.
-- Trino's own operation shapes, such as `contains`, `count`, and the reset
-  group-zero matcher for find.
-- Result construction: extracted values, lists, and replacement output.
-- The `regex` crate's C interface crossing, a call with no unwinding and no
-  UTF-8 recheck. The crate's inputs are validated once, when the workload loads.
-
-Picking each input through a list or record, modulo or mask arithmetic, and
-bounds checks on input views are harness costs, and the protocol removes them.
-Stepping through the input array remains, as does any dispatch on which engine
-is under test, but that dispatch happens once per pass, not once per input.
-
-Each pass-v1 harness has a null engine: it returns the input's byte length for
-every operation, without matching, through the same call boundary as the
-harness's engines. That is a method the JIT may not inline in the JVM, and in
-both native runners an opaque out-of-line function in its own translation unit.
-The crate shim stays unchanged, because adding code to it moves the crate's code
-and changed a bulk row by 15% on Graviton. Its time per input is that harness's
-own overhead. The language collector measures the null engine of the JVM, RE2,
-and crate harnesses on one case for the three reused operations. The report
-shows these times in its methodology, never as ranked rows. The lifecycle class
-selects its null engine with `engine=null`; every everyday and specialized JMH
-class has a `nullEngine` method for diagnostics.
-
-The bulk, TPC-H LIKE, single-input LIKE, and uap-core application harnesses
-are outside pass-v1. Their operations are already a whole workload, a whole
-column, one fixed input, or a whole parse pass or parser build, and both sides
-of each comparison run the same loop.
+Bulk, TPC-H LIKE, single-input LIKE and uap-core time a workload, column,
+fixed input, parse pass or parser build. Check the loop and denominator
+on both sides separately for these harnesses.
 
 ## Java benchmarks
 
-Representative JMH classes include:
+Use the [benchmark setup](../testing.md#benchmark-setup) to compile, set
+`benchmark_classpath` and list methods locally without running timings.
+Choose the smallest diagnostic that exercises the path, alongside the
+public benchmark.
 
 | Class | Purpose |
 |---|---|
@@ -262,196 +198,85 @@ Representative JMH classes include:
 | `BenchmarkDfaSelfLoopExitScan` | Small exit-set and stay-range self-loop scanning |
 | `BenchmarkBoundedCharacterClassCounter` | Specialized counting versus repeated matching |
 | `BenchmarkRe2PublicApi` | Boolean, caller-buffer, result, and matcher APIs |
-| `BenchmarkTrinoScanPlan` | [Trino scan-plan integration](SCAN_PLAN.md): public operations, mixed plans, suffix semantics, and fallback controls |
-| `BenchmarkTrinoScanProfiles` | The twelve plans of the `BenchmarkTrinoScanPlan` `OPTIONAL_MIXED` workload, run individually, interleaved, or grouped to investigate shared execution profiles, with and without [generated kernels](SCAN_PLAN.md#benchmarks), and the same rows without the scan plan |
-| `BenchmarkTrinoScanKernelDispatch` | A constant pattern's operations bound as handles, interpreted or [generated](SCAN_PLAN.md#benchmarks) |
-| `BenchmarkRe2ScanPlan` | The `BenchmarkTrinoScanPlan` patterns and rows through public RE2 operations, where `$` is a strict end, plus non-ASCII and malformed UTF-8 rows for its URL, unanchored URL, long-host, and unanchored-tail shapes; folds of `s` and `k` whose rows match through the long s and the Kelvin sign; and `\d` and `\w` captures whose rows hold a few non-ASCII letters and Unicode digits, [with and without the scan plan](SCAN_PLAN.md#re2-patterns) and with [generated pattern classes](SCAN_PLAN.md#re2-java-and-rust-pattern-classes) |
-| `BenchmarkJavaScanPlan` | The `BenchmarkRe2ScanPlan` workloads and rows through public Java operations, each pattern written in Java syntax for the same match or, with `javaDollar=true`, keeping Java's `$` and, with `javaLineTerminators=true` and without dotAll, Java's default dot, [with and without the scan plan](SCAN_PLAN.md#re2-patterns) and with [generated pattern classes](SCAN_PLAN.md#re2-java-and-rust-pattern-classes) |
-| `BenchmarkRustScanPlan` | The `BenchmarkRe2ScanPlan` workloads and rows through public Rust operations, each pattern written in Rust syntax for the same match or, with `unicodePerlClasses=true`, keeping Rust's Unicode `\d` and `\w`, [with and without the scan plan](SCAN_PLAN.md#re2-patterns) and with [generated pattern classes](SCAN_PLAN.md#re2-java-and-rust-pattern-classes) |
-| `BenchmarkClickBenchRegexp` | [ClickBench URL pattern](CLICKBENCH_REGEXP.md): dot-all matching, capture, replacement, and host/path scaling |
+| `BenchmarkTrinoScanPlan`, `BenchmarkTrinoScanProfiles`, `BenchmarkTrinoScanKernelDispatch` | [Plan integration, execution order and bound handles](SCAN_PLAN.md#benchmarks) |
+| `BenchmarkRe2ScanPlan`, `BenchmarkJavaScanPlan`, `BenchmarkRustScanPlan` | [Language-specific anchors, Unicode semantics and generated plans](SCAN_PLAN.md#re2-patterns) |
+| `BenchmarkClickBenchRegexp` | [URL capture, replacement and scaling](CLICKBENCH_REGEXP.md) |
 | `BenchmarkExpressionPlans` | Direct expression plans and general controls |
-| `BenchmarkEverydayTrinoRegexp` | Application-shaped Trino operations, one pass over each workload's eight Slice values |
-| `BenchmarkSpecializedTrinoRegexp` | [Specialized-pattern workloads](SCAN_PLAN.md#benchmarks): one Trino operation per workload with the regular engine, the specialized engine, and the compiled pattern const-bound the way an engine like Trino binds it, each pattern in its own JVM |
-| `BenchmarkSpecializedRe2` | The specialized-pattern workloads through public RE2 operations, in the same three variants, beside native RE2 |
-| `BenchmarkSpecializedJavaRegexp` | The specialized-pattern workloads through Java matcher operations, in the same three variants, beside JDK `Pattern` |
-| `BenchmarkSpecializedRustRegexp` | The specialized-pattern workloads through Rust matcher operations, in the same three variants, beside the `regex` crate |
-| `BenchmarkTrinoRegexp` | Fixed-haystack Trino operation diagnostics |
-| `BenchmarkTrinoRows` | [Normative Trino rows](#normative-trino-rows): one Trino function per real corpus row, for literals, ordered pairs, and `.*literal.*` |
-| `BenchmarkTrinoLikeRows` | [Normative Trino rows](#normative-trino-rows): one Trino LIKE contains or ordered match per real corpus row, interpreted or generated |
-| `BenchmarkUapCoreRe2` | [Application](WORKLOAD_ORGANIZATION.md#applications) rows: uap-core's browser and OS rules, as written or simplified, parsing uap-core's test user agents and building each section's parser through a `FilteredRe2`, beside native `FilteredRE2` |
-| `BenchmarkUapCoreJavaRegexp` | The application rows through a `FilteredJavaRegexp` and a first-match loop of `JavaRegexp`s, beside a loop of JDK `Pattern`s |
-| `BenchmarkUapCoreRustRegexp` | The application rows through a `FilteredRustRegexp`, beside the `regex-filtered` crate |
-| `BenchmarkUapCoreTrinoRegexp` | The application rows through a `FilteredTrinoRegexp` and a first-match loop of `TrinoRegexp`s, beside a loop of Joni |
-| `BenchmarkUapCore` | The public uap-core browser and OS user-agent rules as an application runs them: each section's rules in a `FilteredRe2` whose atoms one `Re2Set` finds, over uap-core's test user agents and a seeded diagnostic corpus of atom fragments; the crawler rule (browser rule 51), each atom set, each prefilter step, and full parses on per-thread or shared compiled sections |
+| `BenchmarkEverydayTrinoRegexp`, `BenchmarkTrinoRegexp` | Changing inputs and fixed-haystack controls |
+| `BenchmarkSpecializedTrinoRegexp`, `BenchmarkSpecializedRe2`, `BenchmarkSpecializedJavaRegexp`, `BenchmarkSpecializedRustRegexp` | [Regular, interpreted and constant-bound generated patterns](WORKLOAD_ORGANIZATION.md#compiled-patterns) |
+| `BenchmarkTrinoRows`, `BenchmarkTrinoLikeRows` | [Per-row gates](#normative-trino-rows) |
+| `BenchmarkUapCoreRe2`, `BenchmarkUapCoreJavaRegexp`, `BenchmarkUapCoreRustRegexp` | [Application comparisons](WORKLOAD_ORGANIZATION.md#applications) |
+| `BenchmarkUapCoreTrinoRegexp` | Filtered and first-match loops against Joni |
+| `BenchmarkUapCore` | [Internal atom and parse diagnostics](WORKLOAD_ORGANIZATION.md#adversarial-workloads-and-internal-diagnostics) |
 
-Compile the test classes and resolve their classpath with Maven:
-
-```bash
-./mvnw test-compile -q
-CP="target/test-classes:target/classes:$(./mvnw -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=/dev/stdout 2>/dev/null)"
-```
-
-On a developer machine, list available methods without running timings:
-
-```bash
-java --add-modules jdk.incubator.vector -cp "$CP" \
-  org.openjdk.jmh.Main -l 'io.airlift.regulator.BenchmarkRe2Search.*'
-```
-
-On the designated AWS hosts, benchmark classes using the common runner accept:
-
-```text
-[filter] [forks] [warmupIterations] [measurementIterations] [iterationTimeMillis]
-```
-
-Use the AWS execution path below for all timing runs. The bounded Regulator
-protocol uses independent top-level JVMs with JMH compiler controls installed
-on each host process. Pinned Joni uses a proper fork per primary host; the three
-primary replicas provide three isolated Joni JVMs per row. Functional smoke
-uses one short process and is not retained timing evidence.
+Classes using `Re2BenchmarkRunner` accept positional arguments in this
+order — filter, forks, warmup iterations, measurement iterations, iteration
+time in milliseconds.
 
 ## Native RE2 baseline
 
-`tools/re2-benchmark/build.sh` builds the
-[language collector's](../../tools/re2-benchmark/language/README.md) native
-runners named by `RE2_BENCHMARK_TARGETS`. The build fetches pinned RE2, Abseil,
-and Google Benchmark sources. The language manifest makes Java and C++ consume
-identical pattern and input bytes; native RE2 engine code is unchanged.
-
-| Dependency | Commit |
-|---|---|
-| RE2 | `972a15cedd008d846f1a39b2e88ce48d7f166cbd` |
-| Abseil | `d38452e1ee03523a208362186fd42248ff2609f6` |
-| Google Benchmark | `192ef10025eb2c4cdd392bc502f0c852196baa48` |
-
-Native and Java pairs must agree on operation, input, engine route, caching,
-captures, encoding, memory budget, and expected result. A Java/native
-elapsed-time ratio below `1.00` means Java is faster; above `1.00` means Java
-is slower.
+[build.sh](../../tools/re2-benchmark/build.sh) builds the native runners
+named by `RE2_BENCHMARK_TARGETS`. Verify the pins for
+[RE2 and Abseil](../../tools/re2-golden/fetch-dependencies.sh) and
+[Google Benchmark](../../tools/re2-benchmark/fetch-dependencies.sh).
+Use the manifest's pattern and input bytes. Keep native RE2 unmodified.
+A direct C++ measurement excludes Java-to-native integration.
 
 ## Trino comparators
 
-`BenchmarkEverydayTrinoRegexp` measures Regulator's scalar operations over a
-fixed sequence of changing Slice values. Its Trino counterpart measures Airlift
-Joni with the same patterns, Slice offsets, input order, operation arguments,
-and expected outputs.
-
-[`WORKLOAD_ORGANIZATION.md`](WORKLOAD_ORGANIZATION.md) defines the population,
-family balancing, comparator applicability, and reporting rules. Rebar bulk
-text, compilation, and diagnostics are reported independently rather than
-combined by row count.
-
-The language bulk comparison runs the Rebar workloads for native RE2,
-Regulator, and pinned Joni. A checksummed exhaustive ledger records
-incompatible syntax or semantics.
-A compatible workload that exceeds the fixed verification timeout remains a
-runtime `did-not-finish` outcome rather than being reclassified as incompatible.
-Each bulk runner selects the workload's Rebar model, such as grep or
-count-spans, once per timed call, outside its per-line and per-match loops.
-Reports measured before that change selected the model inside those loops, so
-their bulk rows do not compare directly with later ones.
-
-Run semantic smoke tests before timing either side. A comparator mismatch is a
-correctness problem, not a performance result.
+Compare `BenchmarkEverydayTrinoRegexp` with pinned Joni on the same changing
+Slices, offsets, patterns, arguments and expected outputs. For extraction,
+split and callbacks, `JoniSliceOperations` keeps Trino's operation loops
+but uses Slice lists for results and callback captures. Verify it against
+the SQL functions separately. Keep the checksummed
+[Joni applicability ledger](../../tools/re2-benchmark/manifests/rebar-joni-applicability.tsv)
+with bulk workloads.
 
 ## Normative Trino rows
 
-`BenchmarkTrinoRows` measures the paths Trino calls once per row, such as
-literal scans. A query costs roughly rows × (fixed per-call cost + per-byte
-cost × row length), so a normative workload has:
+For paths called once per row, separate fixed call cost from cost per byte.
+Use the [row workloads](../../tools/re2-benchmark/trino-rows/README.md)
+with their 4,096 real rows per workload, natural lengths, repeats, fixed
+shuffle and recorded hit rates. Follow the grid and pair selection rules.
+Report ns/row, absolute ns/row difference and ns/byte.
 
-- real corpus rows with their natural lengths, never synthetic padding
-- 4,096 sampled rows per workload, repeats kept as they occur in the corpus,
-  visited in one fixed shuffled order over all 4,096 rows, rather than a few
-  repeating rows
-- mostly non-matching rows, with the hit rate recorded for each literal
-- literals chosen by a written rule over first-byte frequency and row hit rate,
-  and ordered pairs of candidate literals, each in at least 1% of sampled rows,
-  chosen by a written rule over the pair's row hit rate
-- for regexp, each literal searched again as `.*literal.*`, which takes the
-  dot-star literal route rather than the exact-literal route
-- results per row: ns/row, the absolute ns difference, and ns/byte
+| Regulator | Same-cell control | Coverage |
+|---|---|---|
+| `BenchmarkTrinoRows` | `BenchmarkTrinoRowsJoni` | Literals, ordered pairs and `.*literal.*` |
+| `BenchmarkTrinoLikeRows` | `BenchmarkTrinoLikeRowsTrino` | Interpreted and generated `%literal%` and `%a%b%` with no escape character |
 
-The workloads are OpenSubtitles English, Russian, and Chinese, nginx and Apache
-access logs, six pooled loghub application logs, and a 32 MiB prefix of one GH
-Archive hour. The
-[workload guide](../../tools/re2-benchmark/trino-rows/README.md) defines the
-rows, the literal and pair rules, the corpus provisioning, and the core-tier and
-full-suite JMH arguments. The benchmark's Joni twin, `BenchmarkTrinoRowsJoni`
-in the [Trino/Joni comparator](../../tools/re2-benchmark/trino-joni/README.md),
-runs the same cells through Trino's Joni functions.
-
-`BenchmarkTrinoLikeRows` measures the LIKE paths Trino calls once per row on
-the same cells, except the `.*literal.*` cells. It searches each literal with
-the pattern `%literal%`, and each ordered pair with `%a%b%`, without an escape
-character, and rejects a literal containing `_`, `%`, or `\`. It matches every
-row with the interpreted pattern and with the pattern's generated bytecode,
-each bound as a query engine binds a constant pattern. Its twin,
-`BenchmarkTrinoLikeRowsTrino` in the same comparator, runs the cells through
-Trino's LIKE functions.
-
-The [maintenance guide](../MAINTAINING_REGULATOR.md#normative-trino-rows-gate)
-defines how these results gate a change against base, Joni, and Trino's LIKE,
-and which benchmarks serve as its edge controls.
+`BenchmarkTrinoLikeRows` rejects literals containing `_`, `%` or `\`.
+Bind each pattern as a constant. Follow the [normative gate](../MAINTAINING_REGULATOR.md#normative-trino-rows-gate)
+for A/A noise, grid aggregation, long GH Archive rows and edge controls.
 
 ## AWS execution
 
-`tools/re2-benchmark/baseline/run-campaign.py` partitions the frozen manifest
-into work units of about 15 minutes and leases them to R8i and R9g worker hosts
-that it launches. Each worker installs the frozen
-candidate archive and its platform's prebuilt engines and compiled candidate
-classes, so it runs no Maven build, records environment metadata, pins
-benchmark processes to physical cores, and measures one unit at a time,
-recording the hypervisor's CPU steal over each route. A unit runs as one or
-more measured groups, each uploaded as it finishes, so a Spot reclaim loses
-only the running group: the controller keeps the finished groups and requeues
-the rest. The controller collects the artifacts and terminates all cloud
-resources.
+Use the [operator guide](../../tools/re2-benchmark/aws/README.md) to plan
+the affected cases and protected controls. All performance decisions,
+including screening, profiling and generated-code conclusions, require the
+pinned R8i and R9g hosts. Limit local work to builds and correctness checks.
 
-Final runs require:
-
-- a clean committed candidate
-- qualification provenance
-- pinned JDK and comparator revisions
-- workload and source checksums
-- no overlapping process on a sibling hardware thread
-- a candidate and its comparators in the same measured group, on the same host
-
-Exploratory measurements and comparisons of alternative implementations must
-also run on R8i and R9g. Do not use local timings to accept or reject a
-candidate, or to decide whether it deserves a target-host run.
-
-No two of a unit's three replicas share an instance, even when an interrupted
-replica finishes its groups on another; different units may share a host. Each
-platform has its own ordered list of AWS regions and its own purchase policy:
-Spot with an On-Demand fallback, Spot only, or On-Demand only. Each Spot launch
-goes to the region of its list with the best Spot placement score, when scores
-are available, that has quota headroom; an On-Demand launch takes the first
-region of its list with headroom. Every region runs the same pinned image,
-identified by the name of its Oregon pin, and every result records its host's
-region and market.
-
-See the [AWS guide](../../tools/re2-benchmark/aws/README.md) for commands,
-environment variables, machine-hour planning, and Spot/On-Demand costs.
+Check the candidate, environment and comparator identities, workload hashes,
+CPU affinity and steal time. Keep sibling hardware threads free of competing
+work. Pair each comparison in the same measured group on the same host.
+Check [cleanup](../../tools/re2-benchmark/aws/REFERENCE.md#recovering-uploads-during-cleanup)
+and finish the campaign before tearing down its control host.
 
 ## Profiling
 
-Profile after reproducing a stable gap in the complete operation.
+After reproducing a stable gap, profile separately on the target host.
+For example, with hsdis installed, pass the diagnostic options to the JMH
+fork and check which DFA entry actually compiled.
 
 ```bash
-# JIT compilation
-java -XX:+PrintCompilation --add-modules jdk.incubator.vector -cp "$CP" \
-  io.airlift.regulator.BenchmarkRe2Search
-
-# Assembly, with hsdis installed
-java -XX:+UnlockDiagnosticVMOptions -XX:+PrintAssembly \
-  -XX:CompileCommand=print,*Dfa.searchLoop \
-  --add-modules jdk.incubator.vector -cp "$CP" \
-  io.airlift.regulator.BenchmarkRe2Search
+java --add-modules jdk.incubator.vector -cp "$benchmark_classpath" \
+  org.openjdk.jmh.Main 'BenchmarkRe2Search.searchEasy0DfaBoolean$' -f 1 \
+  -jvmArgsAppend '--add-modules=jdk.incubator.vector -XX:+UnlockDiagnosticVMOptions -XX:+PrintCompilation -XX:CompileCommand=print,io.airlift.regulator.Dfa::search*'
 ```
 
-JFR, async-profiler, Linux `perf`, C2 ideal graphs, and native disassembly are
-appropriate when ordinary profiles do not explain the cycles.
+The selected input may take another route, or C2 may inline the method.
+Inspect the compiled caller in that case. Use JFR, async-profiler, Linux
+`perf`, C2 ideal graphs or native disassembly to account for remaining cycles.
 
 When a bounded JMH protocol disagrees with the full protocol, compare the
 generated benchmark stub as well as the production methods it inlines. Record
@@ -478,37 +303,43 @@ configuration sets the properties that let JOL measure without attaching the
 serviceability agent. JOL is never a production dependency. Compare complete
 retained graphs, not only shallow objects.
 
+## Capture decomposition
+
+For slow capture operations, measure the actual public route in stages:
+
+1. control operation
+2. matcher setup
+3. forward boundary search
+4. reverse boundary search
+5. capture engine
+6. composed operation
+7. result consumption
+
+Account for the public operation's time before naming a root cause.
+Reusable matchers may own scratch arrays, but tests must prove reuse, reset,
+absence of retained input references, and caller-buffer allocation contracts.
+
 ## Measurement protocol
 
 ### Java
 
-The original [baseline dispatch protocol](../../tools/re2-benchmark/baseline/SHARD_DISPATCH.md#jmh-protocol)
-is authoritative for baseline shards. It defines the bounded Regulator process
-sets, Joni fork policy, allocation collection, and per-host equivalence
-checks. Do not replace it with a blanket five-fork or one-second setting.
+Use the [baseline dispatch protocol](../../tools/re2-benchmark/baseline/SHARD_DISPATCH.md#jmh-protocol)
+for process sets, Joni forks, allocation and equivalence checks. With
+`-f 0` install JMH's generated compiler commands before the host JVM starts
+to preserve method inlining controls, stub exclusion and compiler blackholes.
+Functional smoke is insufficient for a timing claim.
 
-The [language collector](../../tools/re2-benchmark/language/README.md#target-host-measurement-and-saved-data)
-uses its own frozen protocol and receipts.
-The 1.0 report's measurement-quality follow-up used separately frozen
-[replacement protocols](https://github.com/airlift/regulator/blob/a087e3a8bc7f826a63f70d6186ba32936bf2800c/tools/re2-benchmark/baseline/REMEASUREMENT.md)
-and the language profiles described in that collector guide. They preserved
-workload identities and release identity while replacing selected measurements
-with isolated forks and separate allocation profiling. These are qualified
-exceptions to the original protocol, not changes to archived observations.
-
-Record process/fork boundaries, warmup, iteration duration, heap, suite order,
-and allocation settings. Shorter measurements are valid only under the relevant
-protocol's qualification gates, not as an ad hoc way to reduce cost.
-
-Keep cold compilation and steady-state matching in separate results.
+Use the [language collector's protocol](../../tools/re2-benchmark/language/README.md#target-host-measurement-and-saved-data)
+for language suites. Record process boundaries, warmup, iterations, heap,
+suite order and allocation settings. Shorter runs need the same qualification
+gates.
 
 ### Native
 
-Use Google Benchmark with the same manifest, checksums, thread count, minimum
-duration, and at least five repetitions. Record JSON and exact release compiler
-flags. Follow the [harness protocol](#harness-protocol): one iteration is one
-pass over the inputs, and each result is consumed with
-`benchmark::DoNotOptimize`.
+Keep the manifest, checksums and thread count fixed. Record Google Benchmark
+JSON and release compiler flags. Use the frozen duration and repetition
+count for the route. Language collection uses five native repetitions.
+Follow [pass-v1](#harness-protocol) where it applies.
 
 ### Statistics
 
@@ -531,108 +362,41 @@ iterations as independent hosts. A native control can identify shared changes,
 but algorithms can respond differently to the same hardware. Native brackets
 measure the machine at a different time from Java.
 
-Show baseline and candidate times and their absolute difference alongside each
-ratio. Compare how costs grow with input size. A large percentage on a
-few-nanosecond operation may be a negligible fixed cost; a small percentage on
-a large input may reveal an important scaling regression. Account for the
-complete operation, generated-code complexity, and whether the benchmark's
-branch distribution represents the workload. Avoid a winner claim when
-measurement uncertainty overlaps the claimed difference.
-
-Investigate when:
+Check the following signs of a measurement or implementation problem.
 
 - either implementation appears more than five times faster
 - an expected constant-time path scales with input
 - an expected linear path appears constant
 - the ratio changes materially with input size
-- coefficient of variation exceeds 5%, a review screen rather than an acceptance cutoff
+- coefficient of variation exceeds 5% (a review threshold)
 - allocation appears in an allocation-free contract
 
 ### Report significance
 
-Use the [report tiers](HOW_WE_MEASURE.md#significance-tiers) for individual
-comparisons. The per-call thresholds approximate the per-byte thresholds at
-a typical everyday input of about 18 bytes. A fixed call cost divided by
-input length would give a different gap for each length.
+Apply the [report tiers](HOW_WE_MEASURE.md#significance-tiers) to individual
+comparisons. Avoid declaring a winner when the uncertainty spans parity.
 
 ### Host check
 
-A bad host shows in the rows it measured, so the reducer judges each host
-against the other replicas of its rows rather than against itself. On every
-primary row whose three replicas passed, a host's deviation is the log of its
-score over the row's median score, signed to be positive when slower for both
-time and throughput units. One outlying host therefore leaves its two partners
-near zero. A host that measured at least 20 such rows is flagged when its median
-deviation is above 2% slow or the median absolute deviation of its deviations is
-above 3%, and any host is flagged when CPU steal took more than 1% of its time.
-A flagged host's samples leave every aggregate, and each unit it measured is
-confirmed on a fourth instance. When only one of a row's primaries was flagged
-and the confirmation host passes, the row resolves from the two remaining
-primaries and the confirmation; otherwise it stays unresolved. The
-[reduction rules](../../tools/re2-benchmark/baseline/REPORTING.md#host-check)
-give the exact computation.
+For the baseline, inspect `host-checks.tsv`. A consistently slow host can
+agree with itself, so compare it with the other two primary replicas of each
+row that passed on all three. The reducer uses signed log deviations from
+the row median so positive means slower even for throughput.
 
-The limits come from the 378 of an earlier campaign's 396 hosts that measured
-at least 20 such rows: the worst whole host ran 1.3% slow and 1.5% noisy, and
-random 20-row samples of hosts reached 1.6% slow and 2.4% noisy at the 99.9th
-percentile, so 2% slow and 3% noisy sit above both.
-Steal is the hypervisor's direct report of a noisy neighbor.
+With at least 20 qualifying rows, flag a host above 2% median slowdown or
+3% median absolute deviation. These thresholds allow for variation in small
+samples. Flag CPU steal above 1% regardless of row count. See the
+[reducer constants](../../tools/re2-benchmark/baseline/aggregate_results.py)
+for calibration and the [reduction rules](../../tools/re2-benchmark/baseline/REPORTING.md#host-check)
+for weighting and exclusions.
 
-The host check replaces per-unit calibration, which could not see a uniformly
-slow host because such a host agrees with itself.
+Keep flagged evidence but exclude it from aggregates. Confirm affected
+primary units on a fourth instance. A passing confirmation can replace one
+flagged host. A row with fewer than three usable hosts remains unresolved.
 
-## Bounded investigations
+## Publication boundary
 
-Set a round limit and stopping conditions before changing code. Each round tests
-one measured hypothesis with candidate-before, exact source control, and
-candidate-after on the same host.
-
-Stop when:
-
-- representative paths reach parity
-- the round ceiling is exhausted
-- no measured mechanism can plausibly recover the gap
-- correctness, lifecycle, or memory accounting fails
-- an important protected regression has been measured, explained, and rejected
-  under the investigation's stated acceptance rule
-
-Do not open another round merely because a rejected candidate helped a different
-workload.
-
-## Capture decomposition
-
-For slow capture operations, measure the actual public route in stages:
-
-1. control operation
-2. matcher setup
-3. forward boundary search
-4. reverse boundary search
-5. capture engine
-6. composed operation
-7. result consumption
-
-Account for the public operation's time before naming a root cause.
-Reusable matchers may own scratch arrays, but tests must prove reuse, reset,
-absence of retained input references, and caller-buffer allocation contracts.
-
-## Investigation workflow
-
-1. Reproduce the exact semantic operation and expected result.
-2. Confirm input bytes, sizes, seeds, options, anchors, and memory budgets.
-3. Verify warmup and tier-4 compilation.
-4. Compare scaling across sizes.
-5. Read the corresponding pinned C++ path.
-6. Profile the complete operation.
-7. Isolate the responsible engine or scanner.
-8. Inspect generated code when profiles do not explain the cycles.
-9. Add a deterministic path-selection or representation test.
-10. Measure the candidate and protected controls on Intel and Graviton.
-
-Optimize in this order:
-
-1. algorithm and route
-2. data representation and allocation
-3. memory access and cache behavior
-4. low-level SWAR, Vector API, and branch shape
-
-A faster component is useful only if it improves the complete operation.
+Follow [what we publish](HOW_WE_MEASURE.md#what-we-publish). Keep diagnostics
+and the complete capture private. After a reviewed hide-list change,
+[regenerate the publication](../../benchmark-report/README.md) from that
+capture and update the README.
