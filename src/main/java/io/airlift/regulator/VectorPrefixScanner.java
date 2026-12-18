@@ -28,7 +28,7 @@ final class VectorPrefixScanner
     // mask register under the first's mask, in place of a second compare and a kandq. Other hosts
     // keep findPair: SVE with 16-byte vectors, as on r9g, took 1.54x to 1.76x the XOR form's time
     // in the masked form, and NEON, AVX2, and wider SVE were not measured. "Candidate Masks on
-    // SVE" in REGULATOR_DECISIONS.md records the measurements. C2 folds this constant, so find
+    // SVE" in REGULATOR_DECISIONS.md explains this choice. C2 folds this constant, so find
     // compiles to one call.
     private static final boolean MASKED_PAIR_COMPARE = VectorSupport.X86_WITH_64_BYTE_VECTORS;
 

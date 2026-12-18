@@ -564,7 +564,7 @@ final class Compiler
         // SVE, were not measured. The (?i)this and (?i)class figures were measured before
         // a three-byte run needed to be led by a rare letter; their runs thi and cla are led by
         // common letters, so they now get no run. "Folded Prefix Candidate Scan" in
-        // REGULATOR_DECISIONS.md records the measurements.
+        // REGULATOR_DECISIONS.md explains the width cutoff.
         // VectorSupport is checked first because preferredByteLanes loads the Vector API.
         if (best != null && prefix.length == 0 && best.maximumLead() == 0 &&
                 VectorSupport.isAvailable() && VectorSupport.preferredByteLanes() >= 64) {

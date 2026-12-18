@@ -43,7 +43,7 @@ import static java.util.Objects.requireNonNull;
 /// so the exact literals' trie walk compiles as it would with no folded literals in the
 /// library: a branch to the folded literal compares at the root-table method's entry, before
 /// its loop, changes the loop's compiled shape. "Start Literal Filter" in REGULATOR_DECISIONS.md
-/// records the measurements. No search method is overridden; each search tests the matcher's
+/// explains the split. No search method is overridden; each search tests the matcher's
 /// class and calls that class's own search, so every call binds statically. [FoldedMatcher]'s
 /// `count`, `findSpan`, `holdsFilterRoute`, `readsRootTable`, and `findSpanInRoute` copy
 /// [ExactMatcher]'s, so a change to one changes the other.

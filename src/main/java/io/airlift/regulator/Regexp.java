@@ -127,7 +127,7 @@ final class Regexp
     // over English to 0.163x, 0.158x, 0.263x, and 0.125x main's time. A run holds at most the nine
     // bytes of a folded prefix. Its lead may vary by at most eight bytes, which bounds how often a
     // search finds the same run again while the engine steps through the lead. "Folded Prefix
-    // Candidate Scan" in REGULATOR_DECISIONS.md records the measurements.
+    // Candidate Scan" in REGULATOR_DECISIONS.md explains the length and rarity tests.
     private static final int MIN_FOLDED_RUN_BYTES = 4;
     private static final int RARE_LETTER_FOLDED_RUN_BYTES = 3;
     private static final double MAX_THREE_BYTE_RUN_FIRST_BYTE_PROBABILITY = 0.015;
