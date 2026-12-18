@@ -810,536 +810,289 @@ not established.
 
 ### Memory Budgets And DFA Caching
 
-- Public compilation defaults to a 24 MiB planning budget, three times
-  upstream's 8 MiB. The budget caps the memory the planning model charges a
-  compiled pattern, its program, DFA caches and planned matchers, however many
-  threads share it, and caps each capture search's working memory at the
-  forward share. It does not charge the pattern's own copy of its pattern
-  bytes, and it is not an exact ceiling on retained memory: superseded DFA
-  tables and native segments can coexist with their replacements until they
-  are collected. It is a cap, not a reservation: published benchmark rows
-  settle at a median of about 10 KB and a 90th percentile of 113 to 320 KB, so
-  the default does not shape ordinary patterns. It sets the worst case an
-  operator plans around, and the earlier defaults of 32 MiB and 96 MiB let a
-  hostile or accidental pattern hold a third more and four times as much.
-- At 24 MiB every published benchmark row still compiles.
-  `curated/10-bounded-repeat/context` and its compile sibling run at a budget
-  of their own, for every engine with a memory limit, as
-  [Memory budgets](docs/benchmarks/METHODOLOGY.md#memory-budgets) describes:
-  the search fills about 30 MB of DFA states, slows at 72 MiB and below, and
-  took 15 to 21 times as long at 32 MiB.
+The regex languages default to a 24 MiB planning budget, three times RE2's
+8 MiB. Simple patterns pay only for what they use. The limit bounds the
+charges for a shared pattern, its programs, plans and DFA caches regardless
+of thread count. Each concurrent capture search gets a separate allowance.
+The pattern's own copy of the source bytes is uncharged. VM layout, allocator
+and GC overhead, and old tables awaiting collection can all affect actual
+memory use.
 
-  `unicode/overlapping-words` english and russian run at each engine's
-  default, comparators included: the class-run counter decides their captures,
-  as [Class-run alternation
-  captures](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures)
-  describes, so the pattern compiles no program and retains about 34 KB.
-  RE2, Java, and Rust `dictionary/search/english-10` and its compile sibling
-  run at the default too, comparators included. Regulator keeps their program
-  from about 23.9 MiB, just under the default, but at 24 MiB compiles it by a
-  different route than at 32 MiB: the pattern does not keep the reverse
-  program's input, and compilation plans its capture searches with a bounded
-  window of slots rather than an unbounded one. At 24 MiB, Java's search row
-  took 0.999 of its 32 MiB time on r9g and 0.997 on r8i.
-  When the default was 32 MiB, every other published row ran at it as at
-  96 MiB on r9g and r8i, `url/search` included (0.997 of its 96 MiB time on
-  r9g and 0.999 on r8i in Trino safe mode).
-- BitState's anchored text limit falls with the forward share: from 150–210 KB
-  to 75–105 KB for small capture programs such as `(a+)(b+)` and `(?:(a)|a)*`,
-  and by more for larger ones, `[0-9]+.(.*)` from 161 KB to 44 KB, when the
-  default fell from 96 MiB to 32 MiB. At 24 MiB it halves again for the small
-  programs, `(a+)(b+)` from 75 KB to 37 KB and `(?:(a)|a)*` from 105 KB to
-  52 KB, and `[0-9]+.(.*)` keeps 44 KB. A capture that used BitState over a
-  match between the limits before and after a lowering now runs on the capture
-  NFA; the 32 KiB unanchored bitmap cap is unchanged.
-- A lower default was first rejected: at 24 MiB Trino `url/search` slowed 5%
-  in safe mode, and at 16 MiB `url/search` slowed 1.3 to 7 times in every
-  language and `english-15` 1.2 to 1.5 times. `overlapping-words` also did not
-  compile at 24 MiB then; on the class-run counter it now compiles far below
-  either budget. DFA state tables now grow only as far as the budget funds
-  them, so Trino `url/search` holds its whole graph and its pointer table at
-  24 MiB, and takes 1.00 of its 32 MiB time on r9g and r8i in safe and native
-  modes. Without compressed object pointers, which a JVM turns off above about
-  a 32 GB heap, it gives its pointer table back at 24 MiB and takes 1.10 to
-  1.20 of its 32 MiB time in safe mode.
-- Other rows that change at 24 MiB, timed against 32 MiB on r9g and r8i:
-  `curated/10-bounded-repeat/context` resets less but more of its counts bail,
-  and takes 1.02 to 1.03 of its 32 MiB time through `count()` and 1.02 to 1.05
-  through the Rebar runner's count route, where it thrashes at both budgets;
-  RE2 and Rust `dictionary/search/english-10` take 1.00 to 1.01. Without
-  compressed object pointers, Rust `curated/13-noseyparker/single` no longer
-  holds its 7,231 DFA states, which need 30 MiB in that layout, and takes 2.2
-  times its 32 MiB time on r9g and 2.4 on r8i; with them it holds every state
-  at 24 MiB and does not change. On a heap too large for compressed object
-  pointers, a pattern like it keeps its states with a 30 MiB `setMaxMemory`.
-- Each lowering of the default, from 96 MiB to 32 MiB in 2.1 and to 24 MiB in
-  2.2, breaks compatibility for a pattern that needs more than the lowered
-  default but no more than the one before: it now throws
-  `RegexpCompileMemoryLimitException` at the default, and where a bound is
-  proven the message says the pattern needs a larger memory budget and reports
-  the proven lower bound, rounded up; compilation may still need more.
-  Regulator has no users yet who rely on the larger default.
-- Two thirds of the configured budget is assigned to the forward program and one
-  third to reverse search: a lazily compiled reverse program, less what an
-  eagerly compiled inner literal search retains from that third.
-  The reverse program's input, the simplified expression kept until that
-  program is compiled, is kept only when it fits the reverse third by itself,
-  and is released once the program is built; when it does not fit, the pattern
-  has no reverse program. A compiled pattern does not keep its parse tree.
-- A program keeps each instruction as one packed 8-byte word, which
-  flattening, the DFA, OnePass analysis and the capture engines read directly,
-  and keeps no instruction objects. It is charged in two steps after a fixed
-  2,688 bytes, the heap any program holds whatever its size, measured with JOL
-  without compressed references, which hold the most: the program object, its
-  256-entry bytemap, the word array's least capacity, and, while flattening,
-  the hint colors, the first block of emitted words and the scratch objects.
-  Before flattening, each instruction is charged 72 bytes: 24 for its word, as
-  the word array grows by doubling and holds the old array and the new one
-  while it copies, and 48 for the flattening pass's scratch, which also covers
-  the Java and Trino nullable-loop workspace held beside a growth. The
-  instruction limit is the budget past the fixed bytes divided by 72, up to
-  2^24 instructions. Flattening then charges each instruction it emits 49
-  bytes, up to 2^28 - 1 instructions, since a packed instruction word keeps a
-  28-bit output: 16 for its word in the program and in the block flattening
-  emits it into, a 2-byte output list id, and the 31 bytes of no-submatch NFA
-  tables that the first no-submatch NFA search builds. The program keeps all
-  of them but the block slot, freed after flattening. Flattening drops the
-  unflattened words and the scratch before it builds what the program keeps,
-  so the charges bound the compile peak of a program that flattens to at most
-  as many instructions as it compiles to, or to at least 64/41 (about 1.56)
-  times as many. Between the two, about 6,000 constructed grow-on-flatten
-  shapes peaked at up to 0.959 of the program's share, and none passed it.
-- Simplification expands counted repetition into copies before the compiler
-  counts anything. It counts the expansion as it builds it and fails with the
-  memory-limit exception once the count passes the compiler's limits for the
-  same budget: twice the instruction limit in node visits, and the instruction
-  limit in instructions. The count never exceeds what the compiler counts for
-  the result, so the check rejects no pattern the compiler would accept, and a
-  repetition whose count passes those limits fails before its copies take the
-  heap. Copies in a branch that the simplifier removes because it never
-  matches are never built or counted, although upstream's compiler emits and
-  counts that branch. The count charges each copy of a class one instruction,
-  so an expansion under the count can still be built and then fail in the
-  compiler, as `\p{L}{1000}x` does at the default budget. The expression
-  analysis reads every range of the class at each copy, so the program is
-  compiled before the expression is analyzed, and the compiler's limits bound
-  that reading.
-- A long leading literal keeps a prefix shift table, configured after
-  flattening from what the flatten charge left. A forward program whose table
-  does not fit its share fails to compile.
-- Upstream charges 8 bytes per instruction, plus 2 for list heads in a program
-  of at most 512 instructions, and checks nothing after flattening. Flattening
-  copies each list's epsilon closure, so a program can grow with the square of
-  the instructions its limit admitted: nested lazy loops over nullable bodies
-  flattened to tens of millions of instructions and gigabytes of heap.
-  Regulator stops flattening when the charge of the emitted instructions
-  exceeds the program's share. A forward program then fails to compile, except
-  in a [large literal set](#large-literal-alternations), which then compiles
-  without a program, and a reverse program is dropped, as any reverse program
-  that does not fit is.
-- Java and Trino loops over a body that can match empty end on an iteration
-  that consumes nothing, so flattening keeps their closures apart and does not
-  multiply them. Their nests grow before flattening instead, as
-  [Java Regular-Subset Frontend](#java-regular-subset-frontend) describes.
-- The DFA caches receive what the flatten charge leaves: the program's share
-  less the fixed bytes, 49 bytes per flattened instruction, and what one-pass
-  and prefix tables retain. Internal compilation with a non-positive budget
-  uses upstream's 1 MiB default DFA allowance.
-- A forward program divides its DFA allowance between first-match and
-  longest-match caches. A reverse longest-match DFA and a set's many-match DFA
-  use their program's complete allowance. As upstream, a DFA whose allowance is
-  below its minimum is never built; a pattern's searches use the other engines,
-  and a set does not build. The minimum leaves out a forward DFA's start-byte
-  tables, so a DFA can still fail to initialize; its program remembers that
-  allowance and does not build it again.
-- As upstream, a DFA initializes only when its allowance, less the DFA, its
-  two work queues and its stack, and, for a forward DFA, its start-byte
-  tables, holds 20 of its largest possible states. Twenty is a floor for
-  speed, not correctness: upstream notes that two states let a search limp
-  along, restarting frequently, and a reset needs at most three, the start and
-  current states it restores and the next transition, and a search the DFA
-  cannot finish falls back to submatch engines. The twenty states leave out a
-  many-match state's match IDs, so a set's many-match DFA also needs room for
-  those three states at their largest, IDs counted, beside the tables a reset
-  keeps, and a set's searches never report exhaustion. Upstream sizes a
-  longest-match DFA's queues and largest state with one mark per instruction,
-  which for a large program counts about twice the real worst case. A
-  longest-match queue marks only between priority groups, and each group but the
-  unanchored start's begins at a list head, so Regulator gives it at most one
-  mark per list and one more, never more than upstream's count. A reversed
-  program builds no start-byte tables, so its stack is sized only for adding
-  states to a queue, as upstream sizes it, plus one entry for each FAIL and two
-  for each ALT: Regulator's queue walk also pushes for a FAIL that is not last
-  in its list, and twice for an ALT. Flattened programs hold no ALT, but
-  counting both keeps the bound independent of the program's form. The reverse
-  longest-match DFA of the program the rebar `unicode/overlapping-words` rows
-  compiled, before the class-run counter took their captures, then initialized
-  under a 72 MiB pattern budget (`maxMemory`), where the count it replaced
-  needed 92 MiB.
-- A many-match state that matched also holds a separator and the ID of each
-  MATCH instruction in the queue it left, or in its own queue when
-  [it holds its own matches](#many-match-states-hold-their-own-matches), so
-  its true bound is the lists, plus one, plus the program's MATCH
-  instructions. Its gate deliberately counts only the lists and the
-  separator: each state is charged its real size when it is allocated, so
-  nothing goes uncharged, and counting the IDs would only turn away sets that
-  run, such as 250,000 copies of `a` under a 96 MiB budget.
-- A plan that yields to the forward DFAs is left out when its reservation would
-  leave the forward program's first-match or longest-match DFA too little to
-  initialize where that DFA initializes without it, start-byte tables included.
-  Plans that release 2.0 did not build yield where their record says so, so
-  they never change which forward DFAs a `maxMemory` initializes.
-- DFA construction derives retained array and object sizes from the running VM.
-  A reset publishes Java state and transition arrays at their initial capacity,
-  so expanded tables and per-state objects return to the budget; the state hash table keeps its
-  capacity and its charge. A full cache resets, unless the budget rule in
-  [Bounded DFA Pointer Transition Table](#bounded-dfa-pointer-transition-table)
-  gives the DFA's pointer table back instead, and repeated reset thrashing
-  falls back to the submatch engines: OnePass for an anchored one-pass search,
-  BitState on a short window, the position automaton for a group-zero or
-  boolean search of a program it admits, one with bounded, assertion-free
-  matches and at most 512 positions among other gates (see
-  [Bit-Parallel Position Automaton After DFA Failure](#bit-parallel-position-automaton-after-dfa-failure)),
-  and otherwise the Pike NFA.
-- A DFA's state and transition tables start with room for one state per
-  instruction, at least 16 and at most what its budget's transitions hold, but
-  never more than 256 states. A DFA whose one-row-per-instruction capacity is
-  above 256 starts its tables at 256, and they grow as states arrive, at most
-  doubling and, under a finite budget, only by the rows the budget can fill,
-  stopping once at the one-row-per-instruction capacity before growing on, so at
-  any state count they are no larger than tables that started there. Most large
-  programs' DFAs never fill a row per instruction: 120 of the 146 larger-program
-  DFAs among the published benchmark rows never pass 256 states.
-- Under a finite budget a growth adds no more rows than the budget left beside
-  the new state can fill. Each new row is priced with the generation's average
-  Java state behind it, its retained memory beyond the tables divided by its
-  states, never below the smallest state's, and, past the rows a pointer table
-  already holds, with a pointer row too. The state hash table doubles whole once
-  an insert would fill more than three-quarters of it, so a growth funds rows
-  past that line only from what the doubling leaves. A growth priced without the
-  doubling would pass the line with rows no state could fill: in the suite's
-  case, `[a-q][^u-z]{80}x` reaches 1,536 states, and with compressed object
-  pointers such a growth would take its tables to 1,565 rows and leave 6,736
-  bytes against a 16,384-byte doubling; the suite checks that growth stops at
-  the line. A per-state share of the hash table at its load factor would not
-  prevent this: it spreads the doubling over the states that fill the doubled
-  table, while the state that crosses the line is charged all of it. Doubled
-  tables charged rows that no state would fill when the working set nearly fit:
-  Trino's URL search at 16 MiB, whose 4,186 states outgrew 4,096 rows, grew its
-  tables to about 7,300 rows, charging about 0.94 MB of empty rows, 18% of its
-  state budget, and reset once per count with its graph in reach. It now gives
-  its pointer table back and holds every state. At 8 MiB, where neither Trino's
-  nor RE2's URL search holds its graph, Trino's resets 5.3 times per count
-  instead of 7.7, and RE2's 2.3 times instead of 3, in counter runs.
-- A growth must add at least the floor, a thirty-second of the current rows,
-  rounded down but at least one, unless the program's capacity or the transition
-  limit caps the step. A growth the budget funds below the floor is handled,
-  with any growth that does not fit, as a full cache is: the cache resets, or
-  the budget rule gives the pointer table back. Every growth copies the tables,
-  so without the floor, growth near the budget's edge would recopy them a few
-  rows at a time; with it, tables of N rows are copied again only after N/32 new
-  states, and a growth the floor refuses leaves the budget for fewer rows than
-  that unused. In counter runs, a floor of an eighth or a sixteenth refused the
-  246 rows, to 4,342 with row zero, that RE2's URL search at 16 MiB could fund
-  at 4,096 rows, of which it needed 80, and it gave its pointer table back.
-- Each state-table growth is charged to the state budget before it is allocated.
-  The initial tables are charged after the initialization gate passes, so
-  smaller ones leave more of the budget the gate reserved for states.
-- Without compressed object pointers, which a JVM turns off above about a 32 GB
-  heap, a state in Trino's URL search costs about 34% more: its reference row
-  takes 616 bytes instead of 320, and with its row in the tables and its share
-  of the state hash table it costs about 1,320 bytes instead of 990. In counter
-  runs, the search then resets at 16 MiB, about 1.44 times per count, and
-  gives its pointer table back at 24 MiB, as it did with tables that doubled.
-- With compact object headers, an array's elements start 12 bytes in, but
-  `SizeOf` rounds the array header to 16 bytes, so the charge slightly
-  overstates the arrays. Array charges are the same as without compact headers,
-  instance charges follow the JVM's layout, and no change was made for compact
-  headers.
-- A capture NFA search has its own allowance, the forward share, beside the DFA
-  caches'. A search tracks K slots, the caller's, up to the slots through the
-  highest surviving CAPTURE, and reports the slots past that unset: a trailing
-  group the simplifier removes, as in `(a){0}`, has no CAPTURE and costs
-  nothing, while a removed group below a surviving one keeps its slots. A search
-  holds at most T = byte ranges + alternate matches + matches + CAPTUREs + 1
-  threads. A bounded pass takes `(T + 1) × int[K]`, a slot array for each thread
-  and the best match, plus `6 × int[P] + 2 × int[S] + 2 × int[T + 1] +
-  Object[T + 1]` and 448 bytes of objects, including a region's context view,
-  for a program of P instructions and a capture stack of S. The single pass
-  sizes its thread tables by doubling and may keep group-zero queues; a pass
-  over a window also keeps a `long[P]` of instruction words. The allowance
-  bounds what a search holds at once: each bounded pass also allocates a small
-  search object, which is transient. A caller buffer longer than the pattern's
-  slots is searched through a copy of the program's slots when there are at most
-  64, OnePass's limit, so OnePass still runs; that copy of at most 64 slots,
-  272 bytes with compressed class pointers, is held outside the allowance, and a
-  wider program searches the caller's buffer in place.
-- Compilation plans each pattern's capture searches. A search that fits keeps
-  the ordinary single pass. A wider one runs passes that each track group zero
-  and the widest window of other slots that fits, over a copy of the instruction
-  words that renumbers the window's slots and moves every other group's slots
-  past the pass's count. Only slots 0 and 1 and the queue order decide the
-  winning thread, so every pass finds the same match and the windows together
-  report exactly what one pass would. A window of one group fits every
-  flattened program of at most 41 instructions the flatten charge admits, and
-  a pass of group zero alone is smaller, so planning rejects none of them. A
-  larger program can have no plan that fits its share, and planning then
-  rejects it with a memory-limit exception, so its capture tables stay within
-  the share; that rejection sets the least budget of larger capturing
-  patterns, such as 40 copies of `(a)`.
-  Upstream RE2 and the Rust crate bound neither the capture NFA's threads nor
-  their slots.
-- A BitState capture search also stays within the forward share: compilation
-  lowers the program's BitState text limit until the search fits.
-  See [Bounded Direct BitState Capture](#bounded-direct-bitstate-capture).
-- An optional plan or fact, which only saves work, reserves memory only when the
-  allowance covers it; otherwise the pattern compiles without it, with the same
-  results, and never throws.
-- A pattern's `retainedSizeInBytes()` is a `SizeOf` estimate of what it
-  reaches, not its budget charge. The charge for programs and plans bounds a
-  compile's peak, and came to 2.5 to 4.9 times a fresh program's heap size, so
-  the estimate sizes each program's arrays and takes from each DFA only what
-  its state budget has charged, plus the parts the budget leaves out. It leaves
-  out shared static tables, old DFA tables that searches in flight still read,
-  superseded native pointer tables, and generated classes' metaspace. Against
-  a JOL walk of the same objects it read 1.000 to 1.063 over 7,488 readings of
-  patterns, sets, LIKE patterns and matchers, fresh and after matching, with
-  and without native access and compressed oops.
-- The estimate reads each DFA without a lock. The DFA charges growth before it
-  publishes the tables that hold it, and lowers the charge only after it
-  publishes the tables that replace them, behind a store-store fence. A read
-  loads the tables, the charge, and, behind a load-load fence, the tables
-  again, and retries a few times if they changed: when both loads see the same
-  tables, the charge read is at least theirs. A read that loses that race on
-  every try takes the whole state budget as the charge, which is never low.
+**Choosing a budget.** The default limits the cost of a hostile or accidental
+pattern while admitting every published benchmark pattern. A pattern that
+needs more fails with `RegexpCompileMemoryLimitException`, even if it fits a
+larger budget such as 32 or 96 MiB. When a lower bound is provable, the
+message reports it, rounded up. Compilation may need more.
 
-`maxMemory` is a planning budget, not an eager allocation or a byte-exact JVM
-heap limit. The default is demand-driven, so simple patterns retain only the
-storage they use. Object headers, collector metadata, and allocator behavior are
-VM-specific; the cache model accounts for retained Java objects but does not
-promise exact process-memory equality.
+- `curated/10-bounded-repeat/context` and its compile sibling get a separate
+  96 MiB [row budget](docs/benchmarks/METHODOLOGY.md#memory-budgets). Search
+  slows at 72 MiB and below. On r9g and r8i, 24 MiB versus 32 MiB means fewer
+  resets but more bails and slower counts through both `count()` and Rebar.
+  The Rebar count thrashes at both budgets.
+- English and Russian `unicode/overlapping-words` use the default because
+  [class-run captures](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures)
+  need no matching program. RE2, Java and Rust `dictionary/search/english-10`
+  and its compile sibling also fit. At 24 MiB the pattern drops the reverse
+  program's input and plans captures over a bounded window of slots. RE2 and
+  Rust searches can be slightly slower than at 32 MiB on r9g and r8i.
+- HotSpot typically disables compressed object pointers above about a 32 GB
+  heap. Without compression, larger reference rows make Trino `url/search`
+  reset at 16 MiB and give back its pointer table at 24 MiB, slowing safe mode
+  (no native access) on r9g and r8i. Rust `curated/13-noseyparker/single`
+  loses states that fit with compressed pointers. In 2.2 development at 24 MiB
+  it took 2.2 times its 32 MiB time on r9g and 2.4 on r8i. A 30 MiB
+  `setMaxMemory` keeps that graph.
+- A 16 MiB default slows `url/search` across languages and `english-15`.
+
+**Program charges.** The forward program gets two thirds and reverse search
+one third. An eager inner or window literal search takes its space from the
+reverse third. The pattern keeps no original parse tree. It retains the
+normalized reverse input only if eligible and small enough for the remaining
+share, releases it once lazy compilation finishes or fails and drops a reverse
+program that does not fit. A forward program that cannot fit fails compilation
+unless a specialized matcher can answer without it, as for
+[large literal sets](#large-literal-alternations).
+
+Each program pays 2,688 bytes for fixed storage, including the program,
+bytemap, minimum word array and flattening setup, sized with uncompressed
+references. Instructions are packed 8-byte words throughout. Each stage
+divides the remaining share by its charge per instruction, up to its limit.
+
+| Stage | Charge per instruction | Limit |
+| --- | --- | --- |
+| Before flattening | 72 bytes, 24 for overlapping word arrays during doubling and 48 for flattening scratch or Java and Trino nullable-loop storage | 2^24 |
+| During emission | 49 bytes, 16 for the block and final word, 2 for the output list ID and 31 for lazy no-submatch NFA tables | 2^28 − 1 (28-bit output) |
+
+Flattening releases the old words and scratch before building the retained
+arrays. The charges cover the program's peak when flattening emits no more
+instructions than it receives or at least 64/41 times as many. Between those
+sizes the evidence is empirical. Constructed cases stayed within the share.
+
+RE2 charges 8 bytes per instruction, plus 2 for list heads in programs of at
+most 512 instructions, and has no post-flattening check. Copying epsilon
+closures can make nested lazy loops over nullable bodies grow quadratically,
+so Regulator stops as soon as the emitted words exceed their allowance.
+Java and Trino end such loops on an empty iteration, keeping closures
+separate. Their [growth comes before flattening](#java-regular-subset-frontend).
+
+Simplification checks counted expansions as it builds them, allowing the
+compiler's instruction limit and twice that many node visits. These lower
+bounds never reject a pattern the compiler would accept. Unlike RE2's
+compiler, simplification skips copies in eliminated no-match branches. Each
+class copy counts once, so `\p{L}{1000}x` can pass this check and fail
+compilation at the default. Compilation precedes expression analysis to bound
+the repeated traversal of class ranges.
+
+**DFA allowance.** The flattened charge, required prefix shift table,
+OnePass tables and retained plans reduce the space available to the DFA.
+A required prefix shift table that cannot fit fails forward compilation.
+Optional accelerators can be left out without changing results. A plan that
+yields to the forward DFAs declines if it would prevent either DFA from
+initializing when it could do so without the plan. This check includes
+start-byte tables. A non-positive internal compile budget gives the DFA RE2's
+default 1 MiB.
+
+Forward first- and longest-match DFAs get half each. A set's many-match DFA
+or a reverse longest-match DFA gets the whole program allowance. The latter
+can lend half its free state memory to a
+[reverse many-match DFA](#match-start-set-for-dense-all-match-searches)
+and reclaim it before refusing a state.
+
+As in RE2, initialization needs room for 20 states of the estimated maximum
+size after fixed costs, two queues, the stack and any start-byte tables. This
+avoids constant restarts. The preliminary budget check omits forward
+start-byte tables, so construction can still fail. The program remembers a
+failed budget. Ordinary searches then use other engines.
+
+- Longest match needs a priority mark per list plus one for the unanchored
+  split, capped at RE2's one per instruction. Reverse search needs no
+  start-byte walk. Its stack adds one slot per FAIL and two per ALT to
+  RE2's continuation, start and mark slots, even though flattening removes
+  ALTs.
+- For many-match, the gate counts lists and a separator. Charging all
+  possible match IDs twenty times would exclude runnable sets. Each actual
+  state pays for the IDs from the preceding queue or
+  [its own](#many-match-states-hold-their-own-matches).
+- Public `Re2Set` construction also requires room beside the reset tables
+  and retained hash table for three maximum states including all IDs
+  (start, current and next). A built set continues through slow resets
+  without exhausting its budget. An internal filtered atom search can
+  compile for NFA alone.
+
+**Growth and reset.** Like RE2 and Rust's regex-automata, Regulator charges
+states as it builds them. After the gate, state and transition arrays start
+at one row per instruction, subject to the transition limit, a minimum of
+16 and an initial cap of 256. They grow at most twofold, stopping at one row
+per instruction before growing beyond it. Growth must fit before allocation.
+
+- Price each extra row with the generation's average Java state excluding
+  backing tables, at least the smallest state, plus any new pointer row.
+  Reserve the entire hash-table doubling past three-quarters occupancy.
+- Unconditional doubling wastes empty rows and can force resets on URL searches.
+- Prorating hash growth underfunds the first state past the doubling point.
+- To bound copying, grow by at least one row or a thirty-second of capacity
+  rounded down, whichever is larger, unless a capacity limit intervenes.
+  A smaller funded step leaves that space unused and counts as exhaustion.
+- Floors of 1/8 or 1/16 cost RE2's URL search its pointer table at 16 MiB.
+
+A full cache [can release its pointer table](#bounded-dfa-pointer-transition-table)
+or reset. Reset refunds states and excess Java rows but keeps the hash
+table's capacity and charge. Repeated slow resets can send an ordinary
+search to anchored OnePass, BitState on a short window, the
+[position automaton](#bit-parallel-position-automaton-after-dfa-failure)
+for eligible boolean or group-zero searches, or finally the Pike NFA.
+
+**Capture memory.** Each search gets the forward share alongside the caches.
+BitState lowers its [anchored text limit](#bounded-direct-bitstate-capture)
+to fit. Smaller budgets can send longer captures to the NFA, including
+`(a+)(b+)`, `(?:(a)|a)*` and `[0-9]+.(.*)`. Unanchored searches also have a
+32 KiB bitmap limit.
+
+Unlike RE2 and the Rust crate, Regulator plans for both NFA threads and
+slots. Track the caller's slots through the highest surviving CAPTURE.
+Removed trailing groups, as in `(a){0}`, are unset and cost no slots.
+Removed groups below a surviving group keep theirs.
+
+- For P instructions and stack length S, the thread bound T is byte ranges
+  plus alternate matches, matches, CAPTUREs and one. A bounded pass over K
+  slots charges `(T + 1) × int[K]` for threads and best match, plus
+  `6 × int[P] + 2 × int[S] + 2 × int[T + 1] + Object[T + 1]` and 448 bytes
+  of objects including a region view. The allowance covers peak live storage.
+  Each pass can allocate a transient search object.
+- Prefer one ordinary pass with doubling thread tables and cached group-zero
+  queues. If needed, size tables up front for one bounded pass. Otherwise
+  keep group zero and the widest window of other groups that fits. Rewrite
+  a `long[P]` copy to renumber those slots and move all others out of reach.
+  Only slots 0 and 1 and queue order decide the winner, so passes agree.
+- Group zero plus one group always fits for admitted programs of at most 41
+  instructions. Group zero alone needs less. Larger programs with no fitting
+  plan fail compilation, which can set the minimum budget for 40 copies of
+  `(a)`.
+- For a caller buffer longer than the pattern requires, copy up to 64
+  needed slots outside the allowance to preserve OnePass eligibility
+  (up to 272 bytes with compressed class pointers). Wider programs use the
+  caller's array directly.
+
+**Retained size.** `retainedSizeInBytes()` estimates reachable storage with
+`SizeOf`, using program arrays and current DFA charges plus objects those
+charges omit. It excludes shared static tables, superseded Java and native
+tables and generated class metaspace. Instance sizes follow the VM. With
+compact headers, array elements start 12 bytes in. Charging a 16-byte header
+slightly overstates array sizes.
+
+The lock-free estimate reads the published tables and the version of the
+reverse many-match DFA loan before and after reading the charge, with
+load-load fences. Growth is charged before publication and refunds follow
+replacement behind a store-store fence. The estimate retries if the tables or
+version change or the version is odd. After repeated races it counts the whole
+finite state budget. It can miss concurrent growth of the cache for decoded
+word assertions. Plain long reads rely on 64-bit HotSpot.
 
 ### Shared DFA Concurrency
 
-Compiled `Re2` instances are safe to share across threads. Each DFA publishes
-its cache as one generation of tables, one root object whose fields are final,
-through one volatile field:
+Threads can share a compiled `Re2`. Each DFA publishes a volatile root with
+final fields. Readers take one snapshot per attempt. Writers hold the cache
+mutation lock, fill empty slots in place and publish a new root on growth or
+a change of transition tables, sharing unchanged arrays. Reset publishes
+fresh tables and leaves old readers alone. This combines RE2's write-once
+transitions with the snapshot principle of Slingwine and McKenney's
+read-copy update and the JDK's `CopyOnWriteArrayList`.
 
-- a reader search loads the root once when it starts and reads only through it;
-  it takes no lock and never waits for a writer; its only stores are racy
-  performance hints that need no ordering, such as the counters and flags that
-  select paired rows or the pointer table. The counts of the scans a search
-  takes, which tests check, are kept only when a test turns them on, so
-  concurrent readers store nothing for them. The skip windows of DFA counts and
-  of boolean searches are the exception: a skip takes one unit of its window
-  with a compare-and-set, so that racing calls cannot skip more calls than a
-  window holds, as
-  [Count Fallback After Repeated Bails](#count-fallback-after-repeated-bails)
-  describes
-- writers hold the DFA's cache mutation lock: an exclusive search fills empty
-  slots of the current generation in place, and growth, paired rows, and the
-  pointer table publish a new root that shares the arrays they leave unchanged
-- a reset publishes a fresh generation whose Java tables restart at the cache's
-  initial capacity and never writes the superseded one, so a search that began
-  before the reset can continue reading unchanged tables, whose states are
-  still correct states of the same program; a missing entry follows the normal
-  exclusive retry
-- writers never wait for readers, and a reader never retries because a writer
-  ran: it retries as an exclusive search only when a cache entry it needs is
-  missing, to request paired rows or the pointer table, which only an
-  exclusive search selects, or, as a count, to judge other searches' resets
-  where the pointer table can be given back
-- the inner literal search runs its reverse prefix search and forward
-  confirmation in one pass over one captured root per DFA, except in a count
-  that [ends at the literal](#inner-literal-counts-to-the-literal-end), which
-  runs the reverse DFA alone; when the pass cannot finish, for example at a
-  missing transition, the two searches run separately
-- cache versions prevent queued builders from repeating work already published
-  by another thread
+RE2's shared lock and other reader registration schemes cost a store-load
+fence per search. In 2.1 development on Graviton, registration cost about
+10 ns per search. Readers here never wait for writers or vice versa.
+A reader retries as an exclusive search only for missing data, to request
+paired rows or a pointer table, or in a count to judge other searches' resets
+for table release. Cache versions keep queued builders from repeating work.
+Writers reload the root after any step that may publish one.
 
-Upstream holds a shared cache lock for each search and takes it exclusively to
-reset. Regulator keeps transition reads lock-free in the per-byte loop and
-replaces the shared lock with publication, because any per-search reader
-registration, upstream's shared lock included, costs a store-load fence, about
-10 ns per search on Graviton.
+- Publication exposes all prior writes. Each slot in a generation is written
+  at most once, so a racing reader sees it empty or final. References and ints
+  cannot tear. The
+  [pointer table rules](#bounded-dfa-pointer-transition-table) cover plain
+  64-bit entries and self-loop descriptions.
+- Check racy references for null and bounds. A shared object row can name
+  a state beyond an older root's arrays. Treat it as missing. Caches for
+  Unicode word assertions must belong to the reader's generation.
+- A pointer table starts zeroed and backfilled. Check entry and exit rows
+  against the same root. Intermediate edges stay within the table, so only
+  heap segment bounds checks remain. The root keeps the heap array or
+  automatic native arena reachable, with a reachability fence for native use.
+- Readers can race on performance hints. Scan counters are opt-in for tests.
+  [Skip windows](#count-fallback-after-repeated-bails) use compare-and-set
+  so concurrent callers cannot overdraw them.
+- An inner literal pass reads one reverse and one forward root, or just the
+  reverse for [counts ending at the literal](#inner-literal-counts-to-the-literal-end).
+  If it cannot finish, the searches can run separately.
 
-Readers need no cache-generation validation, for these reasons:
+**Cost of old snapshots.** A reader keeps its original root. Each exclusive
+frame can retain the root it passed down until return, and a fused count
+keeps its starting root throughout an attempt. Call depth is fixed. Each frame
+holds at most one root per DFA for at most two DFAs, regardless of matches and
+resets. Charging old roots would require registering readers.
 
-- The root's final fields make every array, and every slot written before the
-  root was published, visible with the root.
-- Each slot of a generation is written at most once: for example, a transition
-  goes from uncomputed to its value, a state, a state's object row (its
-  reference array), or a start state from null to its value, a pointer table
-  entry from zero to a row's address or offset, and a state's self-loop scan
-  description from zero to its exit set, stay ranges, or rejection. A racy read
-  sees the slot empty or final, and references and ints do not tear. Pointer
-  table entries and self-loop scan descriptions are 64-bit `long` slots with
-  plain access; see
-  [Bounded DFA Pointer Transition Table](#bounded-dfa-pointer-transition-table)
-  for why they do not tear either.
-- Every racy reference read on a reader path is null- and bounds-checked, and an
-  empty or out-of-range slot means "not computed": the reader retries as an
-  exclusive search. Object rows are shared between a root and its grown
-  successor, so a row reached through an older root can name a state beyond
-  that root's arrays; the reader checks the row's state offset against its own
-  root.
-- An exclusive search reloads the root after each step that can publish one, so
-  its writes land in the current generation.
-- Every new pointer table is zeroed and backfilled before it is published, so
-  an entry is zero, a dead or full-match tag, or a possibly tagged address or
-  offset of a row in the same table. The pointer loop therefore follows entries
-  without per-edge capacity checks; a heap table's segment access still checks
-  its bounds. Its caller checks the start row against the table of the same
-  root, and the row where the loop exits is checked against the reader's root
-  like any other state offset. A native table comes from an automatic arena
-  (`Arena.ofAuto`) that the reader's root keeps reachable, and a reachability
-  fence holds it for the pointer loop; a heap table's array is reachable from
-  the same root.
+A refund can leave an old root sharing arrays that new states fill. It can
+therefore reach one Java allowance plus its paired rows (at most 64 KiB)
+or heap pointer table (at most another allowance). Superseded heap tables
+become ordinary garbage with no aggregate cap. Reset can force a busy DFA
+to regrow its Java tables even when it keeps its pointer capacity.
 
-A reset, a growth, or a release by the budget rule leaves the superseded
-generation reachable only from the roots of searches still in flight, and that
-generation is not charged against the DFA's allowance. A reader holds the one
-root it began with. An exclusive search reloads the root after each step that
-can publish one, but each frame of its call chain keeps the root it passed down
-until that step returns, and a fused count keeps the root it began with for the
-whole current attempt.
-
-- The call depth is fixed: the roots one search holds are those of its active
-  frames, and the code fixes the depth of the search call chain.
-- The root count is fixed: each frame holds at most one root of each DFA it
-  reads, so a search holds roots of one DFA, or of two when the inner literal
-  pass reads the reverse prefix DFA and the forward confirmation DFA, never a
-  number proportional to its matches or resets.
-
-Each root reaches at most one allowance of Java memory plus the paired rows or
-heap pointer table it carried, so at most two allowances. Releasing paired rows
-refunds their charge, and states built afterward fill arrays an older root
-still shares, so a root that carried paired rows can reach one allowance plus
-those rows, at most the paired cap of 64 KiB. A heap pointer table that the
-budget rule gives back, or that a failed allocation withholds, refunds its
-charge the same way, so a root that carried it can reach one allowance plus the
-table, which was itself charged within an allowance. A superseded root becomes
-eligible for collection once no search retains it. A charge would require
-knowing when the last reader of a generation finishes, which is the reader
-registration this design removes; as with the member table under [Trino
-Specialized Byte Scans](#trino-specialized-byte-scans), bounded memory the DFA
-does not retain needs no charge of its own.
-
-A heap pointer table that a reset, a growth, or the budget rule supersedes is
-ordinary garbage, like the superseded Java tables, and is neither counted nor
-capped. Native pointer segments that a reset, a growth, or the budget rule
-supersedes are likewise no longer published, though in-flight searches may
-still hold them. The DFA counts each one until the collector finds it
-unreachable, and the JDK frees it later on its common cleaner. The DFA
-allocates a new segment only while the counted superseded segments, with the
-one it replaces, total at most twice the new one. Its counted native memory,
-live and superseded, therefore stays within three times its newest segment, as
-[Bounded DFA Pointer Transition Table](#bounded-dfa-pointer-transition-table)
-describes; the memory actually held exceeds that only by segments the common
-cleaner has not yet freed. The superseded part is native memory no longer
-published and awaiting collection, not memory the DFA retains beyond its share.
-Allocating a segment can stall only when direct memory as a whole, other users
-included, fills `MaxDirectMemorySize`; the JDK then forces a collection and
-retries before failing. A reset restarts the Java tables at their initial
-capacity, while the pointer table keeps its size, so a busy DFA grows its Java
-tables again after each reset.
-
-Decided (Dain, 2026-11-06): copy-on-reset applies in every memory mode, and
-the counted bound above is the native-memory bound. Live native memory can run
-ahead of the count while the JDK's common cleaner catches up, measured at 5.1
-times the newest segment under a reset storm and 5.9 times in a probe that
-starves the collector; that lag is accepted. A shared arena that bounds live
-native memory strictly remains the fallback design.
+Decided (Dain, 2026-11-06): use copy-on-reset in both memory modes. Bound
+counted native memory to three times the newest [pointer-table
+segment](#bounded-dfa-pointer-transition-table). In both native and safe mode,
+a reset publishes fresh tables. A superseded native segment stops counting
+once the collector finds it unreachable, but the JDK common cleaner frees it
+later. Actual use can exceed the bound during reset storms or collector
+starvation.
+This lag is accepted. A shared arena with reader tracking is the alternative
+for a strict live bound. Process-wide direct-memory pressure can still
+force collection, retries and allocation failure.
 
 ### Capture Workspaces
 
-`RegexpMatcher` owns reusable OnePass, BitState, NFA, and position-automaton
-scratch storage. The position automaton's holds at most 16 longs, and only an
-automaton of more than two words of state uses it.
-BitState reuses its visited bitmap, capture scratch, and bounded initial
-traversal jobs. NFA reuses its sparse queues, traversal stacks, best-match
-storage, and primitive capture thread arena. These workspaces are private to the
-non-thread-safe matcher and never retain input bytes or caller group arrays.
-Each stays within the forward program's share of the budget, but a matcher keeps
-one workspace per engine: once it has run both BitState and the NFA, it retains
-both, up to about twice the share.
+A non-thread-safe `RegexpMatcher` privately reuses OnePass scratch,
+BitState's bitmap, slots and jobs, the NFA's queues, stacks, best match
+and thread arena, and up to 16 longs for a position automaton wider than
+two words. Workspaces retain neither input nor caller arrays. Each fits the
+forward share, but keeping both BitState and NFA scratch can cost about twice
+that share. An exceptional NFA exit invalidates its workspace before the
+exception escapes.
 
-An exceptional NFA exit invalidates its workspace before propagating the
-failure. This prevents a later search from observing partially live capture
-threads or queue state.
+Decided (Dain, 2026-12-12): without a matcher, borrow BitState and NFA
+workspaces from the forward program. As in the Rust regex crate, repeated
+searches such as `findResult` avoid allocating program-sized arrays on every
+call. Only programs planned for capture searches get a lazy pool. NFA-only
+atom searches allocate their queues per call. Without a matcher, OnePass
+allocates fresh scratch on each capture call that needs a copy.
 
-A search without a matcher, such as a compiled pattern's `find`, `findResult`,
-or `findInto`, borrows a BitState or NFA workspace from a pool the pattern's
-forward program keeps, and gives it back when the search returns, as the Rust
-regex crate keeps a pool of caches for each regex. A search takes a workspace
-by clearing its slot and gives it back to an empty slot, so no workspace serves
-two searches at once, and neither waits: a search that finds no workspace
-builds one, and one that finds the pool full drops its own. A search that
-throws drops its workspace. The pool has eight slots for each engine and keeps
-at most the program's capture allowance, its forward share, in workspaces
-together, so a pattern that no search is using keeps at most the working memory
-one capture search may hold; its `retainedSizeInBytes()` counts them. Only a
-program planned for capture searches keeps a pool, so set programs, such as an
-NFA-only atom search, still allocate their queues for each search.
+- Each engine has eight slots. Taking clears a slot atomically. A search
+  that finds no workspace builds one. Return to an empty slot on success
+  or no match. Drop the workspace on exception, a full pool or if keeping it
+  would exceed the pool's byte limit. No search waits for another or shares a
+  borrowed workspace.
+- The pool counts toward `retainedSizeInBytes()`. Idle workspaces together
+  fit one forward share. An idle BitState workspace can crowd out every
+  subsequent long NFA search, forcing repeated allocation, or vice versa.
+- Eviction could force reallocation on every call alternating the engines.
 
-The two engines share the pool's byte limit, and the pool never evicts a
-workspace to make room for another. A pooled workspace stays until a search
-takes it, so an idle workspace of one engine can lock the other out: a pattern
-that once searched a short text with BitState and then only long texts with the
-NFA can keep that BitState workspace while every NFA search drops its own and
-allocates again. This needs idle workspaces of one engine that leave no room
-for the other's. Evicting the idle engine's workspace would instead reallocate
-on every search of a workload that alternates the engines, so the pool keeps
-the simpler policy.
+BitState keeps the largest bitmap and job stack and clears only the bitmap
+words in use. Its limit includes the larger pooled object, a separate
+two-slot array for boolean and group-zero searches and the old stack during
+growth. This can lower some programs' text limits. Pooled workspaces use
+exactly the requested capture width to avoid tracking and undoing unreported
+slots. Changing width replaces the capture array. A matcher keeps its widest
+array and needs no second one. Drop unsuitable bitmaps and arrays before
+replacing them. The NFA likewise
+releases incompatible capture tables before changing width or adding
+group-zero queues beside oversized tables.
 
-Decided (Dain, 2026-12-12): searches without a matcher borrow their BitState
-and NFA workspaces from the program's pool. Until then they acquired no shared
-workspace and allocated their scratch for each call. A one-shot capture search
-of a pattern whose first-match DFA cannot initialize allocated six
-program-sized arrays every time: about 3.7 MB a search, and 1.4 GB over one
-pass of the uap-core browser tests, for one of uap-core's published user-agent
-rules compiled in Rust syntax, where `\w` is Unicode, a program of 137,973
-instructions. The benchmark's rule sets spell `\w` as an ASCII class instead.
-With NFA workspaces pooled, a one-shot BitState capture still allocated its
-visited bitmap, capture slots, and a stack of job objects every call, about
-2.3 KB a search and 59% of a pass's allocation for the simplified uap-core
-browser rules in Rust syntax.
+If warm-up never grows a reused stack, C2 can replace the grow call with a
+trap and spill more values. In 2.3 development on Graviton, the uap-core OS
+parse with simplified Java-syntax rules ran about 2% slower than with fresh
+stacks in most JVMs. The same rules in RE2 syntax ran faster than with fresh
+stacks.
 
-A pooled BitState workspace keeps the largest bitmap and job stack a search has
-grown it to and clears only the words the next search uses, as a matcher's
-does. Both are bounded by the program's BitState text limit, which compilation
-lowers until one search fits the forward share, counting the pooled
-workspace's larger object, its two-slot array, and the kept job stack a search
-may outgrow. So a reused workspace holds at most one search's allowance, and
-the pool keeps it only while the pooled workspaces fit their limit. Its capture
-array holds exactly the slots of the search using it, so a boolean or
-group-zero search after a capture search does not track, and push undo jobs
-for, slots it does not report. Group-zero and boolean searches keep a separate
-array of two slots. Once both arrays exist, alternating them with capture
-searches of one width reuses both; a change of width allocates a new capture
-array. A matcher searches with one capture width, so its workspace keeps the
-widest array instead and has no second one, which would make every matcher's
-workspace larger.
-
-A reused workspace releases storage the next search cannot use before it
-allocates more, so a search holds at most its own working memory, within the
-allowance. A BitState workspace drops a visited bitmap or capture array it
-cannot use before allocating the new one, and an NFA workspace drops its
-capture tables before building tables for another slot count, or before
-building group-zero queues beside tables wider than one pass's slots.
-
-A reused job stack rarely needs to grow, and when warm-up never grows it, C2
-compiles BitState's search loop with the grow call replaced by a trap and keeps
-far more of the loop's values on the stack. On Graviton that made the uap-core
-OS parse of Java-syntax simplified rules about 2% slower than with fresh stacks
-in most JVMs, while the same rules in RE2 syntax parse 5% faster. Growing a
-reused stack on a fresh stack's schedule, allocating only past its kept length,
-keeps the grow call and removed the slowdown, but it slowed direct BitState
-searches by 3–6% on Graviton and Xeon, so the pool keeps the plain length
-check.
-
-A OnePass capture search without a matcher allocates its scratch on each call
-unless it writes into the caller's buffer.
+- Simulating fresh-stack growth slowed direct BitState on Graviton and Xeon.
 
 ## DFA transitions and fallback
 
