@@ -61,9 +61,8 @@ final class VectorSupport
     // operations. NEON, x86, and other SVE widths compare each byte and join the masks, except
     // that under X86_WITH_64_BYTE_VECTORS the literal prefix scan of a single literal compares
     // its second byte under the first byte's mask, and the start literal filter's check of two
-    // literals without masks takes the XOR form too. That section records why and the
-    // measurements; RE2 run stops take their XOR form on every platform. C2 folds this constant,
-    // so each scan compiles one form.
+    // literals without masks takes the XOR form too. That section explains both exceptions.
+    // RE2 run stops use XOR everywhere. C2 folds this constant so each scan compiles one form.
     static final boolean SVE_128 = sve128();
 
     // Whether the start literal filter's nibble scan takes each byte's high nibble with a 16-bit
@@ -74,8 +73,8 @@ final class VectorSupport
     // on r8i, where rows the scan serves took 0.58x to 0.90x the byte shift's time in the 16-bit
     // form. aarch64 shifts bytes in one instruction, and there the 16-bit form, measured with an
     // AND of 0x0F after the shift, took 1.09x to 1.16x on r9g. Other platforms were not measured
-    // and keep the byte shift. "Start Literal Filter" in REGULATOR_DECISIONS.md records the
-    // measurements. C2 folds this constant, so the scan compiles one form.
+    // and keep the byte shift. "Start Literal Filter" in REGULATOR_DECISIONS.md explains the
+    // trade-off. C2 folds this constant, so the scan compiles one form.
     static final boolean SHIFT_NIBBLES_AS_SHORTS = X86;
 
     private VectorSupport() {}

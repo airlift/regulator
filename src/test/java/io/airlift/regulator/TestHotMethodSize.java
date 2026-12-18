@@ -441,7 +441,7 @@ public class TestHotMethodSize
 
     /// Keeps the SWAR folded prefix scans small enough for C2 to inline into the folded prefix
     /// scan in `Prog`, with their candidate comparison in their own bodies, as "Folded Prefix
-    /// Candidate Scan" in REGULATOR_DECISIONS.md records: a call to a comparison helper in `Prog`
+    /// Candidate Scan" in REGULATOR_DECISIONS.md explains. A call to a comparison helper in `Prog`
     /// made them smaller but ran about 3x slower once C2 left the helper's case lowering out of
     /// line.
     @Test
@@ -667,9 +667,9 @@ public class TestHotMethodSize
     /// size it was measured at, and keeps the folded matcher's stop compare, byte compare, and
     /// root-table loop within C2's inline size, so each inlines into the route loop that calls it.
     /// A branch to the folded literal compares at the root-table method's entry, before its loop,
-    /// grew the exact method to 203 bytes and slowed short exact finds on r8i, as "Start Literal
-    /// Filter" in REGULATOR_DECISIONS.md records. Raise the exact limit only after measuring a new
-    /// loop.
+    /// grew the exact method to 203 bytes. "Start Literal Filter" in REGULATOR_DECISIONS.md
+    /// describes the cost on short exact finds on r8i. Raise the exact limit only after
+    /// measuring a new loop.
     @Test
     public void testLiteralAlternationLoopsStayAtMeasuredAndInlineSize()
     {

@@ -4610,1080 +4610,575 @@ Trino long-word rows take 0.02x to 0.17x the base's time.
 
 ### Folded Prefix Candidate Scan
 
-Case-insensitive prefix acceleration keeps upstream's maximum nine-byte prefix
-but replaces ShiftDFA with fused candidate masks of two of the prefix's folded
-bytes, evaluated a SWAR word or a vector of candidate starts at a time. Only
-positions surviving both folded byte masks run the complete folded-prefix
-comparison; the few starts left after the last word or vector are compared
-directly. Multi-byte prefix searches of at least 1 KiB use the platform's
-preferred Vector API species when the application resolves
-`jdk.incubator.vector` and that species holds 16 to 64 bytes. There, when a
-probe byte is an ASCII letter, each input byte is ORed with `0x20` before it
-is compared with the lowercase letter; other probe bytes compare exactly.
-Shorter searches, and longer ones without vector scanning, use eight-byte SWAR
-words, so short scans pay no vector setup. A single folded byte takes the
-vector byte-set search from the same 1 KiB cutoff as the DFA's unfolded
-one-byte prefix scan, and SWAR below it. The pair scans' vector linkage stays
-in `VectorPrefixScanner`.
+Regulator keeps RE2's nine-byte limit for case-insensitive prefixes. Two
+independent loads and parallel masks replace ShiftDFA's eight dependent
+shifts per block. This adapts Hyperscan's caseless Noodle scan and, like the
+Rust regex crate, memchr's packed pair. Every candidate still has to match the
+full folded prefix. Nine bytes bound the cost of a miss.
 
-The SWAR scans test each word and compare each candidate inside the scan, with
-no call: each data byte is ORed with the prefix byte's case bit, `0x20` for a
-letter and 0 otherwise, and compared with the lowered prefix byte. Both are set
-when the prefix is configured, broadcast for the two probe bytes and packed
-into longs for the comparison. A counted word loop stops at the first word with
-candidates, whose candidates and the starts after the last word share that one
-comparison, so each scan stays inside C2's 325-byte inline limit. The scans had
-called a 56-byte comparison helper, past C1's 35-byte inline limit. When C2
-compiled a scan before the helper's own profile had matured, it refused to
-inline the helper's case lowering as a call site of low frequency and kept that
-choice for the life of the JVM, which then ran about 3x slower on r9g:
-`(?i)user` over short log lines took 20k ns per search instead of 6.8k. Main's
-scan at this site had the same cost. The word test's 104-byte helper, which
-also lowered case through a call, had the same shape.
+**Choosing the pair.** Rank bytes by the caller's
+[distribution](#literal-probe-byte-selection), adding both cases of each
+ASCII letter. Use `englishText()` in place of `uniform()`. Uniform weights
+could never move the probes under the strict fourfold rule.
 
-Like the [literal prefix scan](#literal-prefix-vector-scan), each pass of the
-folded vector scan counts the whole vectors left, runs a loop that only tests
-each one for a candidate, and verifies candidates after it breaks, so C2 can
-compile the test loop as an innermost counted loop; the earlier scan verified
-inside its vector loop. The scan no longer fits C2's 325-byte inline limit and
-runs out of line from Prog, as the literal prefix scan does, and
-`TestHotMethodSize` caps its size. Failed candidates need no comparison budget,
-because the folded prefix holds at most nine bytes. With JDK 25 the counted
-loop alone took 0.75x to 0.83x the earlier scan's time for `(?i)Sherlock
-Holmes` in Rust and Java on both platforms, and 0.73x to 0.83x for `(?i)Twain`
-and CPython's `timeout` on r9g. On r8i, whose 64-byte vectors hold a candidate
-of a common pair far more often, it took 1.11x to 1.22x for those two and for
-RE2's Latin-1 `(?i)Sherlock Holmes`.
+- Keep the ends for two or three bytes. Otherwise minimize the product of
+  two probabilities at least two positions apart. Break ties by wider gap,
+  then earlier start. Move only below a quarter of the ends' product.
+- Adjacent bytes are correlated. A pair such as `th` in `the` stops more often
+  than the product predicts.
+- RE2 Latin-1 `(?i)Sherlock Holmes` probes `l` and `k` in `sherlock `.
+  `(?i)Twain` probes `w` and `n`.
 
-The counted loop leaves its test loop at every vector that holds a candidate, so
-where candidates are dense it loses to verifying inside the loop: with 64-byte
-vectors, the `e` and `r` of CPython's `error` put a candidate in a fifth to two
-thirds of all vectors. Each folded program therefore predicts the share of
-vectors that hold a candidate, 1 - (1 - p)^n for the probe pair's folded
-probability product p under the distribution that ranked the pair and the
-preferred vector's byte count n, and at 15% or more scans with a kernel that
-verifies inside its vector loop. That kernel fits the inline limit and inlines
-into the DFA scan, as the earlier scan did. It steps the first probe's position
-and loads the second at a fixed distance from it: stepping the candidate start
-and adding both offsets kept them live, and inlined into the DFA scan on r8i C2
-left them on the stack, 1.20x the earlier scan's time for `(?i)secret` over a
-log. One rule serves both platforms through the vector width: none of the
-measured rows crosses it with r9g's 16-byte vectors, and CPython's `error`,
-`(?i)secret` over a log, and Java's Unicode `(?i)Twain` cross it with r8i's
-64-byte vectors, where with JDK 25 they run at 0.94x to 1.06x the earlier scan's
-time. The threshold sits above 10% for the rows rated just above it: `(?i)login`
-over a log, rated at 11.3% of 64-byte vectors, took 1.03x to 1.06x the earlier
-scan's time with the in-loop kernel and takes 0.95x to 0.98x with the counted
-loop, and `(?i)the` on r9g, rated at 10.4% of 16-byte vectors, 1.01x to 1.03x
-against 0.93x to 0.94x. A pair that English rates rarer than a text holds it
-stays on the counted loop and pays for it on r8i: CPython's `self`, rated at
-5.7% of 64-byte vectors but found in 24%, takes 0.99x to 1.06x the earlier
-scan's time, Trino's `elf` of it, rated at 10% but found in 26%, took 1.13x,
-measured before a three-byte run needed to be led by a rare letter, `(?i)Holmes`
-over English, rated at 11.8% but found in 20%, takes 1.10x, and `(?i)file` over
-CPython, rated at 10% but found in 16%, 1.06x to 1.11x. `(?i)slave` over a log
-takes 0.82x to 0.98x. On r8i the in-loop kernel, whose loop has main's shape,
-takes 1.02x to 1.07x for `(?i)error` and `(?i)info` over a log, a cost not yet
-separated from code layout, and 1.10x to 1.14x for `(?i)that` over English,
-which some JVMs run faster than main as the layout of the inlined vector kernel
-varies. On r9g each of these rows takes 0.79x to 0.96x.
+**Scanning.** OR input bytes with `0x20` at letter probes and compare
+with lowercase. Other bytes compare exactly. With
+[vector support](#candidate-masks-on-sve) and at least 1 KiB to scan,
+`VectorPrefixScanner` tests a vector of starts at a time. Otherwise use
+eight-byte SWAR words. Compare the remaining starts directly. A single
+byte uses the byte-set scan at the same cutoff and SWAR below it.
 
-The two probe bytes are the pair, at least two bytes apart, whose folded
-probabilities have the smallest product; an ASCII letter's folded probability
-is the sum of its two cases. Ties go to the wider pair, then the earlier one. The pair
-leaves the first and last bytes only when its product is less than a quarter of
-theirs, the factor of [Literal Probe Byte Selection](#literal-probe-byte-selection),
-and prefixes of two or three bytes keep their ends. Adjacent bytes are left
-out because the bytes of a text are not independent: an adjacent pair would
-probe the digram `th` of `the`, which a model of candidate counts put at 18.8
-per KiB of rebar's sampled English against 11.7 for `t` and `e`. The probabilities come
-from the caller's `ByteFrequencies`, or from `englishText()` when the caller
-keeps the default `uniform()`. A uniform distribution rates each ASCII letter,
-counting both cases, at twice any other byte, so no pair is ever more than four
-times rarer than the first and last bytes, and the strict rule would always
-keep them; English stands in for it, as it does for the start literal filter
-and the short-window required-byte check, which always use `englishText()`. `(?i)Sherlock Holmes` in RE2 Latin-1 probes the `l` and `k` of
-`sherlock ` instead of its `s` and space, and `(?i)Twain` probes `w` and `n`
-instead of `t` and `n`. Over six English, log, and source haystacks the model
-never put the chosen pair above the first and last bytes, and put it 5 to 80
-times below them for most of 15 literals. The pair never changes what
-matches; the complete folded prefix is still compared from each candidate's
-start. With the counted loop, the pair took RE2's Latin-1 `(?i)Sherlock
-Holmes` to 0.71x and 0.53x the earlier scan's time on r9g and r8i, `(?i)Twain`
-to 0.56x and 0.68x, and CPython's `timeout` to 0.45x and 0.52x.
+SWAR packs the lowered bytes and case bits when the pattern compiles and
+broadcasts the probes. A counted loop stops at a word with candidates. Those
+starts and the tail share one comparison inside the method, keeping both SWAR
+scans (pair and front-and-back) within C2's 325-byte inline limit. A separate
+comparison or word test risks leaving case conversion out of line, slowing
+`(?i)user` on short logs on r9g.
 
-Under Unicode case folding, some letters fold to characters outside ASCII: `k`
-and `s` also match the Kelvin sign and the long `s`, three and two bytes in
-UTF-8, Java's Unicode case also matches `i` with the dotted and dotless i, and
-Trino's full case folding also matches characters such as `ß` for `ss` and the
-`ﬁ` ligature for `fi`, so no folded prefix reaches past them: upstream scans
-nothing for `(?i)Sherlock Holmes` in UTF-8. Regulator instead scans for a folded
-run of four to nine bytes, or of three led by a rare letter, that every match
-holds behind a lead whose width lies within a known range. A run's lead is
-every byte before it, earlier runs included.
-Besides run bytes, it is made of literal characters that match one
-byte sequence, classes that hold exactly one fold orbit, which take their
-members' widths in the program's encoding, and, in a Trino literal, stretches of
-characters whose orbits leave ASCII or that a multi-character fold covers, which
-take the widths their folds take. In a Trino literal, the first character
-outside ASCII ends the runs, read in the folded literal, where `ß` continues as
-`ss` and the Kelvin sign and the long s are `k` and `s`. A lead whose widths
-differ by more than eight bytes also ends them. A case-sensitive ASCII letter
-also ends this prefix walk's runs, though not the walk
-[behind a start literal](#folded-run-behind-a-start-literal), and a run must
-hold an ASCII letter: exact bytes are what inner literal search and the
-case-sensitive scans serve, and a run scan takes their place. Without these two
-rules, `(?i:k)ey = value` over CPython scanned for ` = ` behind the Kelvin
-sign's lead instead of searching for its inner literal, 5.7x and 10.4x main's
-time on r8i and r9g in RE2, Rust, and Java, and
-`[Éé]: \d+ ERROR` over a log scanned for `: `, 1.04x to 1.13x. Trino found no
-inner literal in `(?i:k)ey = value`, so there the run had been faster than main;
-it now searches that inner literal as the other languages do.
-Runs of two and three bytes, such as the `le` after the
-`fi` of Trino's `(?i)file`, the `elf` of `(?i)self`, and the `thi` of
-`(?i)this`, are common in real text, more common than the English pair model
-rates them, so their scan stopped far more often than the DFA's start bytes.
-Over 8 MiB of CPython source, Trino's `(?i)file` stopped at `le` 113,529 times
-against 9,438 for main's start literal filter, and took 6.93x and 9.89x main's
-time on r9g and r8i. On r9g, Trino's `(?i)user` over a log took 1.25x, RE2's
-Unicode `(?i)user` 1.51x, counting the spans of `(?i)self` 1.35x, and Trino's
-`(?i)this` 1.08x. The wins came from runs of four or more, such as ` holme`,
-`word`, `proce`, and `thin`, and from three-byte runs led by a rare letter.
-Two-byte runs are left out. Three-byte runs led by common letters lost, as with
-`thi` at 1.08x and `elf` at 1.35x, so a three-byte run is kept only when it is
-led by a rare letter, an ASCII letter rated, both cases together, under 1.5%,
-which gives up the `cla` and `pon` of Trino's `(?i)class` and `(?i)response`. It
-must be a letter because English rates code punctuation and digits rare, as with
-the `_id` of `(?i)task_id`. In English, `b`, `w`, `y` and every rarer letter
-pass; `f`, `g`, `p` and every more common letter do not. On r9g, before any
-three-byte run was left out, the runs `wat` and `wor` took Trino's counts of
-`(?i)watson` and `(?i)works` over English to 0.22x and 0.20x main's time, and
-`cla` and `pon` took `(?i)class` and `(?i)response` to 0.63x and 0.68x. With
-this rule, Trino's counts over English of `(?i)watson`, `(?i)works`, `(?i)back`,
-and `(?i)york` took 0.163x, 0.158x, 0.263x, and 0.125x main's time on r9g, and
-the refused words and the controls tied.
-The rule is accepted at a cost to `(?i)qsyou` over English, a constructed
-pattern with no published row. English text holds its `you` far more often than
-its letters predict: its scan stops 9.4 times per KiB, against 0.46 for the
-folded prefix `q` it replaces. RE2, Rust, and Java
-take 2.1x main's time on r9g and 2.7x on r8i. Trino, where the run replaces a
-start-byte cursor that scans `q` in 31 µs over 899 KB while the folded prefix
-scan takes 78 µs, takes 5.3x and 8.4x. Requiring a run to be four times rarer
-than the folded prefix it replaces, the margin a probe pair needs, returned RE2,
-Rust, and Java to main's time, but took `(?i)password` over CPython, whose run
-`word` is rarer than `pa` by a similar estimate, to 2.1x to 2.5x, and left
-Trino, with no prefix there, at 5.3x; a margin of two left `(?i)qsyou` where
-it was. No static rating separates the two words. A run-time demotion of a
-prefix scan whose stops turn out dense, or a start-byte scan of a one-byte
-folded prefix that a run is judged against, would catch the row.
-The scan starts the least lead past the
-search start and returns the first run it finds less the greatest lead, never
-before the search start; no match can start earlier, so the result is a skip
-like a prefix scan's. With no prefix, the run with the rarest
-pair under the rule above is chosen, earliest on ties. A folded prefix yields
-only to a run with a rarer pair behind a lead of varying width, which only
-Unicode folds produce, so every folded prefix of an ASCII-folding language
-stays. `(?i)Sherlock Holmes` scans for ` holme` 8 to 11 bytes in, probing `h`
-and `m`, and `(?i)password` for `word` 4 to 6 bytes in, in RE2, Rust, Java with
-Unicode case, and Trino. Like any prefix scan, the run takes the place of the
-DFA's start-byte scan. The engine returns to its start state at each byte it
-steps before it reaches the run, where a new scan would find the same run and
-return the position it was given, through the run less the least lead, so the
-DFA, NFA, and BitState searches skip those scans. A run that every match starts
-with, with no folded prefix, keeps the start bytes beside it only in a
-first-match DFA whose start bytes carry a start literal filter, and a find loop
-without captures keeps verifying their candidates there, which yields each
-match's start and end in one pass where a match found from the run needs a
-reverse pass for its start. Every other DFA keeps and charges no start-byte
-tables. On the run, counting the spans of Trino's `(?i)think` over English had
-taken 1.037x main's time on r9g, and with the filter it takes 0.996x;
-`(?i)Holmes` and `(?i)process`, whose start bytes carry no filter, keep the run
-in every search and take 0.10x and 0.67x. The
-[long-window required-literal check](#required-literal-absence-on-long-windows)
-judges a program whose run stands in for no prefix as the program without the
-run, counting the start literal filter its start bytes would carry, while a run
-that replaces a prefix counts as that prefix scan. So wherever the first-match
-DFA initializes, or fails to, alike with and without the run, the run changes no
-pattern's check; in the band of a few hundred bytes where the run's smaller
-start-byte tables decide whether it initializes, the check and its reservation
-judge the DFA the search runs.
-With JDK 25, `(?i)password` over CPython source took 0.43x to 0.46x
-the earlier search's time in RE2, Rust, and Java with Unicode case and 0.12x to
-0.16x in Trino, and `(?i)Sherlock Holmes` over English 0.80x to 0.89x. Literals
-that start with `k` or `s`, such as `(?i)k-9 unit` and `(?i)s\.append\(`, took
-0.07x to 0.44x, and 0.01x to 0.03x in Trino. Where vectors hold 64 bytes, a run
-that every match starts with, with no folded prefix, is left out, and the DFA
-keeps its start-byte route. There, as with AVX-512 on r8i, the run took 1.23x
-main's time for Trino's count of `(?i)Holmes` and 1.52x and 1.59x for `(?i)this`
-and `(?i)think` over 595 KB of English, and 3.68x and 3.81x for `(?i)class` and
-`(?i)process` over 8 MiB of CPython source. Keeping the start-byte route
-returned all of them to 0.99x to 1.01x, and gave up the run's wins for
-`(?i)works` (0.73x) and `(?i)watson` (0.95x), which return to main's time. On
-r9g's 16-byte vectors, measured on one host, the same runs took 0.10x to 0.70x
-main's time, and 1.04x for `(?i)this` and `(?i)think`, so there the run stays.
-These measurements predate the rule above that a three-byte run be led by a rare
-letter, under which `(?i)this` and `(?i)class`, whose runs `thi` and `cla` are
-led by common letters, get no run. The choice follows the vector width, and
-32-byte vectors, as with AVX2 or 256-bit SVE, were not measured.
+The vector loop normally counts whole vectors and verifies after leaving
+the loop, as in [Literal Prefix Vector Scan](#literal-prefix-vector-scan).
+For pair probability `p` and `n` lanes, if `1 - (1 - p)^n` reaches 15%,
+verify inside the loop to avoid repeated exits. This dense kernel fits
+the inline limit. Advance the first probe and load the second at a fixed
+distance. Keeping both offsets live spilled them on r8i for `(?i)secret`
+on logs.
 
-This is a performance-only deviation. Upstream ShiftDFA carries eight serial
-table-dependent shifts through each unrolled block. The fused scan uses two
-independent loads and parallel masks, which fits HotSpot code generation better
-on the supported Intel and Graviton hosts. Randomized equivalence tests compare
-the accelerated result with a scalar folded-prefix search.
+- Dense candidates force frequent exits from the counted loop. With 64-byte
+  vectors, CPython `error` puts a candidate in a fifth to two thirds of the
+  vectors when probing `e` and `r`. Counting with end probes also slowed
+  `(?i)Twain`, CPython `timeout` and RE2 Latin-1 `(?i)Sherlock Holmes` on r8i.
+  Choosing rarer pairs sped up all three rows on r9g and r8i.
+- A 10% cutoff would move `(?i)login` on r8i logs and `(?i)the` on r9g to the
+  slower dense kernel.
+
+English can underestimate actual stops. On r8i the counted loop can lose
+on CPython `self` and `(?i)file` and English `(?i)Holmes`. In 2.1
+development on r8i, `(?i)Holmes` took 1.10x the time of the scan that
+verified inside the loop. On r8i the dense route can also lose on
+CPython `error`, log `(?i)secret` and Java Unicode `(?i)Twain`. It can
+slow log `(?i)error` and `(?i)info` and English `(?i)that`. Code layout
+may contribute and some JVMs reverse the `that` result.
+
+**Looking past a variable-width lead.** In Unicode, `s` can match long s
+and `k` the Kelvin sign. Java Unicode case also admits dotted and dotless
+i. Trino admits `ß` for `ss` and `ﬁ` for `fi`. A simple folded prefix
+cannot cross those alternatives. Following Hyperscan's offset acceleration
+and .NET 7's fixed-distance sets, look for a folded run common to every
+match. In RE2, Rust, Java with Unicode case and Trino, `(?i)Sherlock Holmes`
+can scan for ` holme` 8 to 11 bytes in, probing `h` and `m`.
+`(?i)password` can scan for `word` 4 to 6 bytes in.
+
+- Walk captures and concatenations. Split runs at nine bytes. Require an
+  ASCII letter and at least four bytes, or three starting with an ASCII
+  letter of folded probability below 1.5%. English admits `b`, `w` and
+  `y` but excludes `f`, `g` and `p`. Rare punctuation such as `_` in
+  `(?i)task_id` cannot qualify a three-byte run.
+- Count earlier runs, fixed encoded characters and classes containing
+  exactly one complete fold orbit toward the lead's byte bounds. Stop at
+  a spread above eight bytes, a case-sensitive ASCII letter, an assertion
+  or an unsupported expression.
+- In a Trino full fold, count stretches covered by multi-character folds
+  or orbits extending outside ASCII at their possible encoded widths.
+  Stop at non-ASCII in the folded spelling, where `ß` becomes `ss` and the
+  Kelvin sign and long s become `k` and `s`.
+- Keep an exact prefix. With no prefix, choose the lowest pair probability,
+  earliest on ties. Replace a folded prefix only for a strictly rarer run
+  behind a variable-width lead, so ASCII-only folding keeps its prefixes. A
+  one-byte folded prefix uses its single folded probability without squaring
+  it.
+
+Start scanning at the minimum lead. Subtract the maximum lead from the
+first hit, clamping at the search start. No match can begin earlier.
+The DFA, NFA and BitState can step through the lead spread without another
+scan. A run replaces the DFA start-byte scan with one exception. For a
+run at offset zero the first-match DFA keeps start tables only if they
+give a [start literal filter](#start-literal-filter). In a capture-free find
+the candidate cursor can then verify starts and return both boundaries in one
+pass, saving a reverse search on Trino `(?i)think` on r9g.
+
+For the [long-window check](#required-literal-absence-on-long-windows), a run
+replacing a folded prefix counts as that prefix scan. For a run added where
+there was no prefix, test the [start literal filter](#start-literal-filter)
+with one-bit groups that the program would have had without the run. Use the
+actual program's DFA initialization cost, so smaller tables can still change
+the check and its reservation near the memory limit.
+
+**Costs and exclusions**
+
+- Crossing exact letters or taking punctuation alone displaced inner
+  searches on `(?i:k)ey = value` over CPython and `[Éé]: \d+ ERROR` on
+  logs on r8i and r9g. Trino also uses the inner literal for the former.
+- Two-byte runs lost on Trino `(?i)file` in CPython on r9g and r8i and
+  on Trino and Unicode RE2 `(?i)user` on r9g logs.
+- Three-byte runs led by common letters hurt Trino `(?i)this` and `(?i)self`
+  span counts on r9g and Trino's `elf` in CPython `self` on r8i. Excluding
+  them gives up r9g gains on Trino `(?i)class` and `(?i)response` over
+  English.
+- For the constructed pattern `(?i)qsyou` on English text, `you` stops more
+  often than `q`. RE2, Rust and Java slow on r9g and r8i, and Trino loses even
+  more against its start-byte cursor. This is outside the published workloads.
+- Requiring a fourfold advantage over a folded prefix hurt CPython
+  `(?i)password` and left Trino `(?i)qsyou` slow.
+- A factor of two still lost on `(?i)qsyou`.
+- With 64-byte vectors, discard the selected run if it adds a prefix
+  scan at offset zero. Trino counts lost on English `(?i)Holmes`, `(?i)this` and
+  `(?i)think` and CPython `(?i)class` and `(?i)process` on r8i. This
+  gives up wins on `(?i)works` and `(?i)watson`.
+- Narrower vectors keep the run despite r9g losses on `(?i)this` and
+  `(?i)think`. The width comparison included `this` and `class`,
+  which the rare-initial test now excludes. The 32-byte choice is unmeasured.
 
 #### Folded Run Behind A Start Literal
 
-A pattern such as `\bthe (?i)Sherlock Holmes` begins with a word boundary and a
-transparent start literal, so a find's candidate cursor scanned for `the `,
-which is common in English prose, and verified each occurrence. The far rarer
-folded run ` holme` behind it was never considered, because the folded run walk
-stopped at the word boundary and at the case-sensitive letters of the literal.
+For `\bthe (?i)Sherlock Holmes` the cursor can skip common occurrences
+of `the ` by scanning for ` holme` 12 to 15 bytes in. Behind the Rust-inspired
+[transparent start
+literal](docs/reference/OPTIMIZATION_CATALOG.md#transparent-start-literal),
+extend the folded-run walk past line, text and word assertions without
+consuming bytes and past exact ASCII letters at one byte each. Keep the folded
+run rules above.
+Choose the rarest eligible run, first on ties. Require DFA support for
+the assertions and use the run only when its pair probability
+is below a quarter of the literal's long-window pair probability. Rate
+both under the same distribution, folding only the run. A looser margin
+overvalues `you` in `\bgot(?i)syou` and causes excess verification.
 
-Behind a transparent start literal, the walk now continues past zero-width
-assertions, which take no bytes, and past case-sensitive ASCII letters, each a
-lead of one byte. A run behind a start literal is kept by the same rule as any
-folded run, four or more bytes or three led by a rare letter, because both walks
-share it. When the rarest such run's probe pair is more than four times rarer
-than the pair of bytes the literal's long-window search probes, the cursor
-scans for the run in the literal's place and verifies, leftmost first, each
-start its lead allows that holds the literal, from the byte before that start,
-so the program judges each assertion. A start that does not hold the literal is
-ruled out unverified: verified, a start right after non-ASCII text would quit a
-DFA whose word boundary quits outside ASCII, and the quit would count toward the
-matcher's quit streak. The literal stays configured, so every other route
-decides as before. The factor is the margin a folded pair needs to
-leave a literal's first and last bytes, because the rating is an estimate from
-English frequencies, which misjudges common words: `you`, rated 3.5 times rarer
-than the `g` and `t` of `got` in `\bgot(?i)syou`, made the cursor verify about
-29 times as many starts as the literal's occurrences in English prose.
+For each hit, try the allowed starts once in increasing order. First check
+the literal. Verifying a false start after non-ASCII text could make a
+word-boundary DFA quit and increase the matcher's quit streak. Verify
+anchored with the preceding context intact. Fall back on exhausted work
+or a DFA quit. Other routes keep the literal.
 
-The run stays out of the pattern's program. The first build stored the run in
-the program and made the program's folded SWAR scan a shared static method. On
-r8i that moved the compiled layout of the DFA's scan loop, with the loop counter
-in xmm6 and the loop head shifted by one 32-byte fetch window, so English `that`
-counts took 1.25x to 1.28x main's time on every engine, on rows that never take
-the run. The pattern now keeps the run, which scans with a second program
-configured with the run as its folded prefix. It shares the program's SWAR scan
-instead of a copy, and the pattern's program keeps main's bytecode and layout.
-Measured against a copy of the scan, it tied: rows that take the run ran at
-0.987x to 1.010x the copy's time, r8i `that` counts at 0.992x to 1.009x main's,
-with the same loop layout and the same inlining. The second program retains
-about 990 bytes per run, estimated, against about 100 for the copy, and that
-memory is reserved from the DFA's budget at compile time.
+The pattern reserves a second `Prog` from the forward DFA budget only if the
+DFA minimum still fits. Otherwise the cursor scans for the literal. The second program costs
+more memory than copying the SWAR loop but shares its code. Putting the run in
+the main program and making the scan static slowed unrelated English `that`
+counts in every engine on r8i by changing the compiled layout.
 
-With JDK 25, against main 30011944a in RE2 and Rust, counting the spans of
-`\bthe (?i)Sherlock Holmes` over English takes 0.65x to 0.67x main's time on
-r9g and 0.50x to 0.51x on r8i, and over English with curly quotes 0.34x in
-Rust, where main's literal cursor quit once and left the rest of the text to the
-NFA. RE2's `\ban(?i)swer` takes 0.90x on r9g and 0.87x on r8i, a host where
-that row varies by about 10%. The rows whose run the margin rejects, `\bgot(?i)syou`,
-`\bwent(?i)syou `, and `\bbeat(?i)syour`, tie main at 0.99x to 1.01x.
+In 2.1 development on r8i with JDK 25, RE2 and Rust span counts for
+`\bthe (?i)Sherlock Holmes` over English took 0.50x to 0.51x the time
+of the literal cursor at `30011944a`.
 
 ### Literal Prefix Vector Scan
 
-Case-sensitive multi-byte prefixes that probe their first byte use fused
-candidate masks of two bytes, by default the first and the last, for searches of
-at least 1 KiB, in the platform's preferred Vector API species when the
-application resolves `jdk.incubator.vector` and that species holds 16 to 64
-bytes. A candidate needs both bytes at their offsets, so a common first byte no
-longer restarts the scan at every occurrence: over English prose, `aqj` stopped
-at each of 35,301 `a` bytes in rebar's sherlock text and now stops at 12
-candidates, each an `a` with a `j` two bytes later. Shorter searches, and longer
-ones without the Vector API, keep repeated first-byte scanning for an ASCII
-first byte and use fused SWAR masks for a non-ASCII one. Single-byte prefixes
-and probes moved by byte frequencies keep their own scans.
+For an exact multi-byte prefix with no moved probe, test two bytes at
+once. In `aqj` the second test skips most occurrences of `a`. This adapts
+RE2's AVX2 scan, Muła's SWAR and fused pair search and memchr's packed
+pair, rank table and short-input cutoff.
 
-A prefix that starts with a multibyte UTF-8 character ending before the
-prefix's last byte pairs that character's last byte, not its lead byte, with the
-prefix's last byte, in the vector and SWAR pair scans and in the vector search
-for a literal behind a leading assertion. A lead byte names little more than the
-script, which most letters of a text share: `0xD0` is 30% of the bytes of
-rebar's Russian sherlock text, and `Шерлок Холмс` stopped at 10,385 candidates
-for its 724 matches with the lead byte and stops at 726 with the last byte of
-`Ш`. Each candidate is still compared with the complete prefix from its start,
-so the choice of byte never changes what matches.
+- With [vector support](#candidate-masks-on-sve) and at least 1 KiB use
+  the preferred byte vector. Otherwise scan repeatedly for an ASCII first
+  byte or use a SWAR pair for a non-ASCII first byte. Single bytes and
+  [moved probes](#literal-probe-byte-selection) have separate scans.
+- Start with the ends. If the first bytes have the shape of a multibyte
+  UTF-8 character followed by more bytes, use its last continuation byte
+  as the first probe. The lead often identifies only the script, as for
+  `Шерлок Холмс`. A gap against Rust motivated this rule.
+- For a smallest period from two through half the length, take the first
+  unequal adjacent pair from that first probe onward, following Hyperscan's
+  Noodle. This selects offsets 2 and 3 for `aaabaaab` and 1 and 2 for `éé`.
+  Always taking adjacent bytes increases stops on `Sherlock Holmes` in
+  English subtitles. Period one keeps the default pair.
 
-A periodic prefix, whose smallest period is at most half its length, pairs
-instead the first two adjacent bytes that differ, starting from the byte the
-rule above would pair with the last byte. It does so in the same scans, and so
-also in the inner-literal search and the long-window required-literal check,
-which share the search for a literal behind a leading assertion. The first and
-last bytes of such a prefix are two bytes of its repeating unit at a distance
-the unit gives no meaning, so text can hold them about as often as it holds
-each byte, while the adjacent pair needs them together. `aeaeaeaeae` over rebar's
-`rust-src-tools` haystack, which never holds it, stopped at 13,509 candidates
-with `a` and the last `e` and stops at 181 with `ae`, the pair Hyperscan's
-Noodle scans. Other prefixes keep the far pair, which is often the rarer one:
-`Sherlock Holmes` over rebar's English subtitles stops at 611 candidates with
-`S` and `s` and would stop at 983 with `Sh`. With JDK 25 the adjacent pair took
-rebar's `folly/literal-never-match-frequent` to 0.69x to 0.71x its earlier time
-on r9g and 0.68x to 0.70x on r8i, in RE2 and Rust. The contains search of
-`LiteralSearchKernel` and the vector filter of the scan plan's required-literal
-check still pair the first and last bytes; neither the continuation byte nor
-the adjacent pair has been measured there.
+The same vector pair serves exact literals behind assertions, the inner and
+[window literal](#window-literal-search) searches and the long-window
+required-literal check. The contains scan in `LiteralSearchKernel` and the
+scan plan's vector required-literal filter keep the ends. Check the entire
+prefix at each candidate. When failed checks exhaust the contains comparison
+budget, KMP finishes in linear time.
 
-The prefix literal set, which compared each candidate with every literal past a
-shared prefix byte, was removed: it ran on no report row, and rebar's
-unpublished rust-functions takes about 1.8x as long without it.
+`VectorPrefixScanner` isolates the optional module. Test whole vectors in an
+inner counted loop and verify after leaving it. C2 compiles the test as an
+innermost counted loop. This sped up literal rows on r9g and r8i.
+`TestHotMethodSize` keeps this and the counted folded scans above C2's inline
+limit and caps their size. Inlined copies varied with caller profiles and
+compile order on [Holmes](#minimum-inner-literal-search-window).
 
-Vector linkage is isolated in `VectorPrefixScanner`, so applications can load
-and use the engine without resolving the incubating module. Every surviving
-candidate is compared with the complete prefix until
-failed candidates spend the contains search's comparison budget, after which
-KMP finishes the search.
-Pair byte selection keeps preprocessing bounded and the integrated scanner
-compact.
+In 2.1 development on r8i with JDK 25, the out-of-line counted scan took
+1.13x to 1.16x the time of in-loop verification on Cyrillic sherlock in
+all four regex languages. Dense candidates may force repeated exits.
+RE2 `the-lower` also slowed on r9g and Rust and RE2 `no-match-uncommon`
+on r8i.
 
-Each pass of the vector scan counts the whole vectors left, runs a loop that
-only tests each one for a candidate, and verifies candidates after it breaks, so
-C2 compiles the test loop as an innermost counted loop; on r9g it is unrolled
-four times with one safepoint poll per unrolled block. The earlier scan verified
-inside its vector loop. With JDK 25 the counted loop took 0.50x to 0.60x the
-earlier scan's time for literal rows on r9g, and about 0.8x on r8i and on r9g
-with `-XX:UseSVE=0`; RE2 counting `The` over rebar's sherlock text went from
-1.39x to 0.75x native RE2's time. The larger scan no longer fits C2's 325-byte
-inline limit and runs out of line from Prog; these figures measure the whole
-out-of-line scan, and `TestHotMethodSize` caps its size. The counted loop is
-accepted at 1.13x to 1.16x for Cyrillic sherlock on r8i in all four languages,
-1.03x to 1.05x for RE2's `the-lower` row on r9g, and 1.03x to 1.04x for
-`no-match-uncommon` with the Rust and RE2 front ends on r8i. The likely cause,
-inferred but not measured, is that the dense candidates of Cyrillic text make
-the scan leave and re-enter its test loop at nearly every vector.
-
-Running out of line is also intended: every caller calls the scan's compiled
-method rather than an inlined copy shaped by the caller's profiles and compile
-order, which ran Holmes up to 1.8x apart, as
-[Minimum Inner Literal Search Window](#minimum-inner-literal-search-window)
-records, so `TestHotMethodSize` also keeps the method above the inline limit.
+Regulator omits the prefix literal set that would compare every literal after
+a shared prefix byte. It would need a deferred memory charge and serve no
+report row. Omitting it slows rebar's unpublished `rust-functions`.
 
 ### Literal Probe Byte Selection
 
-Like upstream, a case-sensitive literal prefix scan searches for the literal's
-first byte by default. Probing a rarer byte is an opt-in deviation. The `Re2`,
-`TrinoRegexp`, `JavaRegexp`, and `RustRegexp` compile options take a
-`ByteFrequencies` distribution, which defaults to `ByteFrequencies.uniform()`;
-it gives every byte the same probability and so keeps first-byte scanning. A
-caller can instead choose the `englishText()` or `json()` preset, a
-distribution built from byte counts with `fromCounts`, or one learned from
-sample data with `builder()`. Matching reads only the chosen offsets.
+`Re2`, `TrinoRegexp`, `JavaRegexp` and `RustRegexp` expose
+`Options.setByteFrequencies`. The default
+`ByteFrequencies.uniform()` keeps RE2's first-byte choice for exact
+literals. Following memchr's rank table, choose the rarest later byte,
+earliest on ties, only below a quarter of the first byte's probability.
+Matching reads the selected offset. This applies to multi-byte prefixes
+starting in ASCII and unanchored scan plans led by a multi-byte literal,
+even one starting outside ASCII.
 
-Under a chosen distribution, case-sensitive multi-byte prefixes with an ASCII
-first byte, and multi-byte leading literals in scan plans (Trino, RE2, Java,
-and Rust), scan for one probe byte. A prefix whose probe stays at its first byte
-instead takes the [pair scan](#literal-prefix-vector-scan) on inputs of at least
-1 KiB when the Vector API is available. Every distribution
-follows one rule: the probe is the rarest byte after the first, earliest on
-ties, used only when its estimated probability is less than a quarter of the
-first byte's; otherwise the probe remains offset 0. The factor keeps the first
-byte when the estimate is close, because an estimate is not the searched text.
-Each probe hit is shifted back to its candidate start and confirmed with the
-complete literal. The RE2 prefix scan checks the farther literal end before the
-full comparison. The Trino scan returns the same first whole-literal occurrence
-as the first-byte scan, so candidate attempts, failed work, and the work budget
-are unchanged. Density hand-off never applies to literal-led plans.
+Shift each hit back to the candidate start and confirm the whole literal.
+The prefix scan checks the farther end first. A plan finds the same first
+whole literal as the first-byte scan, so attempts, failed work and the budget
+stay unchanged.
+Literal-led plans skip density hand-off. Moving a probe gives up the
+vector pair even on well-modeled data. A mismatch can cost more per byte
+while preserving linear work. In 2.0 development on r9g, probing `/` for
+`https://` and `http://` ran 6.7-8.5x slower than the first-byte scan
+over access logs.
 
-Probing is opt-in because a distribution that does not match the searched data
-moves probes onto bytes that are common there. A mismatched distribution can
-make literal scans several times slower per byte than the default, because the
-probe byte occurs more often than the first byte; it never changes what matches,
-and the cost stays linear in the input. On inputs of at least 1 KiB with the
-Vector API, a moved probe also gives up the pair scan, so a chosen distribution
-can be slower than the default there even when it matches the data. On r9g,
-probing `/` for `https://` and `http://` ran 6.7-8.5x slower than the first-byte
-scan over access-log text, which carries about twelve slashes and one `h` per
-line.
+**Choosing a distribution.** For mixed or log data, use `fromCounts`
+or sample a few hundred kilobytes of whole lines across the data with
+`builder()`. Counts use
+`(count + 1) / (total + 256)` and can select any byte, including UTF-8
+bytes. Each preset averages smoothed sources with equal weights and rates
+every non-ASCII byte as high as the commonest ASCII byte. A preset can
+therefore move only to ASCII. The
+[generator](tools/byte-frequencies/README.md) pins the sources.
 
-The presets were scored by modeled candidate counts, not timings, over 33
-literals, against the probe each scored corpus's own distribution chooses, on
-corpora the presets were not built from. On English prose (rebar's sherlock,
-OpenSubtitles English, and rebar's leipzig-3200, Project Gutenberg's Mark Twain
-collection), `englishText()` agreed with that probe on 86.9% of rows and made
-no row worse than the first byte. On two GH Archive event hours, `json()`
-agreed on 87.9%, also with no row worse. On each other's format, `englishText()`
-made 6 of 66 JSON rows worse, the worst probing `/` for `GET /` with 82 times
-the first byte's stops, and `json()` made 4 of 99 English rows worse, by at
-most 7.9 times. Over log, access-log, source-code, CSV, Russian, and Chinese
-corpora, `englishText()` made 6.9% of rows worse and `json()` 5.9%. Every
-preset must therefore match the data it searches, and no preset covers mixed
-or log data.
+- `englishText()` uses 100,000 sentences each of Leipzig news (2025),
+  Wikipedia (2016) and web text (2018), CC BY. Cleaning leaves out
+  `# = [ \ ] ^ _ { | }` and almost all `@`, making them look rare.
+- `json()` uses simdjson's Apache-2.0 examples once per document, excluding
+  formatting and escaping variants, `github_events.json` and the random
+  number array. Pooling bytes overweights large files and predicts GH
+  Archive probes less accurately.
 
-A distribution learned from a few hundred kilobytes of whole lines sampled
-across the searched data is the most reliable choice. JMH qualification uses
-`BenchmarkLiteralProbe` with the existing prefix and scan-plan benchmarks.
+Modeled stops can rise with English on JSON, especially `/` for `GET /`,
+and JSON on English. Both can misjudge logs, access logs, source, CSV,
+Russian and Chinese. These comparisons count candidates only.
 
-Each preset is the unweighted mean of the add-one smoothed distributions of its
-sources, with weight one per source. The English sources are three Leipzig
-Corpora Collection corpora of 100,000 sentences (CC BY): news from 2025,
-Wikipedia from 2016, and web text from 2018. Their sentence cleaning leaves out
-`#`, `=`, brackets, braces, `_`, `|`, `\`, `^`, and almost all `@`, so
-`englishText()` rates those bytes very rare. The JSON sources are the example
-documents of simdjson's `jsonexamples` (Apache-2.0), one file per document. Its
-pretty-printed, compact, and escaped copies of a document are left out, so a
-reformatted document does not count twice, and so are `github_events.json` and
-an array of random numbers. A JSON preset that pooled all bytes, so that large
-files dominate, agreed on only 83.3% of GH Archive rows. The presets may probe
-any ASCII byte. Bytes at or above `0x80` are pinned to the most common ASCII
-value, so no preset probes them. Outside scan plans, `RustRegexp`, `Re2`, and
-`JavaRegexp` scans move the probe only for multi-byte, case-sensitive literals
-with an ASCII first byte, so a literal led by encoded text keeps first-byte
-scanning there. Scan plans (Trino, RE2, Java, and Rust) move a plan's leading
-literal, including one led by encoded text, to a rarer ASCII byte.
-`tools/byte-frequencies` pins every source of both preset tables and regenerates
-them exactly; only the derived numbers are committed.
-
-Counts and learned distributions are add-one smoothed:
-`(count + 1) / (total + 256)`. They measure the data they were built from, so
-they may probe any byte after offset 0, including punctuation, digits, and
-bytes at or above `0x80`.
-
-Under every distribution, fused pair strategies, paired candidate scans,
-case-folded literals other than prefixes, required-literal checks, and
-single-byte literals keep their default bytes: the first byte, or, for a pair
-scan of a prefix led by a multibyte UTF-8 character that ends before the
-prefix's last byte, that character's last byte. A periodic literal, whose
-smallest period is at most half its length, pairs instead its first two
-adjacent bytes that differ from that default byte on, offsets 2 and 3 for
-`aaabaaab` and 1 and 2 for `éé`, in the fused pair scans, the search for a
-literal behind a leading assertion, the inner-literal search, and the
-long-window required-literal check, as
-[Literal Prefix Vector Scan](#literal-prefix-vector-scan) describes. This is a
-performance-only deviation.
-
-Case-folded prefixes, and the folded runs that stand in for them, instead pair
-two folded bytes ranked by the caller's distribution, or by `englishText()`
-under the default, which also ranks the runs and decides which three-byte runs
-are rare enough to scan, as
-[Folded Prefix Candidate Scan](#folded-prefix-candidate-scan) describes, so
-their choice is on by default where a case-sensitive probe is opt-in. The
-reason is that a folded prefix's first and last bytes are often among the
-commonest bytes of English text, such as the `s` and space of `sherlock `,
-and a uniform distribution always keeps them. The cost falls on text
-whose bytes are not distributed like English, such as logs, source code, and
-other scripts: there the English choice can probe a pair that is commoner than
-the first and last bytes, so the scan stops at more candidates than it did.
-The factor of four keeps the ends whenever the estimate is close, the choice
-never changes what matches, and the cost stays linear in the input. A caller
-who searches such text can pass a distribution learned from it. Measured cost:
-no material slowdown. Over rebar's Russian and Chinese texts, CPython source,
-and logs, the English pair took 0.94x to 1.08x the time of the first and last
-bytes on r9g and r8i, and no slower row was material. Randomized tests
-compare the RE2 site with scalar literal searches in UTF-8 and Latin-1, and the
-Trino site with Joni, under a distribution learned from a short JSON sample and
-under a supplied distribution that probes punctuation, digits, and UTF-8 bytes;
-the same comparisons under default options cover first-byte scanning, and the
-prefix reference comparisons on Russian and Chinese literals cover the
-continuation byte.
+The option leaves single bytes, exact pair offsets, start filters, required
+bytes, inner literal set filters, class pairs and folded inner literals
+alone. [Folded prefixes and runs](#folded-prefix-candidate-scan)
+use the caller's distribution even for the three-byte admission test and
+substitute English for the `uniform()` singleton only. English can pick a
+more common pair in other scripts, logs and code. The measured differences
+on rebar Russian and Chinese, CPython and logs on r9g and r8i included
+slowdowns but no material loss.
 
 ### Candidate Masks on SVE
 
-Several vector scans build a candidate mask from more than one byte compare.
-Five need every byte to match: the literal prefix scan's pair bytes, the folded
-prefix scan's case-mapped pair bytes, the scan plan's contains search, the two
-three-byte groups of the [start literal filter](#start-literal-filter)'s
-two-literal check, and the two sides of an
-[inner literal class pair](#inner-literal-class-pairs); a later paragraph
-covers scans that stop at any of several bytes. Where C2 compiles vector code
-with SVE and a 16-byte preferred byte vector, as on r9g (Graviton5), each
-loaded vector is XORed with its probe byte, the differences are ORed, and one
-compare with zero gives the mask; the start literal filter first takes the
-unsigned minimum of its two groups' differences, and the class-pair scan the
-unsigned minimum of each side's differences from its up to three bytes.
-Everywhere else these five compare each byte and AND the masks, except that on
-x86 with 64-byte vectors the literal prefix scan of a single literal compares
-its second byte under the first byte's mask, as a later paragraph records, and
-the start literal filter's check of two literals without masks takes the XOR
-form, as that section records. The JVM's `UseSVE` flag is read once, through
-the HotSpot diagnostic MXBean, on aarch64 only; if the flag cannot be read,
-the scans compare and AND.
+Vector scans require `jdk.incubator.vector` in the boot layer and a
+preferred byte vector of 16 to 64 lanes. Fewer lanes alias the nibble
+tables. More exceed the replicated tables and `VectorMask.toLong()`.
+Outside these bounds even fixed 16-byte vector scans use scalar or SWAR
+code.
 
-This is a measured platform difference. SVE compares, and the AND that joins
-their masks, are predicate operations, and on r9g they compete for execution
-pipes with other scalar work, which on JDK 26 and later includes two
-extended-register address adds per vector (JDK-8354282). The XOR form leaves
-one predicate operation per vector. On r9g with JDK 25 it took 0.82x the
-compare-and-AND form's time for `aqj` over rebar's sherlock text, 0.58x for
-`zqj`, 0.45x for `∞|✓` over the Leipzig text, 0.52x for
-`Tom.{10,25}river|river.{10,25}Tom`, and 0.55x to 0.60x for 64 KiB prefix
-probes. On JDK 27 the same rows took 0.65x, 0.56x, 0.45x, 0.51x, and 0.57x to
-0.62x. The class-pair scan, measured later on JDK 25, took 0.84x to 0.85x for
-`sherlock/quotes` and 0.71x to 0.73x for `quotes-bounded` on r9g in all four
-languages.
+On aarch64 with 16 preferred lanes, `VectorSupport` reads HotSpot's
+`UseSVE` once through the diagnostic MXBean. A positive value selects
+one final comparison even for fixed 16-byte vector scans. An unreadable
+flag, NEON and wider SVE keep separate comparisons. Wider SVE is unmeasured.
+The one-compare form
+reduces competition for predicate operations on r9g, including with
+address calculations on JDK 26 and later (JDK-8354282). It follows
+Muła's XOR and OR test and glibc's SVE2 `memchr` unsigned minimum.
 
-NEON has no predicates. With `-XX:UseSVE=0` the XOR form took 1.07x for `aqj`,
-1.12x for `zqj`, and 1.05x for the Tom and river alternation, so NEON hosts keep
-compare and AND. On r8i, AVX-512 compares into mask registers and ANDs them in
-one `kandq`. A second compare masked by the first, the other form the Vector API
-offers, was mixed there: 0.85x for sherlock but 1.09x for 1 KiB `USER` probes.
-So x86 keeps compare and AND in the other scans, written in line in each scan:
-the same compare and AND moved into a helper that C2 inlined took 1.07x for
-`aqj` on r8i with JDK 25.
-
-The literal prefix scan's counted loop, described under
-[Literal Prefix Vector Scan](#literal-prefix-vector-scan), keeps the platform
-choice, except for a single literal on x86 with 64-byte vectors, as the next
-paragraph records.
-With JDK 25 its XOR form took 1.10x to 1.13x the compare-and-AND form's time on
-r9g with `-XX:UseSVE=0` (`aqj`, `zqj`, sherlock, and `no-match-common`) and
-1.06x for Cyrillic sherlock on r8i. On r9g the XOR difference stays a vector
-until the scan compares it with zero. A form that returned the mask from a
-helper had that helper left out of line at one of its two call sites, boxed a
-mask on every search, and took 1.62x for `zqj` on r9g with JDK 25. A vector
-returned from a helper left out of line is boxed the same way, so the scan's
-helper keeps a single call site.
-
-On x86 with 64-byte vectors, as with AVX-512 on r8i, the literal prefix scan of
-a single literal compares its second byte under the mask of the first. C2 emits
-the masked compare as one compare that writes a mask register under the first
-compare's mask, in place of a second compare and a `kandq`. Over the counted
-loop on r8i with JDK 25 it took 0.94x the compare-and-AND form's time for
-English sherlock, 0.82x to 0.83x for `no-match-common`, and 0.81x to 0.82x for
-rsc's `easy0` and `reallyhard0` over 1 MB, and tied for 1 KiB `USER` probes;
-the mixed result above was measured before the counted loop. Forced on r9g's
-SVE, the masked form tested each 16-byte vector with its own predicated compare
-and branch and took 1.54x to 1.76x the XOR form's time for sherlock,
-`no-match-common`, and `easy0`. NEON and AVX2, whose compares take no mask,
-keep the platform choice. The two forms are separate methods, so each compiles
-only its own candidate test.
-
-The masked compare's gate, `VectorSupport.X86_WITH_64_BYTE_VECTORS`, is x86
-with a 64-byte preferred byte vector. It also gates the XOR form of the check of
-two literals without masks under
-[Start Literal Filter](#start-literal-filter). r8i (Granite Rapids) is the only
-x86 host measured under it. Other x86 hosts with 64-byte vectors, such as Ice
-Lake, AMD Zen 4 and 5, and Cascade Lake, take both forms unmeasured; Cascade
-Lake (AWS r5) ran them only in an A/B against main that also held the start
-literal filter's other scan changes, which did not separate them. SVE wider than
-16 bytes, including 512-bit SVE, as on A64FX, and any other architecture with
-64-byte vectors keep the platform choice, since the gate tests for x86.
-
-The folded pair kernels, the counted and dense forms of the folded prefix
-scan, take the XOR form under the
-same key, through one selector for each kernel. Their loaded bytes are ORed with
-`0x20` first at letter probes, and the XOR form then XORs each probe's bytes
-with its lower-case byte. On r9g with JDK 25 it took 0.84x to 0.89x the
-compare-and-AND form's time for case-insensitive sherlock in all four languages,
-0.75x to 0.76x for `twain-insensitive`, 0.71x for Hyperscan's casei English, and
-0.83x to 0.86x for `name-holmes-casei`, and was flat for `the-casei` and
-`alt-sherlock-casei-en`; it ran about the same instructions per operation, at
-higher IPC. r8i keeps compare and AND by construction and was unchanged, 0.996x
-geometric mean over 21 cells. An earlier 1.06x loss for case-insensitive
-sherlock was measured before the folded scan's counted loop. NEON keeps compare
-and AND; the XOR form under `-XX:UseSVE=0` is unmeasured. SVE with other
-preferred widths, such as 32 bytes on Graviton3, is unmeasured and keeps compare
-and AND; the scans with fixed 16-byte vectors follow the same preferred-width
-key.
-
-The two- and three-byte scans of the
-[small candidate-byte vector scan](#small-candidate-byte-vector-scan), and the
-scan plans' byte run stop over one to four bytes, take the same form under the
-same key: each block is XORed with each byte, and the unsigned minimum of the
-differences is compared once with zero, where the other form compares each byte
-and ORs the masks. Callers choose between the two forms, so each compiles on its
-own within C2's inlining limit. On r9g the XOR form took 0.91x to 0.92x the
-compare-and-OR form's time for rebar's `imported/leipzig/huck-saw`, 0.76x for
-`imported/sherlock/name-alt5`, and 0.46x for `BenchmarkTrinoScanPlan`
-`LONG_SET`, on JDK 25 and 27. With `-XX:UseSVE=0` it took 1.05x for `huck-saw`
-and 1.12x for `LONG_SET`, so NEON keeps compare and OR. On r8i it was mixed:
-1.04x to 1.05x for `huck-saw` and 1.06x to 1.09x for `BenchmarkTrinoScanPlan`
-`LONG_RETRY`, but 0.85x to 0.87x for `LONG_SET`, so x86 keeps compare and OR.
-RE2 run stops differ: their one compare also replaces the compare for non-ASCII
-bytes, and that form wins on every platform, as
-[RE2 Scan Plans](#re2-scan-plans) records.
-
-The [start class filter](#start-class-filter)'s pair and triple scans take the
-same key. They need each offset's byte in its range rather than equal to a
-probe: the SVE form raises each offset's distance above its low bound to at
-least the bounds' difference by unsigned maximum, subtracts that difference,
-ORs the offsets, and compares once with zero, where the other form compares
-each offset's distance unsigned and ANDs the masks.
+| Test | On 16-byte SVE | Usual alternative |
+| --- | --- | --- |
+| Exact or folded prefix pair, scan-plan contains | XOR each probe after any case mapping, OR differences and test for zero | AND equality masks |
+| Two start literals | OR each triple's differences, take their unsigned minimum and test for zero | OR two three-way matches |
+| Inner literal class pair | Take each side's unsigned minimum over up to three differences, then OR and test for zero | AND the two membership masks |
+| Two or three candidate bytes in either direction, one to four scan-plan run stops | Test the unsigned minimum of XOR differences for zero | OR equality masks |
+| Start class pair or triple | Raise each unsigned distance from the low bound to at least the range width, subtract the width, OR and test for zero | AND unsigned range tests |
 
 The RE2 [validating run skip](docs/reference/OPTIMIZATION_CATALOG.md#validating-run-skip)
-takes the same key. In the SVE form, unsigned saturating subtraction leaves the
-high bit set in each byte that breaks a rule: a continuation byte where none is
-expected or a missing one where one is, `C0`, `C1`, or `F5`-`FF`, or the stop
-byte. One compare tests the OR of those bytes. The other form compares each rule
-and ORs the masks. The two forms have not been measured against each other.
+adapts Keiser and Lemire's structural UTF-8 check to RE2's lenient
+reading. It uses unsigned saturating subtraction and one sign test of the combined
+violations on 16-byte SVE. It detects missing or unexpected continuation
+bytes, `C0`, `C1`, `F5` through `FF` and the stop byte. Overlong three-
+and four-byte forms, encoded surrogates and out-of-range values with
+permitted leads pass this check. Other platforms OR separate masks.
+This comparison is unmeasured. RE2 byte run stops that
+also stop at non-ASCII take their combined test on every vector platform.
 
-In each scan both forms find the same candidates. The x86 CI builds run the
-compare forms, and the arm64 CI build runs the suite with the XOR forms and
-fails if they are not selected.
+**x86 exceptions.** With 64 preferred lanes, compare the second exact
+prefix probe under the first probe's mask to save a `kandq`. Also use XOR
+for two unmasked start literals to avoid mask spills. Both folded kernels
+keep separate compares here. Only r8i has isolated x86 measurements.
+Ice Lake, Zen 4 and 5 and Cascade Lake take the same choices. The Cascade Lake
+(AWS r5) comparison included other scan changes, so it cannot isolate these
+choices. Other 64-byte architectures including A64FX keep the usual forms.
+
+In 2.1 development on r9g with JDK 25, XOR took 0.82x the compare-and-AND
+form's time for `aqj` on rebar's sherlock. Keep separate kernels so C2
+can compile each test alone. Keep vectors and masks inside the loop or
+in a helper with a single call site to avoid boxing.
+
+- On r9g with `-XX:UseSVE=0`, XOR slowed `aqj`, `zqj`, sherlock,
+  `no-match-common`, `Tom.{10,25}river|river.{10,25}Tom`,
+  `imported/leipzig/huck-saw` and `BenchmarkTrinoScanPlan` `LONG_SET`.
+  Folded XOR on NEON is unmeasured.
+- XOR lost on r8i Cyrillic sherlock, `huck-saw` and `LONG_RETRY`.
+  Keeping compare and OR gives up a `LONG_SET` win there.
+- Masking the second compare slowed sherlock, `no-match-common` and
+  `easy0` on r9g SVE. It hurt r8i 1 KiB `USER` probes only outside the
+  counted loop.
+- Folded XOR slowed case-insensitive sherlock without a counted loop.
+- A mask helper boxed on r9g `zqj`.
+- Even an inlined compare helper slowed r8i `aqj`.
+
+All forms select the same candidates. CI exercises the compare forms on
+x86 and checks selection of the one-compare forms on arm64.
 
 ### Small Candidate-Byte Vector Scan
 
-Forward DFA start-byte candidate sets containing exactly two
-or three bytes use a packed, allocation-free Vector scanner for searches of at
-least 1 KiB when `jdk.incubator.vector` is resolved and the preferred byte
-vector holds 16 to 64 bytes. Other candidate counts, short searches, and JVMs
-without vector scanning retain the branch-free scalar membership-table scanner.
-A start set that gets a [start literal filter](#start-literal-filter) or a
-[start class filter](#start-class-filter) scans with the filter instead.
+A forward DFA can pack two or three possible start bytes into one integer
+and scan for any of them without allocation. This extends RE2's first-byte
+skip and Trino RE2J's start set with memchr's `memchr2` and `memchr3`.
+The DFA still checks candidates in order.
 
-Preferred species wider than 128 bits sample four 16-byte windows before using
-Vector scanning on inputs of at least 4 KiB. Four sampled candidates demote
-only the Vector primitive; the existing candidate-scan route remains active.
-Preferred 128-bit species do not sample because the sample would duplicate most
-of the vector work. Scalar and Vector scanning remain separate call targets so
-the scalar loop carries no Vector eligibility work.
+Use vectors from 1 KiB with [vector support](#candidate-masks-on-sve).
+From 4 KiB on vectors wider than 16 bytes, sample four 16-byte windows
+across the text, following V8 irregexp's use of subject sampling. Four or more
+hits select the separate scalar membership loop. Sampling on 16-byte
+vectors duplicates too much work. [Counts](#once-per-count-start-byte-scan-selection)
+can refine a borderline sample and hold their choice. A separate productivity
+check can abandon candidate scanning altogether.
 
-This is a performance-only deviation. Every candidate is still processed in
-input order by the existing DFA, and randomized tests compare the scanner with
-the scalar first-position result.
+[Literal](#start-literal-filter) and [class](#start-class-filter) filters
+take precedence. Larger sets of up to 64 bytes can use vector range tests
+or Hyperscan-style nibble tables for mixed sets with at most eight distinct
+high nibbles. Short or unsupported byte-set searches use the scalar table.
 
 ### Start Literal Filter
 
-When a forward DFA's start bytes are common in text, such as the few lead bytes
-shared by many Cyrillic or Chinese characters or the cases of an English letter,
-scanning for them stops often. If every match begins with one of at most eight
-literals of at least three bytes, read twelve bytes deep with case pairs that
-differ in one bit kept as one literal and a position's bytes kept together when
-they vary in at most three bit positions, such as the `a` and `b` of `[ab]`, the
-DFA instead checks three byte positions of those literals together. The DFA
-picks the three positions with the lowest estimated acceptance, from English
-ASCII frequencies and fixed estimates for UTF-8 lead and continuation bytes.
-Positions past the first bytes let it skip letters that many words begin with:
-the case-insensitive Sherlock names take their first, fourth, and eighth bytes,
-which stop 0.73x as often as the first, second, and fourth on
-`sherlock-casei-en`'s text. The deeper reach also lets the filter test the rare
-final byte of short fixed-width patterns, such as the `[.,]` of `[а-я]{3}[.,]`,
-which then keep the engine under the [fixed-width
-yield rule](#fixed-width-rare-class-candidates). Literals that stay distinct
-past the sixth byte can need more groups than a filter holds, which merge within
-the first six bytes, so a filter from the first six bytes is also built. It is
-taken when its estimate is lower or when the deeper one cannot be built, as when
-the program branches past the walk's path limit or reaches an assertion inside
-the twelve bytes. The filter is used only when it is estimated to stop at least
-four times less often than the start bytes. Vector code checks a vector of
-positions at a time on searches of at least 1 KiB, comparing the bytes of up to
-two literal groups directly and, for more, looking up one bit per group from the
-low and high nibbles of each of the three bytes; shorter searches use the same
-check one position at a time, except for the rare start sets below.
+A common first byte can stop the DFA at almost every word. Check three
+positions together instead. The case-insensitive Sherlock names can use
+the first, fourth and eighth bytes. In `[а-я]{3}[.,]` the final punctuation
+can be the most selective position. The filter only rules out starts.
+The DFA or literal matcher decides each surviving candidate.
 
-Literals merge only by the one-bit rule, so they merge into the same groups at
-every width, and wider groups only add positions to choose from. A trial that
-tested a position's narrowness by three bits but kept the one-bit check on the
-merged position left literals that share a wider set, such as the space and tab
-of `[ \t]`, apart: they overflowed the filter's groups, and `(?i)да[ \t]+дом`
-stopped 19,992 times on 70,756 bytes of Russian text where it stops 196 times.
-The literal-alternation matcher and the inner literal search build their filters
-with groups of one bit, as they were measured.
+This adapts Hyperscan's Teddy via aho-corasick and the Rust regex crate's
+three-byte rule. The mask merge follows V8 irregexp, the combined probes
+Muła and memchr, and the ranking memchr and .NET 7's fixed-distance sets.
+The [catalog](docs/reference/OPTIMIZATION_CATALOG.md#start-literal-filter)
+credits the individual kernels.
 
-Where a [start class filter](#start-class-filter) is admitted, the filter is
-built from groups of one bit, and the class filter is taken when they give
-none. A filter that only wider groups give would check three offsets of the
-same small classes: `[ab]*a[ab]{12}c` took 1.20-1.40x its class filter's time
-on the wider groups' filter, in every language on r9g and r8i, though the two
-stop about equally often on its text. Where groups of one bit give a filter,
-wider groups' filters were not measured against the class filter, so the
-one-bit filter is kept. `[a-g]{3}[0-9]+`, whose three ranges together are too
-common for a class filter, takes the wider groups' filter and counts in
-0.28-0.42x the start scan's time on r9g and r8i.
+**Choosing the positions.** Require vector support and at most 16 start
+bytes for a non-nullable forward DFA. Walk up to twelve bytes along at
+most 128 paths. Retry at six if an assertion or path limit stops the walk.
+Also consider the first six positions of a successful walk. Use that
+shorter filter if the deeper one fails or has higher estimated density.
 
-The nibble lookup loads one vector per step at each of the three positions and
-looks up each position's bits from its own load. It replaced the sliding scan,
-which loaded only the third position, as the Rust crate's Teddy does, and
-shifted the first two positions' bits into place from the previous step's: in
-r9g's and r8i's assembly each shift was a lane permute and a blend (`tbl` and
-`sel`, `vpermb` and `vpblendmb`), four of about 23 instructions per vector. The
-lookup's index wrap, over tables that repeat their 16 entries across 64 bytes,
-keeps each byte's low nibble, so no AND of `0x0F` precedes a lookup. The scan
-calls no helper: a helper that C2 leaves out of line boxes its vectors. With
-JDK 25 the three-load form took 0.97x to 1.01x the sliding scan's time on r9g
-for `curated/02-literal-alternate` `sherlock-casei-en` and `sherlock-casei-ru`,
-`imported/leipzig/tom-sawyer-huckle-fin-insensitive`, and Hyperscan's
-`literal-casei-english`. On r8i it took 0.94x to 1.00x for three of them but
-1.078x for `tom-sawyer-huckle-fin-insensitive`. NEON, AVX2, and SVE wider than
-16 bytes run the three-load form unmeasured. AVX2 hosts run it as r8i does, with
-the 16-bit shift below and half the lanes, so r8i's 1.078x is the nearest
-evidence for them; their own cost was not measured.
+1. Merge paths into at most 32 groups. At each position both paths must
+   be narrow under the one-bit test or both wide. A narrow union must
+   still vary in at most one bit. Thus case pairs stay together.
+2. Choose three positions narrow in every group. Normally each position
+   can vary in up to three bits, including the shared mask across groups.
+   The one-bit variant allows one per group and two in the shared mask.
+   Ignore positions past a possible match end.
+3. Allow at most eight distinct masked triples. Minimize the sum of their
+   estimated probabilities, multiplying independent positions. Use English
+   ASCII frequencies regardless of caller options, 1/4 per UTF-8 lead
+   and 1/64 per continuation. Require at most a quarter of the start
+   set's English probability.
 
-On x86 with 64-byte vectors and AVX-512 VBMI, as on r8i (Granite Rapids), the
-scan takes the shape of Hyperscan's AVX-512 VBMI Teddy: each step loads one
-vector at the first position, looks up all three positions' bits from it, and
-moves the second and third positions' bits down by their distance from the first
-with one `vpermb` each. Lanes whose third byte lies past the vector are left out
-of the compare, so each step advances 64 bytes less the distance from the first
-position to the third, a distance of at most eleven bytes. It trades the two extra
-loads and two of the three nibble shifts for the two permutes. With JDK 25 on
-r8i it took 0.89x to 0.90x the sliding scan's time for `sherlock-casei-ru`,
-0.95x for `tom-sawyer-huckle-fin-insensitive`, where the three-load form took
-1.078x, 0.96x to 0.97x for `sherlock-casei-en`, and 0.99x to 1.00x for
-`literal-casei-english`.
+When a [start class filter](#start-class-filter) also qualifies, retry the
+literal filter with one-bit groups. Keep it if it still qualifies. If it
+fails, take the [class filter](#start-class-filter). Only the one-bit literal
+filter can make the [fixed-width matcher](#fixed-width-rare-class-candidates)
+yield on these grounds. Inner literal sets and literal alternations use
+one-bit groups too.
 
-Without VBMI, C2 emulates each 64-lane byte permute in several instructions. On
-Cascade Lake (AWS r5, Xeon 8259CL, AVX-512BW without VBMI, 64-byte vectors) with
-JDK 25, the one-load form took 1.05x to 1.13x main's time for Trino
-`trino-operations/extract-delimiter` on three of four hosts and 1.01x to 1.06x
-for Rust `sherlock/name-alt2`, where the three-load form took 0.99x to 1.03x,
-and the three-load form beat it on the three case-insensitive literal rows
-measured there: 0.69x of main's time against 0.82x for `sherlock-casei-ru`,
-0.76x against 0.99x for `tom-sawyer-huckle-fin-insensitive`, and 0.80x against
-0.99x for `sherlock-casei-en`. So x86 without VBMI keeps a load at each
-position. HotSpot has no flag for VBMI, so on Linux x86 with 64-byte vectors the
-gate reads the first `flags` line of `/proc/cpuinfo` once and looks for the
-whole token `avx512vbmi`, the kernel's spelling, with no underscore; on any
-other OS, or when the file cannot be read or has no flags line, the scan keeps
-a load at each position. The r8i host (Xeon 6975P-C) lists `avx512vbmi` and
-`avx512_vbmi2`, VBMI and its VBMI2 lookalike. Unmeasured in the one-load form
-are x86 on other OSes, AVX2-only x86, NEON-only aarch64, 256-bit SVE, and SVE
-wider than that, 512-bit SVE's 64-byte vectors included. Ice Lake and AMD Zen 4
-and 5 have VBMI and take the one-load form unmeasured.
+- Merging with a wider narrowness test split `[ \t]` across paths,
+  overflowing the groups for `(?i)да[ \t]+дом` on Russian text.
+- Wider groups lost to the class filter on `[ab]*a[ab]{12}c` in all four
+  languages on r9g and r8i. Where one-bit groups suffice, wider groups
+  against the class filter are unmeasured.
 
-The r9g and r8i figures above for the three-load form and the VBMI one-load
-form come from A/B rounds against the sliding scan on r9g and r8i hosts with
-JDK 25. The Cascade Lake figures come from A/B rounds against main on four r5
-hosts, of the scan changes this section and the prefix scan sections record,
-once with each nibble form. The figures below are for the sliding scan and come
-from two A/B rounds against the three-load nibble
-scan of #135, on two r9g and two r8i hosts with JDK 25. That scan shifted bytes
-on x86, where the present three-load scan shifts 16-bit lanes. A form whose
-first step called helpers allocated 36 to 2,136 KB per operation on r8i, such as
-1,673 KB for `curated/02-literal-alternate` `sherlock-casei-ru` and 2,136 KB for
-`imported/leipzig/tom-sawyer-huckle-fin-insensitive`. With the first step
-written out the scan allocates nothing, and it took 0.84x to 0.96x that form's
-time on the nibble-scanned rows on r8i in RE2, Java, Rust, and Trino (1.00x for
-Trino's `imported/sherlock/name-alt3-casei`), including 0.89x to 0.94x for
-`sherlock-casei-ru`, which the helper form had lost, and within 2% on r9g.
-Against #135's three-load scan, the sliding scan took 0.55x to 0.59x the time
-on r8i for `sherlock-en`, 0.44x to 0.47x for `sherlock-zh`, 0.44x to 0.45x for
-`imported/leipzig/tom-sawyer-huckle-finn`, and 0.54x for Trino's
-`imported/sherlock/name-alt3`, where the helper form took 0.62x, 0.53x, 0.52x,
-and 0.63x. On r9g it took 0.95x to 0.98x on the nibble-scanned rows. With NEON
-(`-XX:UseSVE=0`) it took up to 1.07x in Rust, 1.03x to 1.06x for
-`tom-sawyer-huckle-finn` and 1.02x to 1.07x for `sherlock-casei-ru` over the two
-rounds, and was within 2% in Trino. These NEON figures stand for aarch64 hosts
-without SVE, such as Graviton 2; r9g runs the scan with SVE enabled.
+**Rare starts.** Below 5% estimated start probability, keep the byte scan
+unless a class filter qualifies or one of these exceptions applies.
 
-On x86 the high nibbles come from a 16-bit lane shift.
-x86 has no byte lane shift, so C2 widens, shifts, and narrows a byte shift, six
-more uops per shift in r8i's assembly. Measured with an AND of `0x0F` after the
-shift, which the present scan leaves out, the 16-bit form took 0.59x the byte
-shift's time on r8i for `tom-sawyer-huckle-finn`, 0.58x to 0.61x for
-`sherlock-zh`, 0.66x to 0.68x for `sherlock-en`, 0.75x for `sherlock-ru`, 0.87x
-for `sherlock-casei-ru`, 0.90x for `sherlock-casei-en`, and 0.67x to 0.69x for
-Trino's `imported/sherlock/name-alt3`. Other platforms keep the byte shift.
-aarch64 shifts bytes in one instruction, and there the 16-bit form, measured
-with the same AND, took 1.09x to 1.16x for `tom-sawyer-huckle-finn` and
-`sherlock-en` on r9g. Platforms other than x86 and aarch64 were not measured.
+- A mixed set of more than three bytes, as in `imported/sherlock/name-alt3`,
+  can take the filter. Three positions can cost about as much as one
+  nibble lookup and stop less often. Much rarer mixed sets are unmeasured.
+- Other rare sets need 64-byte vectors and at most two distinct masked
+  triples. The two scanner slots hold one triple each, duplicating the first
+  if there is only one. If a wider mask produces more groups, retry with
+  one-bit groups and apply the same density limit.
 
-The filter is built only when the Vector API is available, and only for start
-sets of at most 16 bytes. Sets less than 5% probable in English text keep their
-single-byte scanners, though a [start class filter](#start-class-filter) may
-replace them, with two exceptions. The exceptions take the filter only on vector
-searches of at least 1 KiB; shorter searches stop on the start bytes through the
-byte table rather than check three bytes at every position.
+Both exceptions use the byte table below 1 KiB. Other literal filters
+check three positions scalarly there. From 1 KiB use vectors, finishing
+the tail scalarly. Long searches sample the filter's own stops and can
+abandon a dense scan.
 
-A rare set of more than three bytes that is not one range would take the mixed
-nibble-table scan. The filter's three-position scan costs about as much per
-vector and stops far less often, so such a set takes the filter: for
-`imported/sherlock/name-alt3` (`Sherlock|Holmes|Watson|Irene|Adler|John|Baker`),
-whose start bytes are about 1.2% of English text, it took 0.26x to 0.31x the
-mixed scan's time on r8i and 0.45x to 0.53x on r9g in RE2, Java, and Rust. Much
-rarer mixed sets were not measured.
+On r9g the rare two-slot filter slowed `name-alt2` and `name-alt4` with
+SVE and NEON, except Trino `name-alt2` on NEON. Keeping the byte scan
+forgoes a win on `imported/leipzig/huck-saw` with both. The 32-byte
+choice is unmeasured.
 
-Rare small sets and ranges keep their single-byte scanners, which cost less per
-vector, unless a start class filter replaces them, except with 64-byte vectors,
-as with AVX-512, where a set whose filter holds two literals takes it. In the
-same A/Bs, on r8i, that took 0.56x to 0.60x the time for
-`imported/leipzig/huck-saw` (`Huck[a-zA-Z]+|Saw[a-zA-Z]+`), 0.85x
-to 0.96x for `name-alt2` (1.00x in Trino), and 0.87x to 0.94x for `name-alt4`.
-On r9g's 16-byte vectors, with the SVE XOR two-literal scan, taking the filter
-took 0.84x to 0.91x the time for `huck-saw` but 1.17x to 1.19x for `name-alt2`
-and 1.19x for `name-alt4` in all four languages. With NEON (`-XX:UseSVE=0`) it
-took 0.89x to 0.91x for `huck-saw` but 1.22x for `name-alt2` (1.00x in Trino)
-and `name-alt4`. An earlier measurement of the same gate change on r9g, with the
-XOR arithmetic written inline in the loop rather than in helpers, likewise took
-0.72x for `huck-saw` but 1.03x for `name-alt4`. So 16-byte vectors keep their
-scanners. 32-byte vectors, as with AVX2 or 256-bit SVE, were not measured and
-keep theirs too. A rare small set or range whose filter would hold more
-literals, and so need the nibble lookup, keeps its scanner on every platform.
-With 64-byte vectors, where groups of more than one bit would choose positions
-that split such a set's literals into more than two groups, the set retries
-groups of one bit and takes their filter only if it still holds two literals and
-stops at least four times less often than the start bytes.
+**Two slots.** Compare the triples directly, ORing in each position's
+mask. With no masks, test the first start scalarly before broadcasting
+six values. Dense `imported/leipzig/tom-river` often stops immediately.
+Use [XOR](#candidate-masks-on-sve) on 16-byte SVE and, for unmasked
+triples only, on x86 with 64-byte vectors. The latter avoids spilling
+one of the AVX-512 masks.
 
-A two-literal filter without masks, whose literals have zero masks at the three
-chosen positions, as for `Tom.{10,25}river|river.{10,25}Tom`, compares the
-loaded bytes without ORing a mask into each. Its check takes the XOR form
-described under [Candidate Masks on SVE](#candidate-masks-on-sve) where the
-filter with masks does, on SVE with 16-byte vectors, and also on x86 with
-64-byte vectors, as with AVX-512: comparing the six bytes into mask registers
-and joining them with four `kandq` and a `korq` kept more masks live than r8i's
-seven mask registers hold, and in r8i's assembly one spilled and was reloaded
-every step. NEON, AVX2, and SVE wider than 16 bytes keep compare-and-AND, as the
-filter with masks does; none was measured in the XOR form. The x86 gate is the
-masked pair compare's, whose hosts that section lists.
+- On r8i XOR gained on `tom-river` but lost on `synthetic/window-guard-trip`
+  in a comparison that may include other changes.
+- Omitting the first check exposed a slow DFA register allocation on
+  Rust `synthetic/window-dense-fail` on r8i.
+- Moving the check into the scan on NEON grew the compiled code past C2's
+  limit for inlining an already compiled method. Unmasked XOR on NEON, AVX2
+  and wider SVE is unmeasured.
 
-The x86 evidence for the XOR form is mixed. Older r8i runs, of earlier forms of
-both checks and before the scalar start check below, took 0.948x main's time
-for `imported/leipzig/tom-river` in the XOR form against 0.958x with compare and
-AND, but 0.927x against 0.892x for `synthetic/window-guard-trip`, where compare
-and AND was faster; those runs may differ in more than the check. In an A/B
-against main with every scan change this record describes for the prefix scan
-and the start literal filter in place, r8i ran `tom-river` at 0.978x main's
-time, `window-guard-trip` at 0.941x, and `synthetic/window-dense-fail` at
-0.993x.
+**More groups.** Look up one bit per group from each byte's low and high
+nibbles and intersect all six results. Repeating 16 entries over 64 bytes
+lets the index wrap without an explicit mask. As in aho-corasick's Teddy
+and Hyperscan's shufti, shift 16-bit lanes on x86 to avoid widening and
+narrowing byte shifts. Other platforms shift bytes directly.
 
-The folded pair kernels' XOR form, under that section, is a different kernel
-and keeps its own gate. It searches for one folded literal through two probes,
-ORs `0x20` into the loaded bytes at letter probes, XORs each probe with its
-lower-case byte, ORs the two differences, and compares with zero, with every
-vector kept in the kernel. This check takes three positions of two exact
-literals, ORs each literal's three differences, joins the literals by an
-unsigned minimum, and compares with zero, through the helper the filter with
-masks already uses. The folded kernels take the XOR form only under
-`VectorSupport.SVE_128`; r8i ran them in the compare-and-AND form only.
+Normally load one vector per position. On Linux x86 with 64-byte vectors
+and AVX-512 VBMI, follow Hyperscan's VBMI Teddy. Load once at the first
+position and align the other two results with one `vpermb` each. Exclude
+lanes missing the third byte and advance by 64 minus the first-to-third
+distance, at most eleven bytes of overlap. HotSpot exposes no VBMI flag.
+Read the first `flags` line of `/proc/cpuinfo` once. Require the whole
+token `avx512vbmi`. VBMI2 alone, missing flags, read failure and other
+operating systems keep three loads.
 
-Before either form, the dispatch checks the start with the filter's scalar
-compare and returns it when it is accepted, so a scan that would stop at once
-skips broadcasting the six probes. In `imported/leipzig/tom-river`, over dense
-Tom and river matches, 4,836 of the row's 4,924 scans stopped at their start, so
-the vector setup bought no skipping; longer scans keep the vector loop. Without
-the check, with the start literal filter's other scan changes in place, Rust
-`synthetic/window-dense-fail` ran 6 of 8 forks in a slow mode on r8i and took
-1.074x main's time. In every build of the scan stack profiled, 74% to 89% of
-its cycles sat in the DFA transition loop inlined into the forward DFA's
-scan-acceleration search, not in the vector scanner, and C2's register
-allocation of that loop split forks into a fast and a slow mode: stack spills
-were 22% of the slow fork's 40 hottest instructions, against 16% for main. With
-the check all 8 forks ran fast, at 0.98x main's time, and on both platforms
-`tom-river` and `window-guard-trip` stayed at 0.98x or less: `tom-river` at
-0.98x on r8i and 0.90x on r9g, and `window-guard-trip` at 0.98x and 0.87x. The
-check sits in the dispatch rather than in the scans because on
-NEON a scan grown by it was compiled past the size at which C2 inlines an
-already compiled method.
+- Sliding bits from the preceding step needs permutes and blends. It
+  slowed Rust `tom-sawyer-huckle-finn` and `sherlock-casei-ru` on r9g NEON.
+- Out-of-line helpers boxed vectors on r8i `sherlock-casei-ru` and
+  `imported/leipzig/tom-sawyer-huckle-fin-insensitive`.
+- With a low-nibble mask, 16-bit shifts slowed `tom-sawyer-huckle-finn`
+  and `sherlock-en` on r9g. Shifts outside x86 and aarch64 are unmeasured.
+- Three loads lost to sliding on r8i `tom-sawyer-huckle-fin-insensitive`.
+  On r9g the comparison ranged from small gains to a small loss across
+  that row, `sherlock-casei-en`, `sherlock-casei-ru` and Hyperscan's
+  `literal-casei-english`. NEON, AVX2 and wider SVE lack measurements
+  of this three-load form.
+- On r5 Cascade Lake, one load with emulated permutes lost on Trino
+  `trino-operations/extract-delimiter` on three of four hosts. It also lost on
+  Rust `sherlock/name-alt2`. Three loads also beat one on `sherlock-casei-ru`,
+  `tom-sawyer-huckle-fin-insensitive` and `sherlock-casei-en`. These
+  comparisons include other scan changes. Ice Lake and Zen 4 and 5 take the
+  VBMI path without isolated measurements.
 
-The filter uses English frequencies even when the pattern was compiled with
-other byte frequencies. Fixed estimates are enough for the common sets, which
-need only to stop often; the rare exceptions rest on the scanner comparisons
-measured above rather than on the estimate. On long inputs the start-scan
-productivity check still samples the filter's own stops and falls back when
-they are dense.
+**Literal alternations.** For capture-free leftmost-first matching, the
+[alternation matcher](#boolean-partial-match-specializations) follows
+Perl's and Rust's ordered tries and Hyperscan's masked caseless compare.
+Build the filter from the literals with positions past each end accepting
+every byte. Keep the filter only with vector support and an estimated
+density of at most 1/64.
+With at least 64 bytes left the filter can skip to a candidate. Compare the
+literals starting with the candidate's byte in pattern order, preserving the
+trie's choice. This retains a 256-entry table and may compare a shared prefix
+repeatedly across up to 64 literals. The measured rows had at most two per
+leading byte. Short searches read the root table directly.
 
-The literal-alternation matcher builds the same filter from its own literals,
-reading each literal's bytes and treating positions past its end as accepting
-every byte, so they are never chosen. It keeps the filter only when the Vector
-API is available and the estimated density is at most 1/64. Searches with at
-least 64 bytes left skip to the filter's next candidate and there compare, in
-pattern order, the literals that begin with its byte, which picks the
-alternative the trie walk would; shorter searches, such as short everyday
-values, keep reading every byte through the trie's root table. Walking the
-trie at each stop was 34-38% of the time of the Sherlock-style literal
-alternation counts, which the direct compare runs at 0.82 of before on Intel
-and 0.77 on Graviton. The compare at a stop is linear in the literals that
-begin with the stop's byte, at most 64, where the trie walked a shared prefix
-once; the measured rows have at most two literals per leading byte. The matcher
-retains its literals for the compare, grouped in a 256-entry table by leading
-byte.
+Folded ASCII alternatives require the filter and have no trie. Set the
+case bit at each folded letter and index both leading cases. Even the
+root loop compares literals, so cap their total length per leading byte
+at 64 bytes to bound near misses. Accept only ASCII spellings and exact
+two-case classes such as Trino `[Tt]om|[Ss]awyer`. Cyrillic folds and
+larger classes, including Unicode `s` and `k` in RE2 and Rust and `s`,
+`k` and `i` in Java `(?iu)`, cannot use this folded matcher alone.
 
-An alternation of ASCII literals that fold case, such as rebar's
-case-insensitive Sherlock and Tom Sawyer names in Rust's bytes mode, compares
-the same way, each literal with a mask per byte that sets a folded letter's case
-bit. Each literal is listed under its first byte, in both cases when that byte
-is a folded letter, and the filter's paths hold both cases. Such a matcher
-keeps no trie, so it is built only with a filter of at most 1/64 estimated
-density; its root table and a dense stretch compare at every position whose
-byte begins a literal. For the same reason the literals listed under one
-leading byte may total at most 64 bytes, the longest literal the trie takes,
-which caps byte compares at 64 per position; many long literals that share a
-first letter, which could cost hundreds of compares per byte on near-miss text,
-keep the general engine. It takes only ASCII literals and classes of exactly
-the two cases of an ASCII letter, so non-ASCII literals, such as Cyrillic
-names, keep the general engine. Where a language gives a letter a third case,
-as RE2 in UTF-8 mode and Rust with Unicode do for s and k (the long s and the
-Kelvin sign) and Java's `(?iu)` does for s, k, and i, the parser leaves a
-larger class and the pattern keeps the general engine. In Rust's bytes mode,
-the matcher stops where the DFA's filter stopped, 793 times on
-`sherlock-casei-en` and 12,047 on `tom-sawyer-huckle-fin-insensitive`, and
-compares there instead of walking the DFA from each. Combined with the
-twelve-byte start literal filter, it takes the `sherlock-casei-en` count to
-0.43x / 0.31x of main's time on r9g / r8i.
+Choose separate exact and folded classes at compile time and dispatch
+directly. Sharing the loops slowed exact `ERROR|WARN|FATAL` finds on short
+log rows in Trino and RE2 on r8i. A small loss remained with separate
+loops. In 2.1 development on r9g the split made RE2 and Rust
+`casei-en-find-64k` 8-10% slower than shared loops. C2 reloads the input array
+at each sampled position in the folded search. The 16 KiB find skips sampling
+and showed no such RE2 loss.
 
-A Trino pattern that spells a letter as a class of its two cases, such as
-`[Tt]om|[Ss]awyer`, takes the matcher. Trino's `(?i)` folds case fully, so its
-literals also match characters outside ASCII: the other members of each
-letter's fold class, such as the long s and the Kelvin sign, and the characters
-whose multi-character fold begins with one of its folded letters, such as `ß`
-for `ss`. In rebar's `name-alt3-casei`, those paths pushed the DFA's start
-literal filter past its eight groups, so Trino ran the DFA byte by byte, at
-9.7x / 12.1x the Rust row's time on r9g / r8i. Such a pattern keeps its
-compiled engine and also builds the matcher from its ASCII spellings, with
-those characters, read from the Trino tables, as escapes. The escapes are a
-conservative set: a multi-character fold counts whether or not the literal
-holds the rest of it, so `(?i)foo|bar` escapes the ligature ff. A scan for the
-escapes' leading bytes, comparing the escapes at each stop, decides where the
-matcher answers and where the engine does. On an input without escapes a match
-that used a character outside ASCII would hold that escape, so only the ASCII
-spellings can match, as in Rust's bytes mode. An escape split by malformed
-bytes is not one the program matches either, and a stop that begins no escape
-resumes the scan at the next byte. Operations that read every match, count,
-extract all, split, and replace, scan the whole input first and run the matcher
-when it holds no escape and the engine otherwise. Operations that need only the
-first matches scan less. Every character of a match before its first escape is
-one ASCII byte that spells one literal character. For a folded match starting
-at byte `s`, extract, position, and a matcher's find check escape starts in
-`[searchStart, min(source.length(), s + L))`, where `L` is the longest folded
-literal's byte length. Any earlier full-fold match would contain an escape
-beginning in this window. Position takes `s` from the last occurrence it needs,
-and where the matcher finds too few, the check covers the rest of the input.
-Contains scans only on a miss, since every match of the matcher is the
-pattern's. A matcher checks its window find by find, each find the part no
-earlier one read, and once an escape shows, the engine finds the rest of the
-input from the previous match end. An escape that begins in a window counts
-even where it ends past it, so the windows join without gaps, and an answer
-whose window holds an escape comes from the engine, so one answer never mixes
-the two. On a long input with an early match, a first-match operation scans a
-few bytes past it instead of the whole input. An input that holds an escape
-where an operation scans pays the scan and then the earlier route. Where the
-engine's own first-match DFA searches for a start literal filter, as for
-`sherlock-casei-en`, it already reads the input once at vector speed, and the
-escape scan was a second full pass: that pattern's count took 1.375x / 1.430x
-the engine's time on r9g / r8i. There an input under 1 KiB, below which that
-filter scans scalar, takes one check for bytes outside ASCII instead: every
-escape is outside ASCII, so an all-ASCII input runs on the matcher with no
-escape scan, and any other on the engine, for every operation. On a longer
-input, operations that read every match run on the engine, and first-match
-operations keep the window checks. The matcher and escapes take their memory
-from the engine's forward DFA, so the pattern stays within its budget; where
-they do not fit, the pattern keeps the earlier route. Their charge can leave
-the first-match DFA too little memory to initialize; that DFA then runs no
-start literal filter, and the pattern keeps the escape scans.
+- Code alignment did not recover the shared loop's Trino loss on r8i.
+- Wrapping the sample or choosing the initial route early left the reloads.
 
-Folded literals have a matcher class of their own, chosen when the pattern
-compiles, so an alternation of exact literals runs search methods whose
-bytecode matches what it was before folded literals, apart from constant-pool
-indices and the shorter constant loads they allow. Each search tests the
-matcher's class and calls that class's own search, so no call is virtual.
-Sharing the search loops instead put a branch to the folded literal compares at
-the root-table method's entry, before its loop, which grew the method from 184
-to 203 bytecode bytes. On r8i, exact `ERROR|WARN|FATAL` finds on short log rows
-then measured 1.052 / 1.034 of main's time in Trino / RE2, and 0.961 in Java;
-r9g was flat. Trino and RE2 retired the same instructions and branches at lower
-IPC, 4.41 against 4.66 in Trino, while the decoded-uop cache delivered 99.9% of
-uops and 64-byte code and loop alignment left Trino at 1.050, which points at
-C2's scheduling of the reshaped inlined loop rather than added work, alignment,
-or the front end. With the separate class those finds measured 1.016 / 1.022,
-and Java 0.984.
+**Dense stretches.** With at least 64 KiB left, sample 64 positions.
+Eight or more hits select the root table for the next 64 KiB. Otherwise use
+the filter. Resample at the next interval unless the filter stopped less than
+once per 16 bytes.
+Repeated cold samples cost time on Tom Sawyer and Huckleberry Finn.
+Counts, Trino matcher finds and Trino position, extract-all, split and
+replace carry that choice between matches. Keep stop counts local to the
+call or cursor because the compiled matcher is shared. Reset a Trino
+matcher's cursor with the matcher.
 
-The split gives back part of a gain on r9g, where a find with at least 64 KiB
-left first samples 64 positions of the filter route, as the next paragraph
-describes. In the folded class's compiled search, C2 keeps the haystack array
-on the stack and reloads it for each of the sample's three filter-byte loads,
-about 5 more instructions per sampled position. Instructions per find rose
-7-11% at the same IPC, with the same methods inlined, so a find in 64 KiB of
-English text, `casei-en-find-64k`, measured 0.311 / 0.313 of main's time in
-RE2 / Rust, against 0.287 / 0.285 with shared loops: 8-10% slower, though still
-about 3.2x faster than main. The same find in 16 KiB, which never samples,
-measured the same in RE2 with either form. The reloads are C2's register
-choice: neither wrapping the sample in a method that C2 inlines back nor
-choosing its first route before the loop changed them. The split stays, since
-it recovers the r8i exact finds and the exact class runs main's bytecode.
+- A dense first sample sends RE2, Java and Rust boolean find and count
+  to the general engine with the matcher's charge still deducted. Rust
+  root checks lost to the DFA on `ERxO` near misses for `ERROR|WARN|FATAL`.
+  A later hand-off would repeat work. Trino's standalone alternation
+  matcher has no general engine and keeps the root table.
+- RE2, Java and Rust matcher finds use the program from 64 bytes and the
+  root table below it. Keeping the alternation loop for 1 KiB
+  `ERROR|WARN|FATAL` finds slowed r9g and r8i. The DFA candidate cursor
+  created for long finds is separate from the alternation matcher's route
+  cursor.
 
-A search with at least 64 KiB left first samples the filter's stops with the
-DFA's start-scan productivity check. When they are dense, as on a log of near
-misses such as `ERxO` under `ERROR|WARN|FATAL`, which the filter passes and the
-literal compare rejects, the search reads the root table for the next 64 KiB
-and then samples again; otherwise it keeps the filter for those 64 KiB. A
-filter route whose stops stayed below one per 16 bytes, half the density the
-sample calls dense, keeps the filter for the next 64 KiB without sampling
-again: each sample reads windows spread over the rest of the input, often cold,
-and sampling at every route was 3-7% of the time of the Tom Sawyer and
-Huckleberry Finn row. A count in every language, a Trino matcher's repeated
-finds, and each call of Trino's position, extract-all, split, and replace carry
-the route from one match to the next, so they sample at most once per 64 KiB
-rather than once per match, and only once when the first sample keeps the
-filter and every route's stops stay below one per 16 bytes. A Trino matcher
-carries the route in a route cursor of its own, reset with the matcher, since
-the compiled pattern and its span matcher are shared between threads. For the
-same reason a route's stops are counted by the count or find that made them, or
-in the cursor that carries the route, never in the span matcher. An RE2,
-Java, or Rust matcher never takes the filter: a find with at least 64 bytes
-left hands off to the program's search, as the [literal-alternation
-matcher](#boolean-partial-match-specializations) records, and a shorter one
-reads the root table, so it carries no route cursor. The DFA candidate cursor
-such a matcher creates for its long finds is a different cursor.
+**Trino full folding.** On `imported/sherlock/name-alt3-casei` extra
+spellings overflow the DFA filter's eight distinct masked triples. Using the
+engine alone loses to Rust on r9g and r8i.
+For eligible ASCII alternatives, keep the compiled engine alongside the
+folded matcher. Charge the matcher and the non-ASCII escapes defined below to
+forward DFA memory. If they cannot fit, keep the engine alone. The charge can
+itself prevent first-match DFA initialization.
 
-When the first sample of an input finds the stops dense, RE2, Java, and Rust
-boolean find and count do not read the root table: they hand the input to the
-general engine, whose DFA reads each byte once, as it did before the matcher.
-Reading the root table on such near misses measured 1.30 to 2.05 times the
-DFA's time in Rust. The decline reuses the compiled program and may build the
-DFA within what remains of the budget, which the matcher's size has already
-reduced. Only the first sample hands off: the general engine searches the whole
-input, so a later hand-off would repeat what the matcher has read, and a later
-dense sample keeps the root table. Trino's literal-alternation pattern holds no
-general engine, so it reads the root table on a dense first sample as well.
+An escape is a non-ASCII fold partner or a character whose multi-character
+fold starts with a folded literal character. Even `(?i)foo|bar` checks for
+the `ﬀ` ligature. Search for leading bytes and confirm whole escapes.
+Resume one byte later on a false hit. Malformed bytes splitting an escape
+also prevent that spelling from matching. Without an escape only ASCII
+spellings can match. Finding one costs the check plus the engine search.
 
-This follows the Rust regex crate's packed Teddy prefilter, which the crate
-treats as fast only when every literal has at least three bytes. It is a
-performance-only deviation. The filter accepts every position where a match
-can start, the DFA, the trie, or the literal compare at a stop still decides
-each one, and randomized tests compare the results with the NFA or the general
-engine.
+- Count, extract-all, split and replace check the whole input first.
+- Contains needs an escape check only on a miss. Extract, position and
+  matcher find check escape starts from the search start up to but excluding
+  `min(input length, s + L)`, with `s` the folded match's start (the last
+  needed occurrence for position) and `L` the longest folded literal in
+  bytes. Check the rest on a miss or too few occurrences.
+  Before the first escape each matched character costs one ASCII byte,
+  so an earlier match requiring an escape must encounter one in that window.
+- Count an escape even if it ends beyond the window. A matcher checks only
+  new starts. On an escape, let the engine answer from the last match end
+  for the rest of the input. Never combine partial answers.
+
+When the first-match DFA already uses a start literal filter, another full scan
+slows Trino `sherlock-casei-en` counts on r9g and r8i. Below 1 KiB make
+one ASCII check for every operation. Use the matcher only on all-ASCII
+input. On longer inputs use the engine directly for all-match operations
+and keep the window rules for first matches. If the DFA cannot initialize,
+keep the escape checks.
 
 ### Start Class Filter
 
-A forward DFA whose matches begin with a few narrow classes, rather than
-literals, can check the byte ranges of its first two or three offsets together.
-The IPv4 address pattern of mariomka/ip begins every match with two digits and
-then a dot or a third digit. On English text with numbers, the digit scan
-handed control to the DFA at nearly every number, which failed after about 2.4
-steps on average.
+For mariomka/ip, scanning for digits alone stops at almost every number.
+Check the first two or three byte ranges together, adapting Hyperscan's
+double shufti and .NET's fixed-distance sets. The DFA verifies every hit.
 
-The filter is sound by construction. The walk from the program's start takes at
-each offset the union of the bytes every path reads there, and it keeps only
-the offsets before the shortest match ends, so every match holds a byte of each
-offset's set. Each set is stored as the smallest unsigned range that covers it,
-which can only accept more. A match therefore starts only where every byte of
-the span lies in its range and before the search's end. The walk gives up at
-any assertion, and no filter is built for a reversed, start-anchored,
-prefix-accelerated, or nullable program, or where the shortest match is a
-single byte.
+Walk all paths from the start, taking the union at each offset before
+the earliest possible match end. Cover each union with its smallest
+unsigned interval. Gaps can admit extra candidates but cannot hide a match.
+Reject an assertion reached during the walk, fewer than two offsets,
+reversed, start-anchored, nullable and prefix-accelerated programs.
 
-The filter is built only when the Vector API is available, there is no start
-literal filter, and the start set has a vector scan of its own: a contiguous
-range, two or three bytes, or a mixed set's nibble tables. The estimates use
-English frequencies, as if each byte were independent of its neighbors,
-whatever frequencies the pattern was compiled with: the start set must be at
-least 0.2% probable, and the product of the offsets' range probabilities must be
-at most a sixteenth of the start set's and below 0.2%, the cap on an [inner
-literal class pair](#inner-literal-class-pairs). The third offset is checked
-only when it narrows the pair's estimate at least four times; otherwise the
-filter checks a pair. For the ip pattern the start set is about 0.9% probable
-and the three ranges about 0.00015%.
+Require vector support and a start set with its own vector scan, either
+two or three bytes, a range or a mixed set with nibble tables. Use English
+probabilities regardless of caller options. Require start probability at
+least 0.2%. Keep the third offset only if it cuts the pair's estimated
+density at least fourfold. Multiply the selected range probabilities.
+Accept at most a sixteenth of the start probability and strictly below
+0.2%, as for an [inner literal class pair](#inner-literal-class-pairs).
 
-Vector code checks a vector of positions at a time on searches of at least
-1 KiB, loading at each offset. A byte lies in a range when its distance above
-the low bound, as an unsigned byte, is at most the range's width. The compare
-form compares each offset's distance with its width and ANDs the masks; the
-SVE form of [Candidate Masks on SVE](#candidate-masks-on-sve) raises each
-distance to at least the width by unsigned maximum, subtracts the width, ORs the
-offsets, and compares once with zero. Each loop is counted, as the class-pair
-scan's is, and its tail checks one position at a time without reading past the
-search. Shorter searches check each byte against the start byte table, as a
-start literal filter taken for rare start bytes does. On long inputs the
-start-scan productivity check samples the filter's own stops.
+A qualifying one-bit [literal filter](#start-literal-filter) wins. Wider
+groups yield to the class filter. A fixed-width matcher never yields to
+the class filter itself. From 1 KiB use counted vector loops and the
+[platform range test](#candidate-masks-on-sve). Check the tail scalarly
+within bounds. Shorter searches keep the start-byte table, including
+rebar's per-line date model. Long searches sample the filter's stops.
 
-A start literal filter of one-bit groups takes precedence, and one that only
-wider groups give yields to the class filter. The class filter replaces only
-the start set's own scan. A
-fixed-width pattern does not yield to it: unlike the start literal filter, it
-is not among the engine routes the
-[fixed-width matcher](#fixed-width-rare-class-candidates) yields to, since the
-matcher's rare candidate already replaces the plain start scan.
-
-On rebar mariomka/ip the filter counts 3.2-3.5 times faster than the start set's
-own scan on r9g and 4.3-4.6 times on r8i. Checking only a pair gives 3.0-3.4 and
-2.8-3.0 times; the third offset also wins on dotted quads and on
-lh3lh3-reb/date counts, most on r8i, so the filter checks three offsets
-wherever the third narrows it enough. Searches under 1 KiB, such as rebar's
-per-line date model, are unchanged, and so is `ERROR|WARN|FATAL`: the
-literal-alternation matcher answers it with its own start literal filter, so its
-DFA's class filter is not on the route.
-
-This is a performance-only deviation. The filter accepts every position where a
-match can start, the DFA still decides each one, and randomized tests compare
-the vector scans with the scalar check and the results with the NFA.
+In 2.1 development on r8i the filter counted rebar mariomka/ip
+4.3-4.6 times faster than the start set's scan. Always checking just two
+offsets lost on r9g and r8i for that workload, dotted quads and
+lh3lh3-reb/date.
 
 ## Prefilters and multi-pattern matching
 

@@ -54,7 +54,7 @@ final class VectorByteSetScanner
     // held at 0.99x to 1.03x of main's, so x86 without VBMI keeps a load at each position.
     // VectorSupport.hasAvx512Vbmi reads VBMI on Linux only; x86 on other OSes is unmeasured and
     // keeps a load at each position, as do NEON, AVX2, and SVE, 512-bit SVE's 64-byte vectors
-    // included. "Start Literal Filter" in REGULATOR_DECISIONS.md records the measurements. C2
+    // included. "Start Literal Filter" in REGULATOR_DECISIONS.md explains the VBMI gate. C2
     // folds this constant, so the scan compiles one form.
     private static final boolean ONE_LOAD_NIBBLES = VectorSupport.X86_WITH_64_BYTE_VECTORS && VectorSupport.hasAvx512Vbmi();
 
@@ -81,7 +81,7 @@ final class VectorByteSetScanner
     // for name-alt4 in its SVE XOR form, and 1.22x for both with NEON (1.00x for name-alt2 in
     // Trino), so 16-byte vectors keep their scanners; 32-byte vectors, as with AVX2 or 256-bit
     // SVE, were not measured.
-    // "Start Literal Filter" in REGULATOR_DECISIONS.md records the measurements.
+    // "Start Literal Filter" in REGULATOR_DECISIONS.md explains the exception for rare starts.
     static boolean shouldFilterRareStartsWithTwoLiterals()
     {
         return SPECIES.length() == 64;
@@ -246,7 +246,7 @@ final class VectorByteSetScanner
     // spend most of their cycles, compiled most JVM forks of a dense row into a slower form that
     // spills more to the stack. The check is here rather than in the scans because on NEON it
     // grew a scan's compiled code past the size at which C2 inlines a method it has already
-    // compiled. "Start Literal Filter" in REGULATOR_DECISIONS.md records the measurements.
+    // compiled. "Start Literal Filter" in REGULATOR_DECISIONS.md explains this check.
     static int findLiteralSet(byte[] data, int offset, int length, StartLiteralFilter filter)
     {
         return switch (filter.values().length / 3) {
