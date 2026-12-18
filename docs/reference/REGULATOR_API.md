@@ -1,70 +1,583 @@
 # Regulator Java API
 
-Regulator has a separate compiler for each pattern language:
+Regulator provides a separate compiler for each pattern language:
 
-- `Re2` compiles RE2 syntax.
-- `TrinoRegexp` compiles the documented Trino regular-expression language and
-  provides Trino's count, position, extraction, split, and replacement
-  operations.
-- `JavaRegexp` compiles the documented regular subset of Java `Pattern`.
-- `RustRegexp` compiles the Rust `regex` crate's pattern language.
-- `TrinoLikePattern` compiles SQL LIKE patterns.
+| Compiler | Pattern language | Primary operations |
+|---|---|---|
+| `Re2` | RE2 syntax | `find`, `lookingAt`, `matches`, `count`, `forEachMatch`, captures, `matcher`, RE2 rewrites |
+| `RustRegexp` | Rust `regex` crate (string and byte modes) | `find`, `lookingAt`, `matches`, `count`, `forEachMatch`, captures, `matcher` |
+| `JavaRegexp` | Regular subset of Java `Pattern` | `find`, `lookingAt`, `matches`, `count`, `forEachMatch`, captures, `matcher` |
+| `TrinoRegexp` | Trino regular-expression language | `contains`, `count`, `forEachMatch`, `position`, `extract`, `extractAll`, `split`, `replace`, `matcher` |
+| `TrinoLikePattern` | Trino SQL `LIKE` | `matches` |
 
-For multi-pattern matching, use `Re2Set` or a filtered collection, such as
-`FilteredRe2`.
+For matching many patterns against the same input, use `Re2Set` or a filtered
+collection (`FilteredRe2`, `FilteredJavaRegexp`, `FilteredRustRegexp`, or
+`FilteredTrinoRegexp`). Reusable stateful iteration uses `RegexpMatcher` (for
+`Re2`, `RustRegexp`, and `JavaRegexp`) or `TrinoRegexpMatcher` (for
+`TrinoRegexp`); immutable capture snapshots use `MatchResult`.
 
 Choose the compiler for your pattern's language. Compiling successfully in two
-languages does not mean a pattern behaves the same way in both. The
-[language overview](../integrations/REGEXP_LANGUAGES.md) links to each compiler's
-compatibility contract.
+languages does not mean a pattern behaves the same way in both; see the
+[language overview](../integrations/REGEXP_LANGUAGES.md) for each compiler's
+compatibility contract. The four regex compilers share Regulator's bounded
+matching engines, while `TrinoLikePattern` uses its own wildcard matcher. Their
+compiled plans can also share specialized literal and literal-gap kernels where
+the languages agree.
 
-The four regex compilers share Regulator's bounded matching engines. LIKE has
-its own wildcard matcher. Their compiled plans can also share specialized
-literal and literal-gap kernels where the languages behave the same way.
-
-Patterns, input, captures, and transformed text use `Slice`. Boolean, count,
-position, and pattern-ID operations return primitive values or arrays. Decoding
-bytes into strings is always the caller's choice.
+Patterns, inputs, captures, and transformed text use `io.airlift.slice.Slice`;
+there are no `String` or `CharSequence` overloads. Boolean, count, position, and
+pattern-ID operations return primitive values or arrays, and decoding bytes into
+strings is always explicit. Captures are zero-copy `Slice` views that retain
+the input's backing storage. See
+[Working with Slice inputs](../GETTING_STARTED.md#working-with-slice-inputs) for
+conversion guidance. Regex matching can use an existing `Slice` directly
+without converting or copying the input.
 
 Regulator requires Java 25 or newer. Releases are tested on Java 25 and the
 current feature release used by Trino, including short-term-support releases.
 Unicode properties, case folding, word boundaries, and Java named code points
 use Regulator's pinned Unicode 18.0 data on every JVM.
 
-## Input model
+## Compiled patterns
 
-There are no `String` or `CharSequence` overloads. Encoding a Java string as
-UTF-8 can allocate and scan the entire value. Byte offsets also differ from
-Java's UTF-16 indexes. Keeping conversion explicit makes those costs and units
-visible, especially in row-processing loops.
-
-Callers that start with Java strings must perform the conversion explicitly,
-preferably once at the boundary where the data becomes byte-oriented:
+Compile a pattern once and share it across threads:
 
 ```java
-Slice patternBytes = Slices.utf8Slice(patternString);
-Slice inputBytes = Slices.utf8Slice(inputString);
-Re2 pattern = Re2.compile(patternBytes);
+Re2 pattern = Re2.compile(Slices.utf8Slice("(?<key>[a-z]+)=(?<value>[0-9]+)"));
+RustRegexp rustPattern = RustRegexp.compile(Slices.utf8Slice("\\p{Greek}+"));
+JavaRegexp javaPattern = JavaRegexp.compile(Slices.utf8Slice("(?i)error:\\s+(\\d+)"));
+TrinoRegexp trinoPattern = TrinoRegexp.compile(Slices.utf8Slice("foo|bar"));
 ```
 
-Callers that already store UTF-8 in `Slice` can match without converting or
-copying the input. Compilation copies pattern bytes so later caller mutation
-cannot change the compiled pattern. Match groups are zero-copy Slice views and
-therefore retain the input's backing storage.
+Compilation copies the pattern bytes and snapshots the mutable `Options` object.
+Compiled patterns are immutable, thread-safe, and do not need to be closed.
+Lazily built DFA caches belong to the compiled pattern and are reclaimed when
+the pattern is no longer reachable. Their integer and object transition tables
+stay on the Java heap; only an eligible DFA's optional pointer table moves to
+native memory when native access is enabled (see
+[Runtime flags](../GETTING_STARTED.md#runtime-flags)).
 
-The Trino, Java, and Rust compilers take the same Slice inputs:
+- **Equality and cache keys.** A compiled pattern of any language, `Re2Set`, or
+  filtered collection equals another of the same public type compiled from equal
+  pattern bytes and equal effective compilation options. Performance settings
+  count too, including bytecode generation for regex and LIKE patterns and the
+  memory budget and byte frequencies for regex patterns. Compiled instances
+  can serve as cache keys.
+  `Re2Set` compares patterns in ID order, syntax settings, budget, and
+  match mode. It ignores byte frequencies, bytecode generation, longest-match
+  and empty-match settings for equality. Filtered collections compare their
+  compiled patterns in ID order, minimum atom length, and atom-search budget.
+- **Memory budget.** Each regex compiler defaults to a 24 MiB **memory budget**
+  (`Re2.Options.DEFAULT_MAX_MEMORY`), configurable via `setMaxMemory`
+  (non-positive values throw `IllegalArgumentException`) and readable via
+  `maxMemoryBytes()`. See [Memory usage](MEMORY_USAGE.md#the-memory-budget) for
+  what the budget covers, how capture-search workspaces are bounded alongside
+  it, and how threads share caches.
+- **Counted repetition.** When compiling a regex program, the budget counts
+  repetitions as written out. For example, `x{n}` costs `n` copies of `x`.
+  Copies in a branch removed because it can never match are not counted, nor
+  are copies after the first of a repeated assertion or, in Java, of any body
+  that matches only the empty string, which simplification collapses to one
+  copy.
+- **Regex errors.** Invalid syntax, malformed UTF-8 in the pattern (except
+  RE2 Latin-1), and unsupported constructs throw `RegexpParseException` with
+  `errorCode()` and `byteOffset()` (logical pattern byte offset, or `-1` if
+  unavailable). Compilation resource failures throw `RegexpCompileException`.
+  Its subclass `RegexpCompileMemoryLimitException` identifies a configured
+  memory-budget failure rather than JVM heap exhaustion, and reports a proven
+  lower bound via `requiredMaxMemoryBytes()` when one is known (see
+  [Limits and defaults](#limits-and-defaults)).
+
+### Compilation options
+
+Every `Options` class is mutable, chainable, and not thread-safe. Call
+`Options.defaults()` (or a preset factory where listed) and pass it to
+`compile(pattern, options)`. The four regex compilers also accept options in
+`parse(pattern, options)`. The tables show defaults from `defaults()`.
+
+#### Shared regex options
+
+`Re2.Options`, `RustRegexp.Options`, `JavaRegexp.Options`, and
+`TrinoRegexp.Options` share these three engine options:
+
+| Method | Default | Effect |
+|---|---|---|
+| `setMaxMemory(long)` | 24 MiB | Sets the positive [memory budget](MEMORY_USAGE.md#the-memory-budget) in bytes |
+| `setByteFrequencies(ByteFrequencies)` | `uniform()` | Sets the non-null [byte distribution](#byte-frequencies) for literal probe selection |
+| `setGenerateBytecode(boolean)` | `false` | Enables [generated bytecode](#generated-bytecode) (RE2 Latin-1 and longest-match patterns are ineligible) |
+
+`TrinoRegexp.Options` has only these three options (Trino syntax has no
+compile-time syntax flags).
+
+#### `Re2.Options`
+
+Presets: `defaults()` (UTF-8, Perl-like syntax, leftmost-first), `posix()`
+(UTF-8, POSIX syntax, leftmost-longest), `latin1()` (Perl-like syntax, Latin-1).
+
+| Method | Default | Effect |
+|---|---|---|
+| `setEncoding(Re2.Options.Encoding)` | `UTF8` | Non-null `UTF8` or `LATIN1` byte interpretation |
+| `setPosixSyntax(boolean)` | `false` | Restricts syntax to POSIX ERE (`true` in `posix()`) |
+| `setLongestMatch(boolean)` | `false` | Selects leftmost-longest matching (`true` in `posix()`) |
+| `setLiteral(boolean)` | `false` | Treats pattern text literally in the selected encoding |
+| `setNeverNewline(boolean)` | `false` | Excludes `\n` from literals, classes and dot, even in dot-all mode. The raw byte escape `\C` still matches it |
+| `setDotMatchesNewline(boolean)` | `false` | Lets `.` match `\n` |
+| `setNeverCapture(boolean)` | `false` | Treats all parentheses as non-capturing |
+| `setCaseSensitive(boolean)` | `true` | Controls case-sensitive matching (`false` enables case folding) |
+| `setPerlClasses(boolean)` | `false` | Enables `\d`, `\s`, `\w` in POSIX mode |
+| `setWordBoundary(boolean)` | `false` | Enables `\b`, `\B` in POSIX mode |
+| `setOneLine(boolean)` | `false` | Makes `^` and `$` match only text start/end in POSIX mode |
+| `setExtendedUnicodeProperties(boolean)` | `false` | Outside POSIX mode, enables extended Unicode 18.0 `\p`/`\P` properties (`Cn`, `Script_Extensions`, `Age`, binary properties, `name=value`) |
+| `setAnyByteEscape(boolean)` | `true` | Allows the `\C` any-byte escape outside POSIX mode |
+| `setUtf8EmptyMatchBoundaries(boolean)` | `false` | Requires empty matches at UTF-8 character boundaries (including matcher region edges). Ignored in Latin-1. May make a single search quadratic for empty-matching patterns |
+| `setEmptyMatchAfterMatch(boolean)` | `true` | Allows `find()` iteration, `count` and `forEachMatch` to return an empty match where the previous match ended. `replaceAll` always skips it |
+
+#### `RustRegexp.Options`
+
+Presets: `defaults()` (UTF-8 string mode), `bytes()` (byte mode,
+`regex::bytes::Regex`). These correspond to the crate's `RegexBuilder` settings.
+
+| Method | Default | Effect |
+|---|---|---|
+| `setCaseInsensitive(boolean)` | `false` | Enables case-insensitive matching (`i`) |
+| `setMultiline(boolean)` | `false` | Lets `^` and `$` match line boundaries (`m`) |
+| `setDotMatchesNewline(boolean)` | `false` | Lets `.` match `\n` (`s`) |
+| `setCrlf(boolean)` | `false` | Recognizes CR, LF and CRLF in multiline anchors and excludes `\r` from `.` unless dot-all is on (`R`) |
+| `setSwapGreed(boolean)` | `false` | Swaps greedy and lazy quantifiers (`U`) |
+| `setComments(boolean)` | `false` | Ignores whitespace and `#` comments (`x`, crate's `ignore_whitespace`) |
+| `setUnicode(boolean)` | `true` | Uses Unicode classes and folding (`u`). With Unicode off, constructs that could split a UTF-8 character require byte mode |
+| `setOctal(boolean)` | `false` | Enables octal escapes (up to 3 digits) instead of rejecting escaped digits |
+| `setBytes(boolean)` | `false` | Enables byte mode (`true` in `bytes()`). Unicode stays on unless disabled separately |
+| `setNestLimit(int)` | `250` | Maximum syntax nesting depth (must be `>= 0`) |
+
+#### `JavaRegexp.Options`
+
+Factory: `defaults()`. Exposes supported Java `Pattern` compile flags without an
+integer flag mask; inline flags (`(?i)`, `(?m)`, etc.) can still toggle modes
+for the whole pattern or a scoped group.
+
+| Method | Default | Effect |
+|---|---|---|
+| `setUnixLines(boolean)` | `false` | Recognizes only `\n` as a line terminator (`(?d)`) |
+| `setCaseInsensitive(boolean)` | `false` | Enables case-insensitive matching (`(?i)`) |
+| `setComments(boolean)` | `false` | Ignores whitespace and `#` comments (`(?x)`) |
+| `setMultiline(boolean)` | `false` | Lets `^` and `$` match line boundaries (`(?m)`) |
+| `setLiteral(boolean)` | `false` | Treats the pattern as a literal string (`Pattern.LITERAL`) |
+| `setDotMatchesNewline(boolean)` | `false` | Lets `.` match line terminators (`(?s)`) |
+| `setUnicodeCase(boolean)` | `false` | Uses Unicode folding for case-insensitive matching (`(?u)`) |
+| `setUnicodeCharacterClasses(boolean)` | `false` | Enables Unicode character classes and implies Unicode case (`(?U)`) |
+
+#### `TrinoLikePattern.Options`
+
+Factory: `defaults()`. SQL `LIKE` has no memory budget or byte-frequency option.
+
+| Method | Default | Effect |
+|---|---|---|
+| `setEscape(int)` | None | Sets the escape character (must be a Unicode scalar value, not a surrogate) |
+| `clearEscape()` | — | Removes any configured escape character |
+| `setGenerateBytecode(boolean)` | `false` | Enables [generated bytecode](#generated-bytecode) |
+
+## Matching APIs
+
+`Re2`, `RustRegexp`, and `JavaRegexp` share the matching API below. Call
+matching methods directly on the compiled pattern:
 
 ```java
-TrinoRegexp trinoPattern = TrinoRegexp.compile(patternBytes);
-JavaRegexp javaPattern = JavaRegexp.compile(patternBytes);
-RustRegexp rustPattern = RustRegexp.compile(patternBytes);
+Slice input = Slices.utf8Slice("user=alice key=42");
+
+if (pattern.find(input)) {
+    // Matched somewhere in input.
+}
 ```
+
+| Requirement | API | Capture storage |
+|---|---|---|
+| Match anywhere | `pattern.find(input)` | Usually none (see empty matches below) |
+| Match at the beginning | `pattern.lookingAt(input)` | None |
+| Match complete input | `pattern.matches(input)` | None |
+| Count non-overlapping matches | `pattern.count(input)` | Dedicated routes can avoid capture storage. A scan that hands its search to the general engine may allocate a two-slot span array. The general fallback creates a group-zero matcher |
+| Repeated matching with captures | `pattern.matcher(input)` | One reusable capture buffer and workspaces |
+| Every match's span | `pattern.forEachMatch(input, consumer)` | One matcher per call |
+| Caller-owned captures | `pattern.findInto(input, groups)` | No separate result array. An oversized buffer may require a temporary copy of up to 64 slots |
+| Immutable capture snapshot | `pattern.findResult(input)` | One capture array |
+
+`lookingAtInto`, `matchesInto`, `lookingAtResult`, and `matchesResult` provide
+the beginning-of-input and complete-input forms. Range overloads
+(`find(input, start, end)`, `lookingAt(input, start, end)`,
+`matches(input, start, end)`, and their `*Into` and `*Result` counterparts)
+search `[start, end)` while keeping the complete `Slice` as assertion context.
+
+`count(input)` returns a `long` and includes the same empty matches as a
+`find()` loop on `pattern.matcher(input, 0)`. Even with caller-owned capture
+storage, searches can allocate engine workspaces and scratch arrays.
+
+For a Rust string-mode pattern that can match empty, `find` uses a two-element
+span array when no capture buffer is supplied. A UTF-8 `Re2` pattern that can
+match empty and is compiled with `setUtf8EmptyMatchBoundaries(true)` allocates
+a two-element span array in `find` and other searches given no capture array,
+unless the search is anchored at a character boundary.
+
+### Captures and `MatchResult`
+
+Use `findResult`, `lookingAtResult`, or `matchesResult` for an immutable
+`MatchResult` (or `null` when nothing matches):
+
+```java
+MatchResult result = pattern.findResult(input);
+if (result != null) {
+    Slice key = result.groupSlice("key");
+    Slice value = result.groupSlice("value");
+    int numericValue = result.parseInt(2);
+}
+```
+
+`MatchResult` snapshots boundaries and metadata. Group `Slice` values
+(`groupSlice()`) retain the input storage and reflect later mutations.
+`groupUtf8()` decodes explicitly to `String`. An unmatched optional group returns
+`null` from `groupSlice` and `groupUtf8`, and `-1` from `start`, `end`, and
+`length`.
+Numeric parsers (`parseInt`, `parseLong`, `parseUnsignedInt`,
+`parseUnsignedLong`, with optional radix) throw `NumberFormatException` for
+unmatched, malformed, or out-of-range values.
+
+To reuse capture storage in tight loops, pass a caller-owned `int[]` to
+`findInto`, `lookingAtInto`, or `matchesInto`:
+
+```java
+int[] groups = new int[2 * (pattern.capturingGroupCount() + 1)];
+if (pattern.findInto(input, groups)) {
+    int matchStart = groups[0];
+    int matchEnd = groups[1];
+}
+```
+
+The array holds `[group0Start, group0End, group1Start, group1End, ...]`. Its
+length must be even and include group zero; a `null` array requests a
+boolean-only match. Groups that did not participate, and slots beyond the
+pattern's group count, are written as `-1, -1`.
+
+### Matchers, regions, and reuse
+
+Use `RegexpMatcher` to iterate over non-overlapping matches while reusing its
+capture storage and execution workspaces across `find`, `matches`, `lookingAt`,
+and `reset` calls, even across inputs:
+
+```java
+RegexpMatcher matcher = pattern.matcher(input);
+while (matcher.find()) {
+    Slice key = matcher.group("key");
+    Slice value = matcher.group("value");
+}
+matcher.reset(nextInput);
+```
+
+`pattern.matcher(input, retainedCapturingGroupCount)` retains the requested
+number of leading groups, from zero (whole match only) through the pattern's
+capturing group count. `RegexpMatcher` is mutable and not thread-safe. Keep one
+per thread.
+`toMatchResult()` snapshots the current match into an immutable `MatchResult`.
+
+Use `forEachMatch` when you need only `[start, end)` byte offsets:
+
+```java
+long[] matchedBytes = new long[1];
+pattern.forEachMatch(input, (start, end) -> {
+    matchedBytes[0] += end - start;
+    return true;
+});
+```
+
+`forEachMatch` passes each match's byte offsets to a `MatchSpanConsumer` in the
+same order and with the same empty matches as a `find()` loop on
+`pattern.matcher(input, 0)`. Returning `false` stops after that match;
+exceptions thrown by the consumer propagate. Because `forEachMatch` owns its
+loop, the input must not be mutated until it returns (like Rust's `find_iter`).
+In return, dense matches may switch to a
+[match start set](../../REGULATOR_DECISIONS.md#match-start-set-for-dense-all-match-searches),
+which a caller's own `find()` loop never does because the caller may mutate the
+input between calls. `TrinoRegexp` provides `forEachMatch` with Trino's rules.
+
+A matcher's `retainedSizeInBytes()` estimates what it retains beyond the pattern
+and input. See
+[Measuring what a pattern holds](MEMORY_USAGE.md#measuring-what-a-pattern-holds).
+
+#### Range overloads vs. matcher regions
+
+All exposed offsets are always relative to the complete logical input `Slice`,
+never relative to the region or backing array. Assertion context differs between
+range overloads and `matcher.reset(input, start, end)`:
+
+- **Range overloads (`pattern.find(input, start, end)`, etc.)** search
+  `[start, end)` while keeping the complete `Slice` as context for anchors and
+  boundary assertions. For `JavaRegexp`, a range behaves like a JDK matcher
+  region with transparent, non-anchoring bounds.
+- **Matcher regions (`matcher.reset(input, start, end)`)** restrict matching
+  without allocating a `Slice` view on DFA-only paths:
+  - For `Re2`, the region itself is the assertion context (matching a logical
+    `Slice` view).
+  - For `RustRegexp`, a region keeps the complete `Slice` as assertion context;
+    see [Rust regexp](languages/RUST_REGEXP.md#matching).
+  - For `JavaRegexp`, the region is the context, except that (as in the JDK) `$`
+    and `\Z` do not match at the start of a nonempty region that splits a
+    `CR LF` without `(?d)`; see [Java regexp](languages/JAVA_REGEXP.md#matching).
+
+#### `find(int)` and post-failure state
+
+- As with JDK's `Matcher.find(int)`, `matcher.find(int)` resets the region to
+  the whole input and searches from the given byte offset (anywhere in the
+  input, end included).
+- A failed `find`, `matches`, or `lookingAt` leaves the next `find()` searching
+  again from the end of the last match, or from the region start if nothing has
+  matched since the last reset.
+  - For `JavaRegexp`, `TrinoRegexp`, and default `Re2`, `find()` with `^` on
+    `"ab"` alternates between a match and a failure.
+  - For `RustRegexp`, and for `Re2` with `setEmptyMatchAfterMatch(false)` (which
+    skips an empty match where the previous match ended), `^` on `"ab"` returns
+    the initial empty match once and subsequent `find()` calls fail.
+  - A `find()` right after an empty match at the region end fails without
+    searching (as in the JDK), so subsequent `find()` calls also fail.
+  - A `while (matcher.find())` loop always stops at the first failure.
+  - After a failure inside quantified atoms, `JavaRegexp` can resume elsewhere
+    than the JDK; see [Java regexp](languages/JAVA_REGEXP.md#matching).
+
+### Relationship to Java regex
+
+Like `java.util.regex`, Regulator separates the immutable compiled pattern from
+mutable matcher state. `find`, `lookingAt`, and `matches` have the same high-level
+meanings in both libraries. Share the compiled pattern across threads and keep
+a separate matcher per thread.
+
+| Concern | `java.util.regex` | Regulator |
+|---|---|---|
+| Pattern and input | `String` pattern and `CharSequence` input | `Slice` (UTF-8 bytes by default) |
+| Position unit | UTF-16 code-unit offset | Byte offset relative to the logical `Slice`. Trino's `position` returns a one-based code-point position |
+| Captures | `String` from `Matcher` or `MatchResult` | Zero-copy `Slice` views, mutable matcher, immutable `MatchResult`, or caller-owned `int[]` |
+| One-shot matching | Create a `Matcher` or use `Pattern.matches` for a full match | Direct methods on the compiled pattern plus reusable matchers |
+| Repeated matching | Mutable `Matcher` | Mutable `RegexpMatcher` reusing captures and workspaces |
+| Replacement grammar | `$1`, `${name}`, backslash escaping | Native RE2 `\0`–`\9` in `Re2`; Trino `$1`/`${name}` (and lambda) in `TrinoRegexp`; none in `JavaRegexp` or `RustRegexp` |
+| Convenience APIs | Splits, streams, predicates, and `CharSequence` regions | Caller-owned capture buffers, multi-pattern matching, and Trino operations |
+| Worst-case execution | Ordered backtracking can take exponential time | Bounded working memory and linear time per search, except opt-in `Re2` `setUtf8EmptyMatchBoundaries(true)` can make one search quadratic. All-match loops can also be quadratic (see [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
+
+After a nonempty match, iteration resumes at its end. After an empty match,
+it advances one code point in UTF-8 or one byte in RE2 Latin-1 and Rust byte
+mode. Rust and `Re2` with `setEmptyMatchAfterMatch(false)` skip empty matches
+at the previous match end. Rust string mode and UTF-8 `Re2` with
+`setUtf8EmptyMatchBoundaries(true)` skip empty matches inside a character.
+
+Each compiler (`Re2`, `TrinoRegexp`, `JavaRegexp`, `RustRegexp`) parses its own
+language (for example, `(?U)` and character-class intersection differ across
+languages) and compiles onto the shared matching engines. Common extraction
+shapes also select a [scan plan](../benchmarks/SCAN_PLAN.md), which agrees with
+the ordinary engine on valid UTF-8 and malformed input alike. See the
+[RE2](languages/RE2.md), [Trino regexp](languages/TRINO_REGEXP.md),
+[Java regexp](languages/JAVA_REGEXP.md), [Rust regexp](languages/RUST_REGEXP.md),
+and [Trino LIKE](languages/TRINO_LIKE.md) references for exact language rules.
+
+## Rewrites
+
+`Re2` supports native RE2 rewrites through `replaceFirst(input, rewrite)`,
+`replaceAll(input, rewrite)` (returning `Re2.ReplaceAllResult(replacementCount,
+result)`), and `extract(input, rewrite)`. Use `Re2.quote(unquoted)` to escape
+literal bytes for RE2 syntax.
+
+In RE2 rewrite templates, `\0` through `\9` reference capturing groups and `\\`
+writes a literal backslash. Invalid syntax or an out-of-range capture reference
+throws `RegexpRewriteException`. No match is not an error: `replaceFirst`
+returns the original `Slice`, `replaceAll` returns zero replacements, and
+`extract` returns `null`.
+
+This grammar is intentionally separate from `TrinoRegexp` (`$1` and `${name}`).
+`JavaRegexp` and `RustRegexp` have no replacement API.
+
+## Trino adapter
+
+`TrinoRegexp` implements Trino's SQL regular-expression language (a fork of
+Joni's Java-syntax language, distinct from stock Joni and JDK `Pattern`) and
+Trino's operations: `contains`, `count`, `forEachMatch`, `position`, `extract`,
+`extractAll`, `split`, and `replace`. See the
+[Trino regular-expression language reference](languages/TRINO_REGEXP.md) for the
+complete contract. Integration into Trino still requires SQL function
+registration, block construction, cancellation, and error translation in the
+Trino repository. SQL string literals and Java source strings use different
+escaping rules.
+
+- **`TrinoRegexp.matcher(input)`** (and
+  `matcher(input, retainedCapturingGroupCount)`) returns a reusable
+  `TrinoRegexpMatcher` with zero-based logical byte offsets, exclusive end
+  offsets, and zero-copy groups, without building extraction lists or
+  replacement output. Retain zero explicit groups for whole-match boundaries
+  only. Higher-level operations use their own operation-specific plans.
+- **`TrinoRegexp.position(input)`** (with overloads taking one-based code-point
+  `start` and one-based `occurrence`) returns the one-based **code-point**
+  position of the first or requested match, or `-1` if absent. Searching for
+  `x` in `😀x` returns `2` from `position(input)`, while `matcher.start()` returns
+  the byte offset `4`.
+- **`TrinoRegexp.replace(source, replacement)`** accepts a `Slice` template
+  with `$1` and `${name}` references. Invalid syntax or unknown groups throw
+  `TrinoRegexpReplacementException` on the first match. Its `byteOffset()`
+  identifies the error in the replacement `Slice`. With no match, the
+  original input is returned even for an invalid template.
+- **Functional replacement** takes a `Function<List<Slice>, Slice>` instead.
+  The callback receives groups 1 onward, with `null` for unmatched groups.
+  Returning `null` stops replacement and makes `replace` return `null`.
+
+## Trino SQL LIKE
+
+`TrinoLikePattern` compiles Trino SQL `LIKE` syntax independently of regular
+expressions. See the [Trino SQL LIKE language reference](languages/TRINO_LIKE.md)
+for the complete contract.
+
+```java
+TrinoLikePattern pattern = TrinoLikePattern.compile(Slices.utf8Slice("%error_%"));
+boolean matched = pattern.matches(input);
+
+TrinoLikePattern escaped = TrinoLikePattern.compile(
+        Slices.utf8Slice("100\\%"),
+        TrinoLikePattern.Options.defaults().setEscape('\\'));
+```
+
+`matches(input)` always matches the complete input. `%` matches zero or more
+characters, `_` matches one character, and an optional escape (`setEscape` /
+`clearEscape`) quotes `%`, `_`, or itself. One character is one Unicode code
+point (in malformed UTF-8, each maximal invalid subpart counts as one
+character). Redundant wildcard runs are normalized during compilation. Invalid
+escape syntax or invalid UTF-8 in the pattern throws
+`TrinoLikePatternSyntaxException` with `byteOffset()` relative to the logical
+pattern `Slice`.
+
+Compiled LIKE patterns are immutable and thread-safe. Their `pattern()` method
+returns a copy of the pattern bytes. They have no captures, partial-input
+matching, `MatchResult`, replacements, memory budget, or conversion to RE2.
+
+## Multi-pattern matching
+
+### `Re2Set`
+
+`Re2Set` compiles multiple RE2 patterns into one program and reports which
+pattern IDs match an input, avoiding a separate search per pattern. The
+single-use builder assigns stable integer IDs in insertion order and builds
+an immutable set.
+
+```java
+Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
+int errorId = builder.add(Slices.utf8Slice("error"));
+int warningId = builder.add(Slices.utf8Slice("warning"));
+Re2Set patterns = builder.build();
+
+int[] matches = patterns.matchingPatternIds(input);
+```
+
+- **Allocations.** `matchesAny` is allocation-free once the DFA is warm, as is
+  `matchingPatternIds` when no pattern matches. When at least one pattern
+  matches, `matchingPatternIds` allocates one working `int[]` of
+  `65 + ceil(patternCount / 32)` ints plus its primitive result array (whose
+  ordering is unspecified).
+- **Memory guarantee.** A set that passes `build()` never fails a search for
+  memory: `build()` rejects any set whose many-match DFA, after its initial
+  tables, lacks room for three of the largest reachable states (counting every
+  match ID) plus the state hash table kept across a reset. Because a reset can
+  always restore its state, searches continue through resets.
+  `RegexpMatchMemoryLimitException` remains only as a defensive check for an
+  internal invariant failure, not a budget outcome to plan for.
+- **Empty-match options.** Because a set reports which patterns matched rather
+  than where, a UTF-8 `FIND` set with `setUtf8EmptyMatchBoundaries(true)`
+  rejects in `add` any pattern whose structure allows an empty match (such as
+  `\B`, `a*`, or even `\b\B|a` whose assertions never hold together) with
+  `IllegalArgumentException`. `LOOKING_AT` and `FULL` sets match only at offset
+  0 (a character boundary) and accept every pattern. `Re2Set` ignores
+  `setEmptyMatchAfterMatch`.
+
+### Filtered collections
+
+For large pattern collections, use a filtered collection in the pattern
+language of your choice. It selects candidates by required literal atoms,
+then verifies each candidate against the original input with its own pattern.
+
+| Language | Collection | Options | `pattern(id)` type |
+|---|---|---|---|
+| RE2 | `FilteredRe2` | `Re2.Options` | `Re2` |
+| Java | `FilteredJavaRegexp` | `JavaRegexp.Options` | `JavaRegexp` |
+| Rust | `FilteredRustRegexp` | `RustRegexp.Options` | `RustRegexp` |
+| Trino | `FilteredTrinoRegexp` | `TrinoRegexp.Options` | `TrinoRegexp` |
+
+```java
+FilteredRe2.Builder builder = FilteredRe2.builder();
+builder.add(Slices.utf8Slice("(?i)firefox/(\\d+)"), Re2.Options.defaults());
+builder.add(Slices.utf8Slice("chrome/(\\d+)"), Re2.Options.defaults());
+FilteredRe2 rules = builder.build();
+
+int[] matches = rules.matchingPatternIds(input);
+FilteredRe2.PatternMatch first = rules.firstMatchResult(input);
+```
+
+- **Language specifics.** Only `FilteredRe2` exposes `encoding()` and static
+  canonicalization helpers (`canonicalizeUnicodeCodePoint`,
+  `canonicalizeLatin1Byte`), and its builder rejects mixed UTF-8 and Latin-1
+  patterns. The other collections canonicalize text as UTF-8.
+  `FilteredRustRegexp` accepts both string-mode and byte-mode patterns and
+  verifies each in its own mode. `FilteredTrinoRegexp.firstMatchResult` uses
+  a `TrinoRegexpMatcher` to return the first match of the first matching
+  pattern in ID order, including all captures. `TrinoRegexp` has no `findResult`.
+- **Per-pattern and atom-search budgets.** Each pattern keeps its options'
+  memory budget, which also bounds its prefilter expansion (a pattern whose
+  expansion exceeds its budget is left unfiltered and checked against every
+  input). `build()` compiles an atom search alongside the patterns: a `FIND`
+  `Re2Set` of the distinct quoted atoms in the collection's encoding. Each
+  atom's ID is its index in `atoms()`. The default minimum atom length is
+  three bytes. With no atoms the search is omitted. `setAtomSearchMaxMemory`
+  sets its positive byte budget (24 MiB by default).
+  - If the atom search with its many-match DFA exceeds that budget,
+    `build()` drops the DFA and keeps the atom program within the same budget,
+    searching with the NFA. It finds the same atoms but re-enters the program
+    at every byte, so work per byte grows with the atom count. Each call
+    allocates working memory sized to the atom program.
+  - If even the atom program exceeds the budget (for example, 1 byte) or the
+    compiler's instruction limit, the collection builds without an atom search:
+    two-step methods work, while `matchingPatternIds(input)` and
+    `firstMatchResult(input)` throw `IllegalStateException` naming the budget
+    and any proven lower bound (or the instruction limit).
+  - `atomSearchRequiredMaxMemoryBytes()` returns a lower bound on the budget
+    needed to rebuild with the atom search's DFA (exact when the program fit and
+    only the DFA did not; empty when the DFA built, there are no atoms, or no
+    bound is known).
+- **One-step matching.** `matchingPatternIds(input)` (ascending IDs) and
+  `firstMatchResult(input)` (lowest matching ID with its `MatchResult`, or
+  `null`) canonicalize a copy of the input, run the atom search, and verify
+  candidates. For a candidate with capturing groups eligible for an anchored
+  capture search, `firstMatchResult` first runs `find` (`contains` in Trino) to
+  rule out misses. A hit runs a second search for captures, which can skip
+  the DFA when the text fits OnePass or BitState. With a built atom search
+  (DFA or NFA), searches never fail for atom-search memory. The canonical
+  input copy is outside the budget and must fit in the JVM heap and a single
+  Java array (collections without atoms make no copy).
+- **Two-step matching.** Callers with an external atom scanner read `atoms()`
+  (atoms and IDs may differ from upstream `FilteredRE2`; see
+  [Prefilter Atoms](../../REGULATOR_DECISIONS.md#prefilter-atoms)), scan
+  `canonicalizeText(input)`, and pass matched atom IDs to
+  `potentialPatternIds`, `matchingPatternIds(text, atomIds)`, or
+  `firstMatchingPatternId(text, atomIds)` (unknown IDs are ignored and
+  duplicates count once). Surrogate code points (such as `\x{D800}` in RE2)
+  produce no atom; literals containing one require the runs around it.
+- **Canonicalization rules.** Each collection folds atoms and text with its
+  language's case folding (see [Language-Specific Filtered
+  Collections](../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)):
+  - UTF-8 `FilteredRe2` and `FilteredRustRegexp`: simple Unicode case folding.
+    In Rust byte mode, raw bytes above `0x7F` (such as `(?-u:\xFF)`) give no
+    atom (`(?-u:\xC3\x89)xyz` has the single atom `xyz`).
+  - Latin-1 `FilteredRe2`: ASCII lowercasing only.
+  - `FilteredJavaRegexp`: Java case classes (e.g., dotted capital `İ` and
+    dotless small `ı` canonicalize to `i`).
+  - `FilteredTrinoRegexp`: Trino full case folding (`ß` canonicalizes to `ss` in
+    both case-insensitive and case-sensitive literals). The pattern
+    `(?i)strasse` matches the input `straße`. Both `(?i)strasse` and the
+    case-sensitive pattern `straße` have the atom `strasse`.
+    A UTF-8 canonical copy can grow up to 3x input length under full folding.
 
 ## Pattern validation and capture metadata
 
 Use `parse(pattern)` on `Re2`, `TrinoRegexp`, `JavaRegexp`, or `RustRegexp` to
-check a pattern without building a matching engine. It calls the same parser as
-that language's `compile` and returns immutable metadata:
+validate syntax with the same parser as `compile` and get immutable capture
+metadata without building a matching engine.
 
 ```java
 PatternInfo info = Re2.parse(Slices.utf8Slice("(?<word>\\w+)([0-9]+)"));
@@ -73,350 +586,71 @@ Map<String, Integer> names = info.namedCapturingGroups(); // {word=1}
 Map<Integer, String> groupNames = info.capturingGroupNames(); // {1=word}
 ```
 
-A compiled pattern of each of these languages reports the same metadata
-through the same three methods, and its `pattern()` returns a copy of the
-pattern bytes given to `compile`. `TrinoLikePattern` has `pattern()` too.
+Compiled patterns of those four languages expose the same three metadata methods
+plus `pattern()`, which returns a copy of the pattern bytes passed to `compile`
+(`TrinoLikePattern` also provides `pattern()`).
 
-The overload `parse(pattern, options)` takes the language's own options and
-applies the same pattern-syntax settings as `compile`. Settings that affect only
-compilation or matching, such as the memory budget, byte frequencies, and
-generated bytecode, have no effect. Every `TrinoRegexp.Options` setting affects
-only compilation or matching, so Trino's options never change the result.
-
-Both methods throw `RegexpParseException` for invalid syntax and unsupported
-pattern constructs, with the same error codes and byte offsets as `compile`.
-Neither the returned metadata nor a parse error retains the input Slice, and the
-metadata retains no matching engine. Parsing does not check the memory needed to
-compile or execute a pattern. SQL LIKE patterns have no capturing groups, so
-`TrinoLikePattern` has no `parse` method.
+The overload `parse(pattern, options)` applies the same syntax settings as
+`compile` and ignores compilation/matching settings such as `setMaxMemory`,
+`setByteFrequencies`, and `setGenerateBytecode` (so `TrinoRegexp.Options` never
+changes `parse` results). Both overloads throw `RegexpParseException` with the
+same error codes and byte offsets as `compile`. Neither `PatternInfo` nor a
+parse error retains the input `Slice` or any matching engine, and parsing does
+not check compilation memory limits. `TrinoLikePattern` has no capturing groups
+and no `parse` method.
 
 ### TeaVM
 
 The parsing API supports TeaVM JavaScript and Wasm GC. Applications can opt into
-`io.airlift.regulator.teavm.TeaVMParsingSupport` to substitute Slice's
-byte-array operations and include Regulator's pinned Unicode data. Register
-the providers as described in [tools/teavm](../../tools/teavm/README.md).
-Consumers use the normal Regulator and Slice APIs; there is no second parser
-or Unicode implementation.
-The JVM continues using Airlift Slice.
+`io.airlift.regulator.teavm.TeaVMParsingSupport` to substitute `Slice`'s
+byte-array operations and include Regulator's pinned Unicode data; register the
+providers as described in [tools/teavm](../../tools/teavm/README.md). Consumers
+use the normal Regulator and `Slice` APIs with no second parser or Unicode
+implementation, while the JVM continues using Airlift `Slice`.
 
-The substitution covers the operations reachable from parsing, including
-nonzero Slice offsets and UTF-8 diagnostics. Unsupported Slice operations fail
-TeaVM dependency checking rather than falling back to JVM code. Programs that
-use `JavaRegexp.parse` also include the character names for Java's `\N{name}`
-escapes. Full pattern compilation and matching remain JVM-only, as do the
-retained-size estimates.
+The substitution covers operations reachable from parsing, including nonzero
+`Slice` offsets and UTF-8 diagnostics; unsupported `Slice` operations fail TeaVM
+dependency checking rather than falling back to JVM code. Programs using
+`JavaRegexp.parse` also include the character names for Java's `\N{name}`
+escapes. Full pattern compilation, matching, and retained-size estimates remain
+JVM-only.
 
-## Compiled patterns
+## Generated bytecode
 
-Compile a pattern once and share the resulting `Re2` across threads:
+All five compilers offer `setGenerateBytecode(true)` in their `Options` (off by
+default) to compile an eligible pattern into a dedicated hidden JVM class during
+`compile` (never lazily on first use):
 
-```java
-Re2 pattern = Re2.compile(Slices.utf8Slice("(?<key>[a-z]+)=(?<value>[0-9]+)"));
-```
+- `Re2.Options.setGenerateBytecode(true)` — compiles an eligible pattern's scan
+  plan into a hidden class (Latin-1 and longest-match patterns have no scan plan
+  and are never eligible).
+- `RustRegexp.Options.setGenerateBytecode(true)` — compiles an eligible
+  pattern's scan plan into a hidden class.
+- `JavaRegexp.Options.setGenerateBytecode(true)` — compiles an eligible
+  pattern's scan plan into a hidden class.
+- `TrinoRegexp.Options.setGenerateBytecode(true)` — compiles an eligible
+  pattern's scan plan into a hidden class declaring its own `count`, `position`,
+  `extract`, `extractAll`, `split`, and `replace` (and `contains` when
+  `contains` runs the plan rather than a retained literal kernel); other
+  overloads delegate to these.
+- `TrinoLikePattern.Options.setGenerateBytecode(true)` — compiles the LIKE
+  pattern's `matches` into a hidden class, lacking one only if class generation
+  fails or would be too large for HotSpot to compile.
 
-Compilation copies the pattern bytes and snapshots the mutable `Re2.Options`.
-The default options use UTF-8, Perl-like RE2 syntax, leftmost-first matching,
-and a 24 MiB compilation, DFA-cache and capture-search budget. A non-positive
-public memory budget is rejected. Each capture search in progress also holds at
-most the forward program's two-thirds share of the budget in working memory at
-once, beside what the compiled pattern retains, plus a copy of at most 64
-capture slots when a caller buffer is longer than the pattern's groups. A
-`RegexpMatcher` keeps the workspace of each capture engine it has used, so one
-that has run both BitState and the NFA can retain up to about twice that share.
-A search without a matcher, such as `find` or `findResult`, borrows its BitState
-or NFA workspace from a pool the pattern keeps and gives it back afterward; the
-pool keeps at most eight workspaces for each engine, of at most that share
-together, and the pattern's `retainedSizeInBytes()` counts them. The budget does
-not include the compiled pattern's copy of its pattern bytes, caller-owned
-input, result objects, matcher capture buffers, replacement output, or
-collections returned by aggregate APIs.
-
-Invalid syntax throws `RegexpParseException`. Compilation resource failures
-throw `RegexpCompileException`; `RegexpCompileMemoryLimitException` identifies a
-configured memory-budget failure rather than JVM heap exhaustion, and reports
-a lower bound on the budget the pattern needs when one is proven (see
-[Limits and defaults](#limits-and-defaults)).
-
-In every language, the budget counts counted repetition as written out: `x{n}`
-costs n copies of `x`. Copies in a branch that simplification removes because
-it can never match are not counted, nor are the copies after the first of a
-repeated assertion or, in Java, of any body that matches only the empty string,
-which simplification cuts to one copy.
-
-A capture-free alternation of more than 64 nonempty literals, such as a
-dictionary of words, needs a budget sized by its literals rather than by its
-program. Trino keeps only the set for such a pattern, and compiles
-`english-10`, rebar's 43,029-word dictionary, from 2.63 MiB. RE2,
-Java, and Rust keep the program wherever it fits the budget, so `english-10`
-retains about 14.7 MB under a 96 MiB budget, and a set with its skip table
-counts on the set beside the program.
-Under a budget the program does not fit, such as any below about 23.9 MiB for
-`english-10`, they keep only the set instead of failing, and answer every
-operation from it. Such a pattern compiles where a temporary trie of all its
-literals fits the forward share, and then where the set and the list of
-literals that extend another fit it together. `english-10`
-compiles from 3.11 MiB, a budget its temporary trie sets, and then retains
-about 2.8 MB. RE2's longest-match mode and most case-insensitive literals
-always need the program.
-
-Compiled patterns are immutable and safe to share across threads. They do not
-need to be closed. A compiled pattern of any language, `Re2Set`, or filtered
-collection equals another of the same public type compiled from equal pattern
-bytes and equal option values, counting options that change only performance,
-such as the memory budget, so compiled patterns can serve as cache keys. An
-`Re2Set` or filtered collection compares its patterns in pattern ID order, and a
-filtered collection also compares its builder's minimum atom length and
-atom-search memory budget. Lazily built DFA caches belong to the compiled
-pattern and are reclaimed when it is no longer reachable. Their integer and
-object transition tables stay on the Java heap; only an eligible DFA's optional
-pointer table moves to native memory when native access is enabled. Native
-access is optional; when it is unavailable, the DFA keeps the same pointer table
-on the Java heap without a warning or initialization failure.
-
-### Retained memory
-
-`retainedSizeInBytes()` estimates the heap bytes an object retains now, plus the
-native memory of its live DFA pointer tables, as Trino's and Airlift's
-`getRetainedSizeInBytes` do; a DFA's pointer table is native only when native
-access is enabled. Every compiled pattern, `TrinoRegexp`, `Re2Set`, filtered
-collection, and `TrinoLikePattern` provides it. It counts the pattern bytes, the
-inputs of the compile, the programs and planned matchers, the DFA caches
-searches have built so far, each counted once however many routes share it, and,
-for a compiled pattern, the BitState and NFA workspaces its pool keeps for
-searches without a matcher, at most the forward share beside the budget. It
-reads the caches and the pool without a lock while other threads search, and the
-caches grow within the budget. Rarely, when concurrent growth or resets replace
-a DFA's tables throughout a read, the read reports that DFA's whole state budget
-in place of what its cache holds: a conservative over-report, not a leak.
-
-`maxMemoryBytes()` returns that budget: the value passed to `setMaxMemory`, or
-the default, and the `maxMemoryBytes()` a `RegexpCompileMemoryLimitException` or
-`RegexpMatchMemoryLimitException` for the same compile reports. Every compiled
-pattern, `TrinoRegexp`, and `Re2Set` provides it. Each pattern of a filtered
-collection keeps the budget of its options, and its atom search keeps the one
-its builder's `setAtomSearchMaxMemory` sets, 24 MiB by default. A filtered
-collection whose atom search did not fit that budget with its many-match DFA
-reports, from `atomSearchRequiredMaxMemoryBytes()`, a lower bound on the budget
-a rebuild needs for its atom search's DFA, exact when the atom search's program
-fit and only the DFA did not (see [Multi-pattern
-matching](#multi-pattern-matching)). `TrinoLikePattern` has no budget.
-
-The estimate leaves out:
-
-- Static tables every pattern shares, such as the Unicode data.
-- Matchers, which report their own size (see [Matching APIs](#matching-apis)).
-- Old DFA tables a search still reads after a reset, a growth, or the DFA
-  giving its pointer table back, until the search returns. For each search in
-  flight they hold up to that DFA's budget plus the paired rows or Java
-  pointer table they carried, so up to two budgets, as [Shared DFA
-  Concurrency](../../REGULATOR_DECISIONS.md#shared-dfa-concurrency) describes.
-- With native access, the native pointer tables that a reset, a growth, or
-  the budget rule replaced, until the JDK's cleaner frees them, within the bound
-  [Limits and defaults](#limits-and-defaults) gives.
-- Metaspace. [Generated bytecode](#generated-bytecode), off by default, gives a
-  pattern a hidden class, about 134 KB of metaspace for one measured pattern.
-- The state sets with which some LIKE patterns that combine `%` and `_` match.
-  No pattern owns them: each thread keeps one set, shared by every such
-  pattern it matches, sized for the largest. It holds about 12 bytes for each
-  state, one more than the characters and `_` after the pattern's leading
-  literal and before its trailing one, and never shrinks until the thread
-  ends.
-
-### Limits and defaults
-
-Within the budget, compilation and matching keep these limits:
-
-- Compilation caps instructions as RE2 does, and also charges each instruction
-  as flattening emits it. A forward program that outgrows its share of the
-  budget fails to compile, unless the pattern is a
-  [large literal set](../../REGULATOR_DECISIONS.md#large-literal-alternations)
-  that compiles without one as described above; a reverse program that does
-  not fit is dropped, and the pattern searches without one. A DFA that fails
-  to initialize is remembered, so later searches do not try to build it again.
-- Optional plans give way to the forward DFAs. Literal searches of up to 64
-  bytes outside Trino, the dot-star literal and byte-gap ordered-literal
-  matchers, the root skip, dense rows, and skip table of a large literal set,
-  OnePass tables needed only for Java's or Trino's final-line end anchors, the
-  bit-parallel position automaton, which searches in place of the Pike NFA once
-  the forward DFA cannot initialize or abandons a search, and in place of the
-  DFA for a boolean search that skips one that thrashed across calls, for a
-  pattern whose matches are bounded, assertion-free and never empty, and
-  required-byte checks are not kept when their memory would stop the
-  first-match or longest-match DFA from initializing. The literal searched
-  behind a leading assertion is kept only when the first-match and
-  longest-match DFAs both keep their minimum memory beside it, and the folded
-  run a find can search for in that literal's place only when they keep it
-  beside both, a minimum that leaves out a forward DFA's start-byte tables.
-  Other plans keep their memory whenever it fits.
-- In every language, boolean `contains` of a contained literal such as
-  `.*lit.*` and its dot-star literal spans search a window of fewer than 64
-  bytes with `Slice.indexOf` rather than the contains search.
-- A large literal set keeps dense transition rows for its states up to depth 3,
-  at a smaller depth where the rows' entries would pass 1 MiB or the set would
-  not fit its memory, and none where no depth fits.
-- A large literal set whose literals all have at least 4 bytes keeps a skip
-  table of 1 KiB to 64 KiB, built before the dense rows where it fits the set's
-  memory, and none where more than a quarter of its hashes have distance zero.
-  Searches of 64 bytes or more skip ahead by windows of at most 16 bytes. Their
-  trie walks may follow 4,096 edges plus two per byte passed, checked after
-  each failed walk, before the automaton takes the rest of the search.
-- A count or `forEachMatch`, or a Trino extract-all, split, or replacement,
-  whose dense finds switch to a
-  [match start set](../../REGULATOR_DECISIONS.md#match-start-set-for-dense-all-match-searches)
-  holds a bitset of at most 1 MiB, one bit a byte of the rest of its region,
-  and only while the operation runs. Only loops that use the engine's matcher
-  switch: a count that the pattern's own count route answers, and a Trino
-  operation a span matcher answers, never do. A caller's own `find()` loop never
-  switches, so a caller that wants the switch calls `forEachMatch`. The set is
-  charged to the reverse longest-match DFA's free memory, and only when it fits
-  half of it. The many-match DFA that collects the starts then borrows half of
-  what is left. The reverse longest-match DFA takes that loan back when it
-  needs the memory for its own states, or when a pass fills the collecting
-  DFA's cache; the collecting DFA, which builds its states within the loan,
-  never recalls it. A pass already running on a retired collecting DFA
-  finishes on it. Until the collector finds that DFA unreachable, its loan
-  stays counted and no new loan is made, so the reverse memory holds at most
-  one retired loan beyond its share. The pattern's `retainedSizeInBytes()`
-  counts the set while it is held.
-- Every program with at most 32,767 output lists can use BitState, where RE2
-  allows only programs of at most 512 instructions, so the text limit, not
-  program size, decides which spans BitState captures. An anchored BitState
-  search may use a visited bitmap of up to 256 KiB, where RE2 stops at
-  256 Kibit, so a longer span is captured in one pass; unanchored searches
-  keep RE2's bitmap. Compilation lowers BitState's text limit until its
-  bitmap, slots, job stack, and objects fit the forward program's share.
-- The bit-parallel position automaton admits a program of at most 512 byte
-  positions whose fan-in groups, each testing every word of state, make at
-  most 32 word tests a byte. The window around the earliest match end that it
-  hands on runs on BitState only where the window fits BitState's text limit
-  and its visited bitmap is at most 8 KiB, and otherwise on the Pike NFA.
-- An NFA capture search whose workspace does not fit the forward program's
-  share runs several passes, each tracking group zero and a window of capture
-  slots, which together report what one pass would.
-- With native access, each DFA counts a pointer-table segment that a reset, a
-  growth, or the budget rule replaces until the collector finds it
-  unreachable, and allocates a new segment only while its counted segments
-  total at most twice that size. A DFA's counted native memory thus stays
-  within three times its newest segment, and the native memory it holds
-  exceeds that only by segments the JDK's cleaner has not yet freed. A
-  replacement that would push the counted superseded segments past twice the
-  new segment's size leaves searches on Java object rows until the count
-  falls.
-
-A pattern that does not compile within its budget reports a lower bound on the
-budget it needs when one is proven. The `RegexpCompileMemoryLimitException`
-message then ends "the pattern needs a larger memory budget, at least N MiB",
-rounded up to MiB, to KiB below 1 MiB, or to bytes below 1 KiB, so the figure is
-never below the bound, and `requiredMaxMemoryBytes()` returns the unrounded
-bound in bytes, or an empty optional when there is none. No budget below that
-unrounded bound compiles the pattern by any route it can take, including the
-literal sets and fixed-width matchers some patterns compile to in place of a
-program. Where the check that failed measures what it needs, as for the
-flattened program, a long prefix's shift table, a capture plan, or an `Re2Set`'s
-DFA, the unrounded bound is often the least budget that compiles, and it covers
-a compact class counter where the counter would take the program's place. Where
-the instruction limit stopped compilation, it is counted from the instructions
-the pattern surely compiles to. A larger budget may still be needed, since a
-later step can need more than the step that failed, and the DFAs may need more
-to search at full speed without resetting their caches. An `Re2Set` whose
-program is rejected has a wider gap: its figure counts the program alone,
-without the start-up reserve its many-match DFA needs to build. That reserve
-must hold twenty states as the DFA's initialization gate sizes them, without
-match IDs, and separately what a cache reset restores, so a retry with the
-figure can need two or more times as much, at any set size. A set whose program
-fits but whose DFA does not reports the least budget that builds it, and a
-compiled pattern has no such gap. When no bound beyond the rejected budget is
-proven, the message gives no figure. A pattern that no route can compile within
-the largest program reports that it is too large to compile at any memory
-budget.
-
-### Byte frequencies
-
-Unanchored searches that scan for one probe byte of a case-sensitive literal,
-such as a plain literal pattern or a pattern's leading literal, probe its first
-byte unless the caller chooses a byte distribution with `setByteFrequencies` on
-`Re2.Options`, `TrinoRegexp.Options`, `JavaRegexp.Options`, or
-`RustRegexp.Options`. The default, `ByteFrequencies.uniform()`, keeps
-first-byte scanning. The distribution also ranks the folded byte pairs and
-folded runs that case-insensitive prefix scans probe, decides whether a find
-scans for a folded run behind the literal of a leading assertion in place of
-that literal, under any case folding, and admits a three-byte run only when its
-first byte is an ASCII letter it rates rare, counting both cases, using English
-text frequencies under the default. A distribution that matches the searched
-data lets the search scan for a rarer byte of the literal instead. Outside scan
-plans, `RustRegexp`, `Re2`, and `JavaRegexp` move the scan only for a
-multi-byte literal whose first byte is ASCII; scan plans (Trino, RE2, Java, and Rust) also
-move it for a plan's leading literal led by a non-ASCII byte. Byte frequencies
-do not affect any language's contains of a contained literal such as `.*lit.*`,
-which scans for the first and last bytes of a literal of two or more bytes
-together in a window of at least 64 bytes when that search fits beside the
-forward DFAs and otherwise, as for a one-byte literal, uses `Slice.indexOf`,
-nor any language's dot-star literal spans, which share that search, nor ordered
-literals such as `a(?s:.*)b` in any language whose gaps there read any bytes,
-which use the same scan, nor the start literal filter of a pattern that
-begins with a few literals, the start class filter of one that begins with a few
-narrow classes, an inner literal search's set filter, its choice of a rare class
-pair, the window literal search's choice of its literal, such as `river` in
-`Tom.{10,25}river|river.{10,25}Tom`, the choice and short-window scan of the
-bytes every match holds, or a fixed-width pattern's choice of the position whose
-first bytes it scans for, which always estimate with English text frequencies,
-nor the bytes probed by the scan for the literal behind a leading assertion,
-which scans for its first and last bytes, or, in vector scans of a literal led
-by a multibyte UTF-8 character that ends before the literal's last byte, that
-character's last byte and the literal's last byte, and in vector scans of a
-periodic literal, whose smallest period is more than one byte and at most half
-its length, the first two adjacent bytes that differ from that pair's first byte
-on; the distribution decides only whether a folded run replaces that literal.
-A distribution that does not match the data can make literal scans several times
-slower per byte than first-byte scanning, because it moves the scan onto bytes
-that are common in the searched text; it never changes what matches, and the
-cost stays linear in the input. The choices are:
-
-- `ByteFrequencies.builder()`, which learns from sample Slices of the caller's
-  own data and is the most reliable choice. A few hundred kilobytes of whole
-  lines sampled across the data is a good sample.
-- `ByteFrequencies.fromCounts(counts)`, which uses 256 byte counts.
-- `ByteFrequencies.englishText()` for English prose and `ByteFrequencies.json()`
-  for JSON documents, measured on pinned public English corpora and JSON example
-  files. `tools/byte-frequencies` regenerates both preset tables from their
-  sources.
-- `ByteFrequencies.uniform()`, the default.
-
-Learned and counted distributions may move the scan to any byte after the
-first, including punctuation, digits, and bytes at or above `0x80`. Every
-preset probes only ASCII bytes. The distribution affects only search speed,
-never results, and the compiled pattern does not retain it:
-
-```java
-ByteFrequencies frequencies = ByteFrequencies.builder()
-        .add(sampleLogLines)
-        .build();
-Re2 pattern = Re2.compile(
-        Slices.utf8Slice("user=(\\w+)"),
-        Re2.Options.defaults().setByteFrequencies(frequencies));
-```
-
-### Generated bytecode
-
-`Re2.Options.setGenerateBytecode(true)`,
-`JavaRegexp.Options.setGenerateBytecode(true)`, and
-`RustRegexp.Options.setGenerateBytecode(true)` are options, off by default,
-that compile an eligible pattern's scan plan into its own hidden class. Results
-are unchanged; `usesGeneratedBytecode()` reports whether the pattern has such a
-class. A pattern's class is generated inside `compile`, never on first use. A
-pattern that is not eligible, or whose class cannot be generated, compiles as
-it does without the option.
-
+Regex scan plans require a pattern that cannot match empty. Operations
+outside the plan keep their usual routes. Results are identical whether
+bytecode is generated or not.
+`usesGeneratedBytecode()` reports whether the pattern has a generated class;
+ineligible patterns or patterns whose class cannot be generated compile normally.
 `Re2`, `TrinoRegexp`, `JavaRegexp`, `RustRegexp`, and `TrinoLikePattern` are
-sealed classes that callers cannot extend, and `compile` may return a subclass
-of the class it is called on, such as a pattern's generated class.
+sealed classes that callers cannot extend, and `compile` may return a generated
+or specialized subclass.
 
 ### Binding a compiled pattern
 
-A caller that holds one pattern as a constant, such as a query engine that
-generates code for each query, binds the public method it calls to the pattern
-itself:
+A caller holding a pattern as a constant — such as a query engine generating
+code per query — binds the public method directly to the compiled pattern
+instance:
 
 ```java
 MethodHandle find = MethodHandles.publicLookup()
@@ -431,507 +665,295 @@ MethodHandle extract = MethodHandles.insertArguments(
         group);
 ```
 
-The same binding works for every language, `Re2`, `JavaRegexp`, `RustRegexp`,
-`TrinoRegexp`, and `TrinoLikePattern`, whether or not the pattern has a
-generated class. Look the method up on the public class: a generated class is
-hidden, so it cannot be resolved by name. A pattern with generated bytecode is
-an instance of its generated class, which declares its own entries for the
-operations that reach its scan plan, with each route fixed when the class is
-generated. When the bound handle is a constant at the call site, for example a
-class-data constant of the caller's own hidden class, the JIT sees the
-pattern's exact class and can inline that entry, so the call site shares no
-dispatch or profile with other patterns. The binding guarantees a direct call
-into the pattern's own code with no dispatch, not that the entry is always
-inlined: C2's size heuristics may decline to inline a large entry, which it
-then calls directly. A matcher's iteration is not a bound call: the matcher
-reaches the pattern through an ordinary field, so its call site is shared by
-every pattern. An argument the caller fixes when it binds, such as an extract
-group, goes in with `insertArguments`. Every entry checks its arguments as the
-public method does, and the JIT drops a check whose outcome it already knows
-at the call site, such as the range check of a constant group or the null
-check of an input the caller has already tested.
+Binding works identically for all five compilers (`Re2`, `RustRegexp`,
+`JavaRegexp`, `TrinoRegexp`, and `TrinoLikePattern`), whether or not the pattern
+uses generated bytecode. Always look up the method on the public class: a
+generated class is hidden and cannot be resolved by name.
+
+A pattern with generated bytecode is an instance of its hidden class, whose
+entry points fix each route at compile time. When the bound `MethodHandle` is a
+constant at the call site (for example, a class-data constant of the caller's
+own hidden class), the JIT can see the exact receiver class and inline the
+entry with no megamorphic dispatch or shared profile. C2 can also call a large
+entry directly when its size heuristics decline to inline it. In matcher
+iteration (`RegexpMatcher` or `TrinoRegexpMatcher`), the matcher reads the
+pattern from a field, so different patterns share the same call site.
+
+Fix constant arguments such as an extract group with
+`MethodHandles.insertArguments`. Generated entries perform the same argument
+checks as the public methods, and the JIT can eliminate checks whose outcomes are
+known at the call site (such as a constant group's range check or a null check
+the caller already ran).
+
+## Byte frequencies
+
+By default, unanchored searches that probe a single byte of a case-sensitive
+literal (such as a plain literal or a pattern's leading literal) probe its first
+byte. Call `setByteFrequencies(frequencies)` on `Re2.Options`,
+`RustRegexp.Options`, `JavaRegexp.Options`, or `TrinoRegexp.Options` to supply a
+byte distribution matching your data so the scanner can probe a rarer byte
+instead:
+
+```java
+ByteFrequencies frequencies = ByteFrequencies.builder()
+        .add(sampleLogLines)
+        .build();
+Re2 pattern = Re2.compile(
+        Slices.utf8Slice("user=(\\w+)"),
+        Re2.Options.defaults().setByteFrequencies(frequencies));
+```
+
+Available distributions:
+
+- `ByteFrequencies.builder()` — learns from sample `Slice`s of your own data
+  (most reliable; a few hundred kilobytes of whole lines sampled across the
+  data is a good sample). May probe any byte after the first, including
+  punctuation, digits, and bytes `>= 0x80`.
+- `ByteFrequencies.fromCounts(counts)` — builds from a `long[]` of 256
+  nonnegative byte counts. Like a learned distribution, it can move the
+  probe to any byte after the first.
+- `ByteFrequencies.englishText()` and `ByteFrequencies.json()` — presets
+  measured on pinned public English corpora and JSON examples (regenerated via
+  `tools/byte-frequencies`). These presets move a single-byte probe only to
+  an ASCII byte. The original first byte can be non-ASCII.
+- `ByteFrequencies.uniform()` — the default; keeps first-byte scanning for
+  case-sensitive single-byte probes.
+
+What `setByteFrequencies` affects:
+
+- **Case-sensitive single-byte literal probes.** Outside scan plans, `Re2`,
+  `JavaRegexp`, and `RustRegexp` move the probe only for a multi-byte literal
+  whose first byte is ASCII; scan plans (in all four regex languages) can also
+  move the probe for a leading literal starting with a non-ASCII byte.
+- **Case-insensitive prefix scans and folded runs.** Ranks the folded byte pairs
+  and folded runs probed by case-insensitive prefix scans, decides whether a
+  find scans for a folded run behind a leading assertion's literal in place of
+  that literal (under any case folding), and admits a three-byte run only when
+  its first byte is an ASCII letter rated rare (counting both cases, falling
+  back to `englishText()` under the `uniform()` default).
+
+What `setByteFrequencies` does **not** affect:
+
+- Contained-literal searches (`.*lit.*`) and dot-star literal spans probe the
+  first and last bytes together for literals of two or more bytes in windows
+  of at least 64 bytes when the search fits its budget
+  (see [Limits and defaults](#limits-and-defaults)). Otherwise they use
+  `Slice.indexOf`.
+- The ordered-literal matcher (for example, RE2's `a\C*b`) probes both ends
+  of each multi-byte literal even in short windows and scans directly for
+  single-byte literals.
+- Start literal filters, start class filters, inner-literal set filters,
+  inner-literal rare class pairs, window-literal selection (such as `river` in
+  `Tom.{10,25}river|river.{10,25}Tom`), required-byte selection and short-window
+  scans, fixed-width candidate-position selection, and the choice of a class
+  counter for counting a single member always use English text frequencies.
+- The bytes probed by a scan for the literal behind a leading assertion — these
+  probe the literal's first and last bytes (or, in vector scans of a literal led
+  by a multibyte UTF-8 character ending before the last byte, that character's
+  last byte and the literal's last byte; or, in vector scans of a periodic
+  literal whose smallest period is `> 1` and `<= length / 2`, the first two
+  adjacent bytes that differ from that pair's first byte on). The distribution
+  decides only whether a folded run replaces that literal.
+
+A mismatched distribution can make literal scans several times slower per byte
+than first-byte scanning by probing bytes that are common in the input. It
+never changes results or the linear cost of the scan. Compilation chooses
+the probe offsets and retains the `ByteFrequencies` instance for equality
+comparison with other compiles (presets are shared and add zero
+retained bytes; learned and custom distributions are counted in
+`retainedSizeInBytes()`).
 
 ## Runtime acceleration
 
-Regulator works without special JVM flags. Two optional flags enable faster
-paths without changing results:
-
-```text
---add-modules jdk.incubator.vector
---enable-native-access=ALL-UNNAMED
-```
-
-Enable both; the
-[FAQ](../FAQ.md#should-i-enable-the-vector-api-or-native-access) explains
-the benefit of each.
-
-Resolving `jdk.incubator.vector` enables vectorized candidate scanning for
-eligible long searches when the JVM's preferred byte vector holds 16 to 64
-bytes. Without the module, or on a JVM whose vectors fall outside the supported
-16-to-64-lane range, such as one run with `-XX:MaxVectorSize=8`, the same
-searches use scalar or SWAR scanners.
-
-Every DFA keeps its transitions in Java object rows, heap arrays whose entries
-reference the next state's row. Eligible DFA searches may also use an optional
-internal pointer table of DFA transition entries, each eight bytes. Its initial
-row-rounded capacity is based on the DFA graph already built; it grows
-geometrically when useful, remains charged to the existing DFA budget, and is
-reclaimed with the compiled pattern. A table that a reset or growth replaces,
-or that the DFA gives back, becomes reclaimable once in-flight searches finish,
-and under memory pressure the table can be withheld, leaving searches on Java
-object rows until it is allocated again. A DFA that would otherwise fall back
-to the NFA for resetting too often gives the table back instead, and so may a
-DFA whose budget cannot hold a new state while the table takes a large share of
-it: rather than resetting, it keeps its states and goes on with Java object
-rows. Either way, its searches stay on object rows for the rest of the compiled
-pattern's life. [Bounded DFA Pointer Transition
-Table](../../REGULATOR_DECISIONS.md#bounded-dfa-pointer-transition-table) gives
-the rule and its trade-offs.
-
-Native access puts the table in a small native-memory allocation whose entries
-are row addresses. This uses native memory, not native code, a JNI library, or
-a file. The API never exposes native pointers. Patterns, inputs, captures, and
-results remain Java and Slice data. Without native access, the same pointer
-table is a Java array whose entries are row offsets, which cost an addition per
-transition, and no warning or initialization failure occurs.
-
-Either table avoids following Java object references for rows and decoding
-compressed references on each transition. This mainly helps DFA-heavy
-operations. The
-[benchmark report](https://airlift.github.io/regulator/benchmarks/) compares
-native and pure-Java execution on every target architecture.
-
-These options may be enabled independently. They change execution strategy, not
-pattern syntax, matching semantics, capture boundaries, or failure behavior.
-
-## Matching APIs
-
-Call matching methods on the compiled pattern, passing the input to search:
-
-```java
-Slice input = Slices.utf8Slice("user=alice key=42");
-
-if (pattern.find(input)) {
-    // The compiled pattern matched somewhere in input.
-}
-```
-
-Choose a method based on the result you need. These are instance methods on
-the compiled `pattern`:
-
-| Requirement | API | Capture allocation |
-|---|---|---|
-| Match anywhere | `pattern.find(input)` | None |
-| Match at the beginning | `pattern.lookingAt(input)` | None |
-| Match complete input | `pattern.matches(input)` | None |
-| Repeated matching | `pattern.matcher(input)` | One reusable buffer and workspaces |
-| Every match's span | `pattern.forEachMatch(input, consumer)` | One matcher a call |
-| Caller-owned captures | `pattern.findInto(input, groups)` | None for a buffer of the pattern's size |
-| Immutable result | `pattern.findResult(input)` | One capture array |
-
-A UTF-8 RE2 pattern that can match empty and is compiled with
-`setUtf8EmptyMatchBoundaries(true)` allocates a two-element span array in
-`find` and in other searches given no capture array, unless the search is
-anchored at a character boundary.
-
-The `lookingAtInto`, `matchesInto`, `lookingAtResult`, and `matchesResult`
-methods provide the corresponding beginning-of-input and complete-input forms.
-The same boolean, caller-buffer, result, range, and reusable-matcher forms are
-available from `JavaRegexp` and `RustRegexp`.
-
-Use `MatchResult` when capture values are needed without repeated matching:
-
-```java
-MatchResult result = pattern.findResult(input);
-if (result != null) {
-    Slice key = result.groupSlice("key");
-    Slice value = result.groupSlice("value");
-}
-```
-
-Use `RegexpMatcher` to iterate over non-overlapping matches while reusing its
-capture storage and execution workspaces:
-
-```java
-RegexpMatcher matcher = pattern.matcher(input);
-while (matcher.find()) {
-    Slice key = matcher.group("key");
-    Slice value = matcher.group("value");
-}
-```
-
-Use `forEachMatch` when only the match boundaries are needed. It passes each
-match's byte offsets to a `MatchSpanConsumer`, in the order and with the empty
-matches a `find()` loop of `pattern.matcher(input, 0)` produces. A consumer
-that returns `false` stops the operation after that match; an exception it
-throws propagates. The operation owns its loop, so the input must not change
-until it returns, as a Rust `find_iter` borrows its haystack. In return, dense
-matches may switch to a
-[match start set](../../REGULATOR_DECISIONS.md#match-start-set-for-dense-all-match-searches),
-which a caller's `find()` loop never does, since the caller may change the
-input between finds. `TrinoRegexp` has the same operation with Trino's rules.
-
-```java
-long[] matchedBytes = new long[1];
-pattern.forEachMatch(input, (start, end) -> {
-    matchedBytes[0] += end - start;
-    return true;
-});
-```
-
-Caller-owned capture arrays contain byte-offset pairs:
-
-```java
-int[] groups = new int[2 * (pattern.capturingGroupCount() + 1)];
-if (pattern.findInto(input, groups)) {
-    int matchStart = groups[0];
-    int matchEnd = groups[1];
-}
-```
-
-```text
-[group0Start, group0End, group1Start, group1End, ...]
-```
-
-The array length must be even and include group zero. A `null` array requests a
-boolean-only match. Groups that did not participate, and captures beyond the
-pattern's group count, are written as `-1, -1`.
-
-Range overloads such as `pattern.find(input, start, end)` search `[start, end)`
-but retain the complete Slice as context for anchors and boundary assertions.
-Their offsets remain relative to the complete logical Slice. Named range
-overloads are available for boolean, caller-buffer, and immutable-result
-matching. For Java patterns a range behaves like a JDK matcher region with
-transparent, non-anchoring bounds. In contrast,
-`matcher.reset(input, start, end)` makes the region itself the assertion
-context, matching a logical Slice view without allocating one on DFA-only paths.
-For Rust patterns a region keeps the complete Slice as context; see
-[Rust regexp](languages/RUST_REGEXP.md#matching). For Java patterns a region
-is the context, except that, as in the JDK, `$` and `\Z` do not match at the
-start of a nonempty region that splits a CR LF (without `(?d)`); see
-[Java regexp](languages/JAVA_REGEXP.md#matching).
-
-`RegexpMatcher` is mutable and not thread-safe. Its capture buffer and execution
-workspaces are reused across `find`, `matches`, `lookingAt`, and `reset` calls.
-`reset(input, start, end)` restricts matching without constructing a Slice view.
-As the JDK's `Matcher.find(int)` does, `find(int)` resets the region to the
-whole input and searches from the given offset, which may be anywhere in the
-input, its end included. A failed `find`, `matches`, or `lookingAt` leaves the
-next `find()` to search again from the end of the last match, or from the
-region start when nothing has matched since the last reset. For Java and Trino
-patterns, and RE2 patterns by default, `find()` with `^` on `ab` alternates
-between a match and a failure. For `^` on `ab`, Rust returns the initial empty
-match once; subsequent `find()` calls fail, as they do for an RE2 pattern
-compiled with `setEmptyMatchAfterMatch(false)`, which skips an empty match
-where the previous match ended. A `find()` right after an empty match at the
-region end fails without searching, as the JDK's does, so the next `find()`
-fails too. A `while (matcher.find())` loop still stops at the first failure.
-After a failure inside quantified atoms, Java patterns can resume elsewhere
-than the JDK does; see [Java regexp](languages/JAVA_REGEXP.md#matching).
-All exposed offsets remain relative to the complete logical input Slice, not the
-region and never the backing array.
-
-`retainedSizeInBytes()` on `RegexpMatcher` and `TrinoRegexpMatcher` estimates
-what the matcher retains beyond its pattern and input: its capture buffer, the
-map of group names it keeps when it keeps fewer groups than its pattern, the
-workspace of each capture engine it has used, and its cursors. The pattern's
-caches are shared by every thread, so count a shared pattern once and each
-thread's matcher separately, as
-[How threads share a pattern's memory](MEMORY_USAGE.md#how-threads-share-a-patterns-memory)
-describes.
-
-`MatchResult` is an immutable snapshot. Group Slices are zero-copy views and
-therefore retain the input's backing storage. An unmatched group returns `null`
-from group access and `-1` from boundary and length access. Numeric group parsing
-throws `NumberFormatException` for unmatched, malformed, or out-of-range values.
-
-## Relationship to Java regex
-
-Like `java.util.regex`, Regulator separates the compiled pattern from mutable
-matcher state. `find`, `lookingAt`, and `matches` have the same high-level
-meanings. Share a compiled `Re2` across threads, but keep a separate
-`RegexpMatcher` for each thread.
-
-The APIs are familiar, but their representations and capabilities differ:
-
-| Concern | `java.util.regex` | This API |
-|---|---|---|
-| Pattern and input representation | `String` pattern and `CharSequence` input | `Slice` pattern and input |
-| Position unit | UTF-16 code-unit offset | Byte offset relative to the logical Slice |
-| Captures | `String` values from a mutable `Matcher` or `MatchResult` | Zero-copy Slice views, mutable matcher state, immutable result, or caller-owned `int[]` bounds |
-| One-shot matching | Create a matcher, then call `find`, `lookingAt`, or `matches` | The same matcher form plus direct methods on the compiled `Re2` |
-| Repeated matching | Mutable `Matcher` | Mutable `RegexpMatcher` with reusable captures and execution workspaces |
-| Replacement grammar | `$1`, `${name}`, and backslash escaping | Native RE2 grammar in `Re2`; Trino's Java-style grammar in `TrinoRegexp`; no replacement API in `JavaRegexp` or `RustRegexp` |
-| Convenience adapters | Splits, streams, predicates, and `CharSequence` regions | Allocation-conscious Slice matching, caller-owned capture buffers, multi-pattern matching, and Trino operations |
-| Worst-case execution | Ordered backtracking can take exponential time | RE2 execution uses bounded memory, and each search is linear in its input, except that RE2's opt-in `setUtf8EmptyMatchBoundaries(true)` can make one search quadratic; operations over every match repeat it from each match end, or one character past an empty match (see the [execution contract](languages/UNSUPPORTED_FEATURES.md#current-execution-contract)) |
-
-### Pattern languages
-
-`Re2`, `TrinoRegexp`, `JavaRegexp`, and `RustRegexp` are separate compilers
-for different pattern languages. They use the same matching engine after
-compilation. Their patterns of a few common extraction shapes also select a
-[scan plan](../benchmarks/SCAN_PLAN.md), which runs those shapes over the
-input bytes. A plan agrees with the ordinary engine on valid UTF-8 and
-malformed input alike.
-
-Java `(?U)` and character-class intersection are examples of syntax whose
-meaning depends on the language. Consult the
-[RE2](languages/RE2.md), [Trino regexp](languages/TRINO_REGEXP.md),
-[Java regexp](languages/JAVA_REGEXP.md), [Rust regexp](languages/RUST_REGEXP.md),
-and [Trino LIKE](languages/TRINO_LIKE.md) references for exact boundaries.
-
-`JavaRegexp.Options` exposes the supported Java compile flags without requiring
-an integer flag mask:
-
-```java
-JavaRegexp javaPattern = JavaRegexp.compile(
-        patternBytes,
-        JavaRegexp.Options.defaults()
-                .setCaseInsensitive(true)
-                .setUnicodeCase(true)
-                .setMultiline(true));
-```
-
-The options also cover Unix lines, comments, literal patterns, dot-all, and
-Unicode character classes. Compilation copies the pattern and snapshots the
-mutable options. Inline Java flags can still enable or disable the corresponding
-mode for the complete pattern or a scoped group.
-
-`RustRegexp.Options` exposes the crate's `RegexBuilder` settings the same way,
-with the Java names where the concept is the same, such as `setMultiline` and
-`setComments`. `RustRegexp` returns the same `RegexpMatcher`, which applies the
-crate's empty-match and assertion-context rules to Rust patterns.
-
-## Rewrites
-
-Call `pattern.replaceFirst(input, rewrite)`, `pattern.replaceAll(input, rewrite)`,
-or `pattern.extract(input, rewrite)` to apply native RE2 rewrite syntax:
-`\0` through `\9` reference groups and `\\` writes a backslash. Invalid syntax
-or an unavailable capture reference throws `RegexpRewriteException`. No match is
-not an error: `replaceFirst` returns the original Slice, `replaceAll` reports zero
-replacements, and `extract` returns `null`.
-
-This grammar is intentionally separate from `TrinoRegexp`, which implements
-Trino's Java-style `$1` and `${name}` replacement syntax.
-
-## Multi-pattern matching
-
-Multi-pattern matching is useful when the same input must be checked against a
-collection of rules, signatures, or filters. `Re2Set` compiles the patterns into
-one program and reports which pattern IDs matched, avoiding a separate regular
-expression search for every pattern.
-
-`Re2Set.Builder` assigns stable integer pattern IDs and produces an immutable
-many-match DFA:
-
-```java
-Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-int errorId = builder.add(Slices.utf8Slice("error"));
-int warningId = builder.add(Slices.utf8Slice("warning"));
-Re2Set patterns = builder.build();
-
-int[] matches = patterns.matchingPatternIds(input);
-```
-
-`matchesAny` is allocation-free after the DFA is warm, and so is
-`matchingPatternIds` for an input no pattern matches. For a matching input,
-`matchingPatternIds` allocates one working array of 65 ints plus one per 32
-patterns, rounded up, and its primitive result array, whose ordering is
-unspecified. A set that built never fails a search for memory: `build()` refuses
-a set whose many-match DFA, after its initial tables, has no room for three of
-the largest states it can reach, counting every match ID, plus the state hash
-table a reset keeps. That is everything a full cache's reset must restore, so
-both operations go on through resets. They keep
-`RegexpMatchMemoryLimitException` as a defensive check; it reports an internal
-invariant failure, not a budget outcome to plan for.
-
-A set reports which patterns match, not where, so it cannot skip an empty match
-the way `setUtf8EmptyMatchBoundaries(true)` asks. A UTF-8 `FIND` set built with
-that option rejects, in `add`, a pattern whose structure allows an empty match,
-such as `\B` or `a*`, with `IllegalArgumentException`, even one such as
-`\b\B|a` whose assertions never hold together. A `LOOKING_AT` or `FULL` set
-matches only at the input start, a character boundary, so it accepts every
-pattern. A set ignores `setEmptyMatchAfterMatch`.
-
-A filtered collection is for much larger pattern collections, filtered by the
-literal atoms each pattern requires. Each language below has its own, which
-parses and compiles its patterns as that language's compiler does, and
-`pattern(id)` returns them as that compiler's pattern type:
-
-| Language | Collection | Options | Pattern type |
-|---|---|---|---|
-| RE2 | `FilteredRe2` | `Re2.Options` | `Re2` |
-| Java | `FilteredJavaRegexp` | `JavaRegexp.Options` | `JavaRegexp` |
-| Rust | `FilteredRustRegexp` | `RustRegexp.Options` | `RustRegexp` |
-| Trino | `FilteredTrinoRegexp` | `TrinoRegexp.Options` | `TrinoRegexp` |
-
-The collections share the matching operations described here, and each
-verifies every candidate the prefilter accepts with the candidate's own pattern,
-against the original input. Only `FilteredRe2` has an encoding and static
-canonicalization helpers: its builder rejects patterns with mixed UTF-8 and
-Latin-1 options, and `encoding()` reports the one its patterns use. The other
-collections canonicalize text as UTF-8. A `FilteredRustRegexp` can hold patterns
-of both the string and byte modes, and verifies each candidate in its own mode.
-A `FilteredTrinoRegexp`'s `firstMatchResult` returns the first match of the
-first matching pattern in ID order, with every capturing group, found with a
-`TrinoRegexpMatcher`, since a `TrinoRegexp` has no `findResult`.
-
-```java
-FilteredRe2.Builder builder = FilteredRe2.builder();
-builder.add(Slices.utf8Slice("(?i)firefox/(\\d+)"), Re2.Options.defaults());
-builder.add(Slices.utf8Slice("chrome/(\\d+)"), Re2.Options.defaults());
-FilteredRe2 rules = builder.build();
-
-int[] matches = rules.matchingPatternIds(input);
-FilteredRe2.PatternMatch first = rules.firstMatchResult(input);
-```
-
-Each pattern keeps the compile budget of its options, which also bounds its
-prefilter's expansion: a pattern whose expansion exceeds it is left unfiltered
-and considered for every text.
-
-`build()` compiles an atom search beside the patterns: an `Re2Set` in `FIND`
-mode with one quoted member for each atom, in the collection's encoding, whose
-member ID is the atom's index in `atoms()`. A collection without atoms has no
-atom search. The atom search's budget is `setAtomSearchMaxMemory`, 24 MiB by
-default, and takes part in equality. When the atom search with its many-match
-DFA exceeds that budget, `build()` drops the DFA and keeps the atom search's
-program alone, within the same budget, and searches it with the NFA. That search
-finds the same atoms, more slowly: its work at each text byte grows with the
-atom count, since the program's start holds every atom and the NFA re-enters it
-at each byte, and each call allocates working memory sized to the atom program.
-When even the program exceeds the budget, as at a budget of one byte, or the
-compiler's instruction limit, the collection builds without an atom search: the
-methods taking found atom IDs work, and `matchingPatternIds(input)` and
-`firstMatchResult(input)` throw `IllegalStateException` naming the budget and,
-when compilation proved one, a lower bound on the budget the atom search needs,
-or naming the instruction limit, which no budget lifts. Whether the collection
-fell back to the NFA or has no atom search, `atomSearchRequiredMaxMemoryBytes()`
-reports a lower bound on the budget a rebuild needs for its atom search's DFA,
-exact when the program fit and only the DFA did not. It is empty when the atom
-search was built with its DFA, when there are no atoms, and when no figure is
-known, as for an atom search past the instruction limit. `retainedSizeInBytes()`
-counts the atom search, including the many-match DFA cache its searches build,
-or the NFA tables of an atom search without its DFA. `matchingPatternIds(input)`
-and `firstMatchResult(input)` canonicalize a copy of the input, run the atom
-search on it, and verify the candidates. `matchingPatternIds` returns every
-matching pattern's ID, ascending. `firstMatchResult` searches candidates in ID
-order and returns the first pattern that matches with its `MatchResult`, or
-`null`. For a candidate with capturing groups that qualifies for an anchored
-capture search, `firstMatchResult` first runs `find` (`contains` in Trino). A
-miss rules the candidate out; a match runs a second search for the captures,
-which can skip the DFA when the text fits OnePass or BitState. Like `Re2Set`'s
-operations, neither fails because the atom-search budget runs out once the
-collection has built its atom search, with its DFA or without. That budget does not cover the canonical copy of the
-input, which a collection with atoms makes on every call, so the copy must fit
-in the heap and in one Java array; a collection without atoms makes no copy.
-
-A caller with its own atom scanner uses the two-step methods instead. The
-compiled collection exposes the distinct canonical atoms through `atoms()`;
-they and their IDs can differ from upstream `FilteredRE2`'s, as
-[Prefilter Atoms](../../REGULATOR_DECISIONS.md#prefilter-atoms) records. The
-caller scans `filtered.canonicalizeText(input)` for those atoms, then passes the
-found atom IDs to `potentialPatternIds`, `matchingPatternIds`, or
-`firstMatchingPatternId`, which ignore IDs that name no atom and count a
-repeated ID once. A surrogate code point, which an RE2 pattern can name, such as
-`\x{D800}`, gives no atom; a literal holding one requires the runs beside it.
-
-Each collection canonicalizes atoms and text with its language's case folding,
-as [Language-Specific Filtered
-Collections](../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
-describes. A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
-`FilteredRe2` lowercases ASCII letters only. `FilteredJavaRegexp` uses Java's
-case classes, so the dotted capital I and dotless small i of Java's case class
-of i canonicalize to i. `FilteredRustRegexp` uses the simple case folding of a
-UTF-8 `FilteredRe2`, which the Rust crate shares. A byte above 0x7F that a Rust
-byte-mode pattern matches as a raw byte, such as `(?-u:\xFF)`, gives no atom, so
-`(?-u:\xC3\x89)xyz` has the single atom `xyz`. `FilteredTrinoRegexp` uses
-Trino's full case folding, under which `ß` canonicalizes to `ss`, because a
-Trino case-insensitive literal matches multi-character folds: `(?i)strasse` has
-the atom `strasse` and matches `straße`, which canonicalizes to `strasse`. A
-case-sensitive literal folds in its atom too, so `straße` also has the atom
-`strasse`. A UTF-8 canonical copy can be longer than its input, up to three
-times as long under Trino's full folding.
-
-## Trino SQL LIKE
-
-`TrinoLikePattern` compiles Trino SQL LIKE syntax independently from RE2
-regular-expression syntax. See the
-[Trino SQL LIKE language reference](languages/TRINO_LIKE.md) for the complete
-contract.
-
-```java
-TrinoLikePattern pattern = TrinoLikePattern.compile(Slices.utf8Slice("%error_%"));
-boolean matched = pattern.matches(input);
-
-TrinoLikePattern escaped = TrinoLikePattern.compile(
-        Slices.utf8Slice("100\\%"),
-        TrinoLikePattern.Options.defaults().setEscape('\\'));
-```
-
-`matches` always applies to the complete input. `%` matches zero or more
-characters, `_` matches exactly one character, and the optional escape, set with
-`Options.setEscape` and removed with `Options.clearEscape`, may quote `%`, `_`,
-or itself. A character is one Unicode code point; in malformed input, each
-maximal invalid subpart counts as one character. Redundant wildcard runs are
-normalized during compilation. Invalid escape syntax and a pattern that is not
-valid UTF-8 throw `TrinoLikePatternSyntaxException`, whose `byteOffset()` is
-relative to the logical pattern Slice.
-
-The compiled pattern is immutable and safe to share across threads, and its
-`pattern()` returns a copy of the pattern bytes given to `compile`. This API has
-no captures, partial-input matching, match-result object, replacement grammar,
-or conversion to the RE2 language.
-
-`TrinoLikePattern.Options.setGenerateBytecode(true)`, passed to
-`compile(pattern, options)`, is an option, off by default, that
-compiles the pattern into its own hidden class. Results are unchanged;
-`usesGeneratedBytecode()` reports whether the pattern has such a class, which it
-lacks only when the class cannot be generated or would be too large for HotSpot
-to compile. A caller holding a constant pattern binds `matches` to it, as
-[Binding a compiled pattern](#binding-a-compiled-pattern) describes.
-
-## Trino adapter
-
-Use `TrinoRegexp` for Trino-style contains, count, position, extraction, split,
-and replacement operations. These follow Trino's semantics, not the general
-`Re2` matching and rewrite methods. Integration into Trino still requires SQL
-function registration, block construction, cancellation, and error translation
-in the Trino repository.
-
-`TrinoRegexp.matcher(input)` provides reusable match and capture iteration
-without building extraction lists or replacement output. The returned
-`TrinoRegexpMatcher` uses zero-based Slice-relative byte offsets, exclusive end
-offsets, and zero-copy groups.
-An overload accepts the number of explicit groups to retain, with zero meaning
-whole-match boundaries only. See the language reference for reset, ownership,
-and empty-match behavior. The iterator has its own execution path; higher-level
-operations still use their operation-specific plans.
-
-`TrinoRegexp.position(input)` returns the one-based code-point position of the
-first match, or `-1` when no match is found. Its overloads take a one-based
-code-point `start` and a one-based match `occurrence`. These are not matcher byte
-offsets: searching for `x` in `😀x` returns `2` from `position()`, while the
-matcher's `start()` returns `4`.
-
-Trino's pattern language is a fork of Joni's Java-syntax language, with
-Trino-specific syntax and behavior. It is not identical to stock Joni or the
-JDK language, and SQL string-literal escaping is not Java source-string
-escaping. `TrinoRegexp` implements Trino's SQL operation semantics and
-regular-expression language. The exact accepted and rejected language is
-documented in the
-[Trino regular-expression language reference](languages/TRINO_REGEXP.md).
-
-Trino replacement strings use `$1` and `${name}` references. Invalid
-replacement syntax or an unknown capture throws
-`TrinoRegexpReplacementException`, whose `byteOffset()` identifies the failing
-byte in the replacement Slice.
-
-`TrinoRegexp.Options.setGenerateBytecode(true)` is an option, off by default,
-that compiles an eligible pattern's scan plan into its own hidden class.
-Results are unchanged; `usesGeneratedBytecode()` reports whether the pattern
-has such a class. The generated class declares its own `count`, `position`,
-`extract`, `extractAll`, `split`, and `replace`, and its own `contains` when
-`contains` runs the plan rather than a retained literal kernel; the other
-overloads call these. A caller holding a constant pattern binds an operation to it, as
-[Binding a compiled pattern](#binding-a-compiled-pattern) describes.
+Regulator requires no special JVM flags, but two optional flags
+(`--add-modules jdk.incubator.vector` and `--enable-native-access=ALL-UNNAMED`)
+enable vectorized scanning and native-memory DFA pointer tables without changing
+matching semantics or failure behavior. See
+[Runtime flags](../GETTING_STARTED.md#runtime-flags) for setup and the
+[FAQ](../FAQ.md#should-i-enable-the-vector-api-or-native-access) and
+[interactive benchmark report](https://airlift.github.io/regulator/benchmarks/)
+for measured impact.
+
+API-relevant lifecycle of the optional DFA pointer table (native memory with
+native access, or an equivalent Java array without it):
+
+- Every DFA keeps its transitions in Java object rows. Eligible DFA searches may
+  also build a pointer table of 8-byte transition entries in memory, without
+  a backing file. Its initial capacity is rounded to whole rows based on the
+  DFA graph already built. It grows geometrically when useful, is charged to
+  the DFA's existing memory budget, and is reclaimed with the compiled pattern.
+- A table replaced by a reset or growth, or given back by the DFA, becomes
+  reclaimable once in-flight searches finish. Under memory pressure, the table
+  can be withheld so searches continue on Java object rows until it is allocated
+  again.
+- A DFA that would otherwise fall back to the NFA for resetting too often gives
+  its pointer table back instead, as may a DFA whose budget cannot hold a new
+  state while the table takes a large share of it: it keeps its states and runs
+  on Java object rows for the rest of the compiled pattern's life. See
+  [Bounded DFA Pointer Transition
+  Table](../../REGULATOR_DECISIONS.md#bounded-dfa-pointer-transition-table).
+
+## Retained memory
+
+Every compiled pattern, `TrinoLikePattern`, `Re2Set`, filtered collection,
+`RegexpMatcher`, and `TrinoRegexpMatcher` provides `retainedSizeInBytes()`,
+estimating current heap bytes plus live native DFA pointer tables without
+locking. Compiled regex patterns and `Re2Set` also expose `maxMemoryBytes()`,
+and filtered collections expose `atomSearchRequiredMaxMemoryBytes()`.
+
+See [Memory usage](MEMORY_USAGE.md) for the complete memory model: what the
+memory budget covers, what `retainedSizeInBytes()` includes and leaves out, how
+budget exhaustion behaves, and how threads share a pattern's caches.
+
+## Limits and defaults
+
+Within the configured [memory budget](MEMORY_USAGE.md#the-memory-budget) (24 MiB
+default), compilation and matching enforce these limits and thresholds.
+
+### Compilation and program limits
+
+- **Instruction caps and flattening.** Compilation caps instructions as RE2 does
+  and charges each instruction as flattening emits it. A forward program that
+  outgrows its two-thirds share fails to compile unless a specialized route
+  can replace it, such as a [large literal set](#large-literal-sets), a compact
+  class counter, or a Trino literal alternation or fixed-width matcher.
+  A lazily compiled reverse program that does not fit its one-third share is
+  dropped, and searches run without it. If a DFA fails to initialize, later
+  searches do not retry building it.
+- **Optional plans yielding to forward DFAs.** The following optional plans are
+  kept only when their memory does not prevent the forward first-match or
+  longest-match DFA from initializing:
+  - Contained-literal searches of up to 64 bytes outside Trino.
+  - Dot-star literal and byte-gap ordered-literal matchers.
+  - The dense rows and skip table of a large literal set. At the trie root,
+    a separate scan can skip bytes that start no literal. This scan requires
+    room for both DFAs beside the set without the dense rows and skip table.
+  - OnePass tables needed only for Java's or Trino's final-line end anchors.
+  - The bit-parallel position automaton (which replaces the Pike NFA when the
+    forward DFA cannot initialize or abandons a search, and replaces a DFA that
+    thrashed across calls in boolean searches, for bounded, assertion-free,
+    non-empty patterns).
+  - Required-byte checks.
+  - The literal searched behind a leading assertion is kept only when both
+    forward DFAs keep their minimum memory beside it (leaving out start-byte
+    tables), and a folded run that replaces that literal is kept only when both
+    DFAs keep that minimum beside both.
+- **Other forward plans** can reserve memory whenever they fit. These include
+  scan plans, Trino's ordered-literal matcher and contained-literal search,
+  and contained-literal searches longer than 64 bytes in the other regex
+  languages.
+- **Short-window literal search.** In every regex language, boolean search for a
+  contained literal (`.*lit.*`) and its dot-star literal spans use
+  `Slice.indexOf` on windows shorter than 64 bytes.
+
+### Large literal sets
+
+- **Dictionary compilation.** An eligible capture-free alternation of more than
+  64 nonempty literals (such as a word dictionary) can compile as a
+  [literal set](../../REGULATOR_DECISIONS.md#large-literal-alternations).
+  Literal extraction has its own size, nesting, and work limits.
+  - `TrinoRegexp` keeps only the set when it fits and compiles `english-10`
+    (rebar's 43,029-word dictionary) from 2.63 MiB.
+  - `Re2`, `JavaRegexp`, and `RustRegexp` keep the program whenever it fits the
+    budget. With a 96 MiB budget, `english-10` retains about 14.7 MB, including
+    the program and a literal set with a skip table. When the budget is too
+    small for the program (below about 23.9 MiB for `english-10`), they can
+    answer every operation from the set alone. A minimal no-match program
+    still takes part of the forward share. The rest must first fit a temporary trie of all
+    literals, then the set together with a list of literals that extend
+    another literal.
+    `english-10` compiles from 3.11 MiB — set by the temporary trie — and
+    retains about 2.8 MB. RE2's longest-match mode and most case-insensitive
+    literals always require the program.
+- **Dense rows.** A large literal set keeps dense transition rows for states up
+  to depth 3, reduced to a shallower depth if row entries would exceed 1 MiB or
+  the set's memory budget, and omitted if no depth fits.
+- **Skip table.** A large literal set whose literals all have at least 4 bytes
+  builds a 1 KiB to 64 KiB skip table (before dense rows, where it fits the
+  set's memory), omitted when more than a quarter of its hashes have distance
+  zero. On searches of 64 bytes or more, it skips ahead in windows of at most 16
+  bytes; trie walks may follow `4,096 + 2 * bytesPassed` edges (checked after
+  each failed walk) before handing the rest of the search to the automaton.
+
+### Dense all-match searches (match start set)
+
+- `count`, `forEachMatch`, and Trino `extractAll`, `split`, and `replace` loops
+  that run on the engine's matcher (never a pattern's dedicated count route, a
+  Trino span matcher, or a caller's own `find()` loop) may switch dense matches
+  to a
+  [match start set](../../REGULATOR_DECISIONS.md#match-start-set-for-dense-all-match-searches).
+- The match start set is a bitset of at most 1 MiB, with one bit per remaining
+  byte position including the region end. The set, including its wrapper, must fit
+  within half the reverse longest-match DFA's free memory. The pattern charges and
+  reports it in `retainedSizeInBytes()` only while the operation holds it.
+- The collecting many-match DFA borrows half the remaining free reverse DFA
+  memory when created and builds all its states within that loan. Later
+  operations can reuse the collecting DFA. The reverse longest-match DFA
+  recalls the loan when it needs memory for its own states or when a pass
+  fills the collecting DFA's cache. In the latter case, later operations
+  skip the switch. An in-flight pass finishes on a retired
+  collecting DFA; until GC finds that retired DFA unreachable, its loan stays
+  counted and no new loan is made, bounding reverse memory to at most one
+  retired loan beyond its share.
+
+### Capture and fallback engines
+
+- **BitState.** Programs with up to 32,767 output lists are eligible (upstream
+  RE2 caps at 512 instructions), so the text limit rather than program size
+  decides which spans BitState captures. Anchored BitState searches allow a
+  visited bitmap up to 256 KiB (upstream RE2 caps at 256 Kibit); unanchored
+  searches keep RE2's 256 Kibit bitmap. Compilation lowers BitState's text limit
+  until its bitmap, capture slots, job stack, and objects fit within the forward
+  share.
+- **Bit-parallel position automaton.** Admits bounded, assertion-free, non-empty
+  forward programs without an end anchor and with 1 to 512 byte positions.
+  Each fan-in group tests every word of state. Together the groups must
+  make at most 32 word tests per byte. The automaton hands a window
+  around the earliest match end to another engine. BitState searches it only
+  if the window fits BitState's text limit and its visited bitmap is at most
+  8 KiB. Otherwise the Pike NFA searches it.
+- **Capture NFA.** If the usual workspace exceeds the forward share, the NFA
+  runs one or more bounded passes. Each tracks group zero and as many capture
+  slots as fit. Together they report the same captures as a single pass.
+
+### Native pointer-table segments
+
+- With native access enabled, each DFA counts every pointer-table segment
+  replaced by a reset, growth, or budget release until GC finds it unreachable,
+  and allocates a new segment only while its counted superseded segments total
+  at most twice the new segment's size. Above that limit, searches use Java
+  object rows until the count drops.
+- A DFA's counted native memory stays within 3x its newest segment. Only
+  segments awaiting the JDK cleaner can push the memory it actually holds
+  above that bound.
+
+### Compile memory-limit lower bounds
+
+When compilation fails with `RegexpCompileMemoryLimitException`, it reports a
+proven lower bound on the required memory budget whenever one is known:
+
+- When a bound is known, the message ends with `"the pattern needs a larger
+  memory budget, at least N MiB"` or the equivalent in smaller units. It
+  shows bytes below 1 KiB, rounds up to KiB through 1023 KiB, then rounds
+  up to MiB. Without a bound it gives no estimate.
+- `requiredMaxMemoryBytes()` returns the unrounded bound in bytes, or an empty
+  `OptionalLong` when no bound beyond the rejected budget is proven or when no
+  budget compiles the pattern.
+- No budget below the unrounded bound compiles the pattern by any route it can
+  take (including literal sets, compact class counters, and fixed-width
+  matchers). When the failed check directly measures its need (flattened
+  program, long prefix shift table, capture plan, or an `Re2Set`'s DFA), the
+  unrounded bound is often the exact minimum budget that compiles; when the
+  instruction limit stops compilation, it is derived from the minimum
+  instructions the pattern must compile to.
+- A larger budget may still be needed: later compilation steps can need more
+  than the failed step, and DFAs may need more to search without cache resets.
+- **`Re2Set` gap.** When an `Re2Set`'s program is rejected, the reported bound
+  counts the program alone without the start-up reserve of its many-match DFA
+  (room for 20 states sized without match IDs and a separate check for what
+  a reset restores). Both checks must pass against the same memory, so a
+  retry can need two or more times as much at any set size. A set whose program
+  fits but whose DFA does not reports the exact least budget that builds it.
+  Single compiled patterns have no such gap.
+- Patterns that exceed the largest representable program on every route report
+  that they are too large to compile at any memory budget.

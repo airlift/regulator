@@ -1,99 +1,201 @@
 # Memory usage
 
-This guide explains how much memory a compiled pattern uses, what bounds it,
-how to measure it, and how threads share it. The [API guide](REGULATOR_API.md) holds the full
-contract: [Compiled patterns](REGULATOR_API.md#compiled-patterns),
-[Retained memory](REGULATOR_API.md#retained-memory), and
-[Limits and defaults](REGULATOR_API.md#limits-and-defaults).
+This guide explains Regulator's memory budget, how to measure what a pattern or
+matcher retains, what happens when a budget runs out, and how threads share
+caches. See [Limits and defaults](REGULATOR_API.md#limits-and-defaults) for
+detailed per-engine thresholds and compile-failure lower bounds.
 
 ## The memory budget
 
-Each compiled regular expression has a planning budget, 24 MiB by default. It
-covers the compiled program, its lazily built DFA caches, and the specialized
-matchers that compilation plans for it. Parsing is not charged, and a compiled
-pattern does not keep its parse tree. Each capture search in progress may also
-hold working memory beside the budget, and a `RegexpMatcher` keeps that memory
-for later finds. A search without a matcher, such as `findResult`, gives its
-BitState or NFA working memory back to a pool the pattern keeps, of at most the
-forward share, two thirds of the budget, for the next such search (see
-[Compiled patterns](REGULATOR_API.md#compiled-patterns)). SQL `LIKE` patterns
-have no budget. Simple patterns retain only what they use. The budget is a
-planning budget, not an exact heap limit, and it excludes the pattern bytes,
-caller input, result objects, and output.
+Each compiled regular expression (`Re2`, `RustRegexp`, `JavaRegexp`, and
+`TrinoRegexp`) and `Re2Set` has a **memory budget**, 24 MiB by default
+(`Re2.Options.DEFAULT_MAX_MEMORY`). Override it with `setMaxMemory(bytes)` on
+the compiler's `Options` (non-positive values throw `IllegalArgumentException`)
+and read it back with `maxMemoryBytes()`.
+
+In a filtered collection (`FilteredRe2`, `FilteredJavaRegexp`,
+`FilteredRustRegexp`, or `FilteredTrinoRegexp`), each pattern keeps its own
+options' memory budget (which also bounds its prefilter expansion), and the
+collection's atom search has its own budget set via `setAtomSearchMaxMemory`,
+24 MiB by default. SQL `LIKE` (`TrinoLikePattern`) has no memory budget.
+
+The budget caps planned memory. Regulator does not reserve it up front.
+Simple patterns use only what they need, and actual heap usage can exceed
+that budget. A `Re2Set`, including a filtered collection's atom search, gives
+its program the whole budget and its many-match DFA what remains. For a
+single regex, distinguish the pattern's shareable memory, each capture
+search's separate allowance, and costs outside the budget.
+
+- **Shared by all threads and charged to the pattern.** Forward
+  search gets about two thirds and reverse search about one third. At the
+  default budget that gives 16 MiB forward and 8 MiB reverse.
+  - The **forward share** covers the compiled forward program (instructions,
+    prefix shift table, and OnePass table), eagerly planned forward matchers,
+    and lazily built forward DFA caches. The first-match and longest-match
+    caches split what remains equally.
+  - The **reverse share** covers any inner-literal or window-literal search
+    planned at compile time, plus a normalized expression for reverse search.
+    On first use, the reverse program replaces that expression. If the
+    expression or the reverse program does not fit, searches proceed without
+    a reverse program. The reverse longest-match DFA gets the remaining
+    space. Its free memory can fund a
+    [match start set and its collecting DFA](REGULATOR_API.md#dense-all-match-searches-match-start-set).
+- **Capture-search working memory.** Each active search gets a separate
+  allowance equal to the forward share, alongside the pattern's DFA caches.
+  At the default budget, each concurrent search can use up to 16 MiB
+  without reducing the space available to the caches.
+  - BitState lowers its text limit at compile time so a single search's visited
+    bitmap, capture slots, job stack, and objects fit within the forward share.
+  - The capture NFA fits the allowance by tracking fewer groups per pass
+    when necessary. If no plan fits, even with just group zero and one
+    capture (four slots) per pass, the program fails to compile with
+    `RegexpCompileMemoryLimitException`.
+  - One-shot capture searches without a matcher (such as `find` or `findResult`)
+    borrow a BitState or NFA workspace from the pattern's lock-free pool or
+    allocate one if none is available. They return it after a hit or miss.
+    The pool keeps at most eight idle workspaces per engine, capped at one
+    forward share across both engines.
+    Pool bookkeeping is extra. The pool drops returned workspaces that would
+    exceed either limit.
+  - Each `RegexpMatcher` keeps the workspace of each capture engine it has used,
+    so BitState and NFA workspaces together can retain up to about twice the
+    forward share per matcher.
+  - A caller buffer longer than the pattern's groups can also require a
+    temporary copy of up to 64 `int` slots. This cap counts only the slots
+    still needed after simplification.
+- **Excluded from the budget.** Parsing is uncharged and `parse` checks
+  no memory budget. Compiled patterns discard the parse tree except
+  for what they need in the normalized expression for reverse search.
+  The budget also excludes the pattern's copy of its bytes and other compile
+  inputs, caller input, result objects (`MatchResult`), matcher capture buffers,
+  replacement output, Trino's cached replacement template, collections returned
+  by aggregate APIs, filtered collections' canonical input copies, superseded DFA
+  tables held briefly by in-flight searches, replaced native pointer segments
+  awaiting cleanup, shared static tables (such as Unicode 18.0 data), and
+  metaspace for generated bytecode.
 
 The default budgets of comparable engines:
 
 | Engine | Default budget | What it covers |
 |---|---|---|
-| Regulator | 24 MiB per pattern | The program, every DFA cache, and planned matchers, two thirds for forward search and one third for reverse |
+| Regulator | 24 MiB per pattern | Two thirds forward and one third reverse for the program, planned matchers, and every DFA cache; the forward share also caps each capture search's working memory and the pattern's workspace pool |
 | RE2 | 8 MiB per pattern (`max_mem`) | The program, its one-pass table, and every DFA cache, with the same split |
 | Rust `regex` crate | 10 MiB per NFA (`size_limit`) and 2 MiB per lazy DFA cache (`dfa_size_limit`) | Each concurrent search holds its own caches, so the total grows with threads |
 | JDK `java.util.regex` and Joni | None | Memory is bounded only by the heap and thread stack |
 | PCRE2 | 20,000,000 KiB of match-time backtracking heap, plus match and depth limits | Backtracking during a match; no cache budget |
 
 A Regulator pattern's DFA caches are shared by every thread inside its one
-budget, as
+memory budget, as
 [How threads share a pattern's memory](#how-threads-share-a-patterns-memory)
 describes. Its default is 3 times RE2's because Regulator is built for data
-processing, where one compiled pattern runs over many rows. The budget is a
-cap, not a reservation, and when the JVM uses compressed object pointers, the
-default keeps the large DFA graphs of nearly every benchmarked pattern cached
-without resets. A pattern that needs more to compile, or to keep its DFAs
-cached, takes a larger budget from `setMaxMemory`.
+processing, where one compiled pattern runs over many rows. When the JVM uses
+compressed object pointers, the 24 MiB default keeps the large DFA graphs of
+nearly every benchmarked pattern cached without resets. A pattern that needs
+more to compile, or to keep its DFAs cached, takes a larger budget from
+`setMaxMemory`.
 
 ## Measuring what a pattern holds
 
-To learn what a pattern holds, read its `retainedSizeInBytes()`: an estimate of
-the heap bytes it retains now, plus the native memory of its live DFA pointer
-tables, its DFA caches included. It changes as searches build DFA states and
-caches reset, and the caches grow within the budget, which `maxMemoryBytes()`
-returns. A pattern shared by many threads counts once, with the BitState and NFA
-workspaces its pool keeps for searches without a matcher; each thread's
-`RegexpMatcher` reports its own working memory from its own
-`retainedSizeInBytes()`, which leaves out the pattern. One exception: the match
-start set a dense all-match operation's matcher holds is charged to the
-pattern's DFA budget and reported by the pattern while the operation runs. See
-[Retained memory](REGULATOR_API.md#retained-memory) for what the estimate leaves
-out.
+`retainedSizeInBytes()` estimates the heap bytes an object retains now, plus the
+native memory of its live DFA pointer tables (native only when native access is
+enabled), following Trino's and Airlift's `getRetainedSizeInBytes` convention.
+Every compiled pattern (`Re2`, `RustRegexp`, `JavaRegexp`, `TrinoRegexp`),
+`TrinoLikePattern`, `Re2Set`, filtered collection, `RegexpMatcher`, and
+`TrinoRegexpMatcher` provides it.
+
+- **Compiled patterns, sets, and collections.** `retainedSizeInBytes()` counts
+  the pattern bytes, the compile inputs (including learned or custom
+  `ByteFrequencies`; preset tables are shared and add nothing), programs and
+  planned matchers, the expression awaiting reverse compilation, DFA caches
+  (each counted once however many routes share it), the pool and its idle
+  workspaces, and any match start set held by a dense all-match operation.
+  `TrinoRegexp` also counts its cached replacement template, if present.
+  Filtered collections count shared byte distributions once and include the
+  prefilter tree, atoms, and atom search with its DFA cache or NFA tables.
+  The estimate changes as searches build DFA states and caches reset, with
+  caches growing within `maxMemoryBytes()`. Reads inspect the caches and pool
+  without a lock while other threads search. Rarely, repeated changes to a
+  DFA's tables or its loan to the match start set's collecting DFA can cause
+  the estimate to include that DFA's whole state budget. This can temporarily
+  overstate usage.
+- **Matchers.** `retainedSizeInBytes()` on `RegexpMatcher` and
+  `TrinoRegexpMatcher` estimates what the matcher retains beyond its pattern and
+  input: its capture buffer, the group-name map it keeps when retaining fewer
+  groups than its pattern, the workspace of each capture engine it has used, and
+  its cursors. Because the pattern's caches are shared by every thread, count a
+  shared pattern once and each thread's matcher separately.
+
+The estimate leaves out:
+
+- Static tables every pattern shares, such as the Unicode 18.0 data and preset
+  `ByteFrequencies`.
+- Matchers (counted separately through their own `retainedSizeInBytes()`, except
+  for an active dense all-match operation's match start set, which the pattern
+  charges and reports while the operation runs).
+- Old DFA tables a search still reads after a reset, growth, or pointer-table
+  release. Each old generation a search holds can keep up to that DFA's
+  budget plus the paired rows or Java pointer table it carried, up to two
+  budgets. A search can hold several generations at once, as [Shared DFA
+  Concurrency](../../REGULATOR_DECISIONS.md#shared-dfa-concurrency) describes.
+- With native access enabled, replaced native pointer tables until the JDK's
+  cleaner frees them. Segments awaiting cleanup can exceed the 3x bound in
+  [Limits and defaults](REGULATOR_API.md#limits-and-defaults).
+- Metaspace for [generated bytecode](REGULATOR_API.md#generated-bytecode) hidden
+  classes (off by default; about 134 KB of metaspace for one measured pattern).
+- Per-thread state sets used by some interpreted SQL `LIKE` wildcard
+  searches, including some patterns that combine `%` and `_`. Each thread keeps
+  one shared set sized for the largest such pattern it has searched, about
+  12 bytes per state. Count one state per literal character or `_` between the
+  leading and trailing literals, plus one final state. The set never shrinks
+  until the thread ends.
 
 ## When the budget runs out
 
-Compilation that exceeds the budget throws `RegexpCompileMemoryLimitException`.
-Where compilation proves a lower bound on the budget the pattern needs, the
-message reports it; a larger budget may still be needed. For an `Re2Set` whose
-program is rejected, the figure counts the program alone and leaves out the
-start-up reserve its many-match DFA needs, so a retry with it can need two or
-more times as much, at any set size. During matching, a full DFA cache resets,
-or gives its pointer table back and goes on with Java object rows, and repeated
-resets fall back to engines that need no DFA cache, so ordinary matching never
-throws a memory-limit exception. A set's DFA search has no NFA to fall back to,
-so, as upstream `RE2::Set` does, its searches go on through repeated resets, and
-a set that built never fails a search for memory: its build makes sure the
-many-match DFA has room for everything a cache reset restores, as [Multi-pattern
-matching](REGULATOR_API.md#multi-pattern-matching) describes. The search keeps a
-`RegexpMatchMemoryLimitException` as a defensive check, so the exception reports
-an internal invariant failure, not a budget outcome to plan for. The same holds
-for the methods of a filtered collection, such as `FilteredRe2`, that run its
-atom search, an `Re2Set`, for every atom search that built. A filtered
-collection whose atom search with its many-match DFA exceeds its budget at build
-time drops the DFA and keeps the atom search's program alone, within the same
-budget, searched with the NFA, which needs no DFA cache. The program's charge
-covers the NFA's tables, built with it, so the program and tables stay within
-the budget. Its work at each text byte grows with the atom count, and each
-search allocates working memory sized to the atom program. When even the program
-exceeds the budget or the compiler's instruction limit, the collection builds
-without an atom search, and those methods throw `IllegalStateException` instead,
-naming the budget needed, when one is known.
-See [Compiled patterns](REGULATOR_API.md#compiled-patterns) and
-[Memory Budgets And DFA Caching](../../REGULATOR_DECISIONS.md#memory-budgets-and-dfa-caching).
+- **Compilation.** Exceeding the memory budget throws
+  `RegexpCompileMemoryLimitException`, whose `maxMemoryBytes()` returns the
+  rejected budget. Where compilation proves a lower bound on the budget the
+  pattern needs, the message reports it (rounded up) and
+  `requiredMaxMemoryBytes()` returns the unrounded bound in bytes. A larger
+  budget may still be needed (see [Limits and defaults](REGULATOR_API.md#limits-and-defaults)).
+- **Ordinary matching.** Single-pattern matching never throws a memory-limit
+  exception. A full DFA cache resets, or permanently gives its pointer table
+  back and continues on Java object rows, and repeated resets fall back to
+  engines that need no DFA cache.
+- **`Re2Set`.** If `build()` rejects a set's program, `requiredMaxMemoryBytes()`
+  counts the program alone without the start-up reserve its many-match DFA
+  needs, so a retry can need two or more times as much at any set size. Once a
+  set builds, searches never fail for memory: `build()` verifies room for
+  everything a cache reset restores. Like upstream `RE2::Set`, searches
+  continue through repeated resets without an NFA fallback. Upstream can
+  report an out-of-memory error if restoring a state fails. Regulator's
+  [set search](REGULATOR_API.md#multi-pattern-matching)
+  keeps `RegexpMatchMemoryLimitException` only as a defensive check for an
+  internal invariant failure. Its `maxMemoryBytes()` reports the set's
+  configured budget.
+- **Filtered collections.** If the atom search (`Re2Set`) with its many-match
+  DFA exceeds the budget set by `setAtomSearchMaxMemory`, `build()` drops
+  the DFA and keeps the atom program within the same budget, searching with the NFA
+  (whose tables are charged to the program). NFA atom search never fails for
+  memory, but its per-byte work grows with the atom count and each call
+  allocates working memory sized to the atom program. If even the atom program
+  exceeds the budget or the compiler's instruction limit, the collection builds
+  without an atom search. Methods that take found atom IDs still work.
+  `matchingPatternIds(input)` and `firstMatchResult(input)` throw
+  `IllegalStateException`, naming the needed budget when known, or the
+  instruction limit. `atomSearchRequiredMaxMemoryBytes()` reports a lower bound
+  for rebuilding with the atom search's DFA.
+
+See [Memory Budgets And DFA
+Caching](../../REGULATOR_DECISIONS.md#memory-budgets-and-dfa-caching) for the
+design trade-offs behind the default budget.
 
 ## How threads share a pattern's memory
 
-An engine that builds DFA states lazily, while it searches, chooses where
-they live: in one cache that every thread searching the pattern shares, or in
-a cache that each search holds. The choice trades total memory and warm-up
-against contention and isolation. Each choice suits some workloads, and none
-is right for all of them.
+An engine that builds DFA states lazily, while it searches, chooses where they
+live: in one cache that every thread searching the pattern shares, or in a cache
+that each search holds. The choice trades total memory and warm-up against
+contention and isolation. Each choice suits some workloads, and none is right
+for all of them.
 
 | Engine | Shared by every thread | Held by each search or thread |
 |---|---|---|
@@ -104,33 +206,34 @@ is right for all of them.
 
 ### One shared cache: Regulator and RE2
 
-Regulator and RE2 share one cache. A state that one thread builds serves every
-thread, and the cache's memory does not grow with the number of threads.
+In both engines, all threads share each DFA's cache. A state that one thread
+builds serves every thread. Adding threads does not increase the cache budget.
 Regulator's retained sizes follow the same split: a pattern's
 `retainedSizeInBytes()` counts its shared caches once, and a matcher's counts
-only the working memory that matcher keeps for its thread.
-Because the budget is charged once per pattern, not once per thread, a larger
-budget is affordable, and a pattern with a large DFA graph can stay cached
-rather than reset. When a search resets the cache too often for the bytes it
-reads, both engines finish that search without the DFA. The costs:
+only the working memory that matcher keeps for its thread. Because the memory
+budget is charged once per pattern, not once per thread, a larger budget is
+affordable, and a pattern with a large DFA graph can stay cached rather than
+reset. When an ordinary search resets the cache too often for the bytes it
+reads, both engines can finish that search without the DFA. The costs:
 
-- A search that needs a missing state finishes under the DFA's one lock, so
-  many threads warming a cold cache take turns, and one long search can hold
-  the lock for the rest of its input.
-- A full cache resets, or gives its pointer table back, for every thread at
-  once, and threads that search unlike text compete for the same cache.
+- A Regulator search that needs a missing state can hold the DFA's lock, so many
+  threads warming a cold cache take turns, and one long search can hold the lock
+  for the rest of its input.
+- Threads that search unlike text compete for the same cache. A reset
+  affects all new searches, as does Regulator giving back a pointer table.
 - RE2 takes a shared lock for each search, and a thread that resets holds the
   cache exclusively for the rest of its search, so other searches of that DFA
-  wait. Regulator's searches of a warm cache take no lock.
-- A Regulator reset leaves the old tables to searches still reading them, so
-  until those searches finish, the memory a pattern retains can exceed its
-  budget by up to one old copy for each search in flight.
-- Regulator's capture searches each take their own allowance from the budget, so
-  their working memory, unlike the DFA cache, grows with threads. Searches
-  without a matcher give their BitState and NFA working memory back to the
-  pattern's pool of eight workspaces for each engine, which keeps at most one
+  wait. Regulator can read a warm cache without a lock. Reserving and releasing
+  a match start set still takes the DFA lock.
+- A Regulator reset leaves the old tables to searches still reading them.
+  A single search can hold [several old generations](#measuring-what-a-pattern-holds)
+  beyond the pattern's budget.
+- Regulator's capture searches each take their own allowance (the forward share)
+  beside the DFA caches, so their working memory grows with threads. Searches
+  without a matcher return their BitState and NFA working memory to the
+  pattern's pool of eight workspaces per engine, which keeps at most one
   allowance of them. When no idle workspace is in the pool, a search allocates
-  its own, as the crate's searches do when they find a pool stack locked.
+  its own, as the Rust crate's searches do when they find a pool stack locked.
 
 Measured with `BenchmarkSharedPatternThreads` on 16-vCPU Graviton and Intel
 hosts, against the same pattern compiled once for each thread:
@@ -138,50 +241,50 @@ hosts, against the same pattern compiled once for each thread:
 - Warm searches scale with threads. At 8 and 50 threads, finds and counts on a
   shared pattern ran 0.79 to 1.16 times as long as on a pattern per thread: a
   search of a warm cache takes no lock, and most store nothing to it. A count
-  that updates a shared route hint as it goes, such as one of `\b\w+n\b`,
-  ran 1.06 to 1.33 times as long.
-- A cold cache fills one search at a time. Workers counting distinct 16 KiB
-  rows on a freshly compiled pattern with a large DFA graph,
-  `(?i)[a-q][^u-z]{80}x`, finished about 23 rows a second together, the rate
-  of a single worker, 7 to 14 times slower than workers with patterns of their
-  own. Workers counting the same row share the work: 50 of them finished as
-  fast as one, 3.5 to 6 times faster than with patterns of their own.
+  that updates a shared route hint as it goes, such as one of `\b\w+n\b`, ran
+  1.06 to 1.33 times as long.
+- A cold cache fills one search at a time. Workers counting distinct 16 KiB rows
+  on a freshly compiled pattern with a large DFA graph, `(?i)[a-q][^u-z]{80}x`,
+  finished about 23 rows a second together, the rate of a single worker, 7 to 14
+  times slower than workers with patterns of their own. Workers counting the
+  same row share the work: 50 of them finished as fast as one, 3.5 to 6 times
+  faster than with patterns of their own.
 - One thread's resets slow the others on the same pattern. Beside one thread
   counting a row that resets the cache too often, seven threads counting short
   rows that fit it ran 8.6 to 11 times slower than on patterns of their own.
-  Beside six such threads, 44 ran 31 to 55 times slower on hosts where they
-  did not stall, and stalled for long stretches on others. Without the
-  resetting thread, sharing cost the short counts nothing measurable.
+  Beside six such threads, 44 ran 31 to 55 times slower on hosts where they did
+  not stall, and stalled for long stretches on others. Without the resetting
+  thread, sharing cost the short counts nothing measurable.
 
 ### A cache per search: the Rust crate
 
 The Rust `regex` crate gives each search its own cache. A search shares no
 mutable cache state while it runs, so no search waits on another's state
 building or loses states to another's reset, and each cache holds only the
-states the searches that used it needed; a cache returned to the pool can
-later serve a search on another thread. The first thread to search a `Regex`
-keeps a cache of its own and takes it without a lock; other threads take one
-from a pool of 8 stacks, each behind a mutex. A lazy DFA cache is capped at
-2 MiB by default, which suits a few threads. The costs:
+states the searches that used it needed; a cache returned to the pool can later
+serve a search on another thread. The first thread to search a `Regex` keeps a
+cache of its own and takes it without a lock; other threads take one from a pool
+of 8 stacks, each behind a mutex. A lazy DFA cache is capped at 2 MiB by
+default, which suits a few threads. The costs:
 
-- Memory grows with concurrent searches: each holds its own lazy DFA caches,
-  and the pool keeps every cache returned to it and does not shrink.
-- Each thread warms its own caches, building states other threads have
-  already built.
+- Memory grows with concurrent searches: each holds its own lazy DFA caches, and
+  the pool keeps caches successfully returned to its stacks.
+- Each thread warms its own caches, building states other threads have already
+  built.
 - A large program can fill a small cache and clear it often. Once a cache has
   been cleared three times, a search that fills it again after fewer than 10
   bytes per state gives up the lazy DFA and finishes on another engine.
-- A thread that finds its pool stack locked creates a cache for that one
-  search, which starts cold and is dropped afterward, and a returned cache
-  whose stack stays locked is dropped too. The crate documents that this
-  contention can slow many threads running short searches, and suggests a
-  `Regex` clone for each thread, or an explicit `Cache` passed to the
-  `regex-automata` crate's `meta::Regex::search_with`.
+- A thread that finds its pool stack locked creates a cache for that one search,
+  which starts cold and is dropped afterward, and a returned cache whose stack
+  stays locked is dropped too. The crate documents that this contention can slow
+  many threads running short searches, and suggests a `Regex` clone for each
+  thread, or an explicit `Cache` passed to the `regex-automata` crate's
+  `meta::Regex::search_with`.
 
 ### No cache: backtracking engines
 
-Backtracking engines such as the JDK's and PCRE2 build no states, so they have
-no cache to share, warm, or reset. The compiled pattern does not change as it
+The JDK's and PCRE2's backtracking matchers build no DFA state cache to
+share, warm, or reset. The compiled pattern does not change as it
 matches, once any PCRE2 JIT compilation of it has finished, and each thread
 brings its own `Matcher` or match data. A match's memory follows its
 backtracking instead, bounded by the heap and thread stack in the JDK, and by
@@ -189,8 +292,8 @@ PCRE2's heap limit or JIT stack.
 
 ### Choosing
 
-Which design suits a workload depends on how many threads search one pattern
-at once, how large the pattern's DFA graph grows, and how alike the text each
+Which design suits a workload depends on how many threads search one pattern at
+once, how large the pattern's DFA graph grows, and how alike the text each
 thread searches is. See
 [Shared DFA Concurrency](../../REGULATOR_DECISIONS.md#shared-dfa-concurrency) for
 how Regulator publishes and resets its shared cache.

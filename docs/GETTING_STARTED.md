@@ -158,8 +158,9 @@ report pattern errors with two exception families:
   `UNSUPPORTED_CONSTRUCT`, `UNSUPPORTED_FLAG`, or `BAD_UTF8`) and `byteOffset()`
   for the byte offset in the logical pattern `Slice` (`-1` if unavailable).
 - **`RegexpCompileException`** (extends `RuntimeException`): thrown when a valid
-  pattern cannot be compiled. Exceeding the compilation budget (24 MiB by
-  default, configurable via `setMaxMemory`) throws its subclass
+  pattern cannot be compiled. Exceeding the
+  [memory budget](reference/MEMORY_USAGE.md#the-memory-budget) during compilation
+  (24 MiB by default, configurable via `setMaxMemory`) throws its subclass
   **`RegexpCompileMemoryLimitException`**, whose `requiredMaxMemoryBytes()`
   returns an `OptionalLong` lower bound in bytes when compilation proves one.
 
