@@ -5946,400 +5946,306 @@ on x86.
 
 ### Bounded Candidate-Start Cursor
 
-Eligible reusable matchers use a private candidate-start cursor for repeated
-group-zero searches. The cursor scans the forward DFA's start-byte candidates,
-its start literal filter's candidates, or the occurrences of a literal behind a
-leading assertion or of a rarer
-[folded run behind that literal](#folded-run-behind-a-start-literal), and
-verifies each candidate with an anchored first-match traversal. This avoids
-the ordinary forward match followed by reverse boundary recovery for dense,
-variable-length matches such as the Date Rebar workload. A search the inner
-literal search takes skips the cursor: a window of at least the search's
-[minimum](#minimum-inner-literal-search-window), or any window for a gated
-one-byte search, whose first gate-passing candidate lies at least 64 bytes past
-its start or that holds none.
+For dense matches such as Date Rebar, a reusable group-zero matcher can
+find both boundaries in one pass. Scan for start bytes or start-literal
+filter hits, then run the first-match DFA anchored at each candidate.
+This combines PCRE's start-bit scan with the bounded searches of Rust's
+regex-automata. It avoids the reverse search for the start.
 
-Eligibility is deliberately narrow: first-match semantics, no required prefix,
-no anchors or empty-width instructions, a non-nullable variable-length program,
-an available start-byte accelerator, and no class counter that finds the
-matches. The route has a linear reset-scoped work budget and a 128-transition
-limit per candidate. A candidate's traversal reads, in one scan, a run of bytes
-on which a matching state loops to itself, and charges one work unit and one
-transition per byte. Exhausting either limit, encountering an unsupported match
-shape, or failing DFA cache mutation falls back to the existing
-forward-plus-reverse matcher path for the rest of that matcher reset. So does a
-traversal of 16 or more bytes that reaches the end of the text with the DFA
-still live and no match: every later candidate lies in text that traversal read,
-so later checks would reread text the forward search reads once. The cursor is
-re-enabled by the next reset.
+Require a non-nullable first-match program without anchors, a required prefix,
+a scan plan or a class counter that answers the search. Unless the
+leading-assertion route below applies, it must have variable length, no
+empty-width instructions and a productive start-byte accelerator. A folded run
+starting every match takes precedence over a byte scan but yields to a
+start-literal filter.
 
-Against main on r8i, sherlock name-alt4 for RE2 runs about 1.05 times as long,
-and its case-insensitive form about 1.06 times as long as main's fast runs
-(1.02 over all runs; every build runs that row in two speeds there). Both are
-flat on r9g, at 0.997 and 0.993. On x86 the check loop's frame grows from 0x80
-to 0xb0 bytes and its DFA row and position spill to the stack on every step.
-The [divide-free row lookup](#dfa-row-index-without-a-divide) did not cure the
-spill, and neither did detecting the self-loop by row identity, a one-byte peek
-before each scan, moving the scan exit out of line, or both of the last two
-together, so none of those variants was kept. The scan is kept because
-cloud-flare original ReDoS runs at 0.13–0.16 of main for RE2 and Rust, and rsc
-no-exponential at 0.57–0.63, and neither name-alt4 row flips against its
-comparators.
+Both cursors yield to an eligible inner or window literal search unless its
+first qualifying candidate is near the start. For an inner literal, that means
+within the first 64 bytes. The cursors yield only when the window reaches the
+search's [minimum](#minimum-inner-literal-search-window), except that a gated
+one-byte search takes any window.
 
-The cursor can also search for a literal behind a leading assertion, as the Rust
-crate does with its prefilter. A program whose assertions the DFA runs, with an
-assertion before its first byte and a case-sensitive literal of 2 to 64 bytes
-that every path consumes first, qualifies whatever its length. Assertions take
-no width, so every match starts at an occurrence of that transparent start
-literal. The cursor verifies each occurrence, or, when it scans for a folded
-run behind the literal, each start the run allows that holds the literal, with
-the same anchored traversal, whose start state comes from the byte before the
-start, so a leading line or word assertion is judged as a search that read
-every byte would judge it.
-This route skips the start-scan productivity check, leaves windows shorter than
-64 bytes to the matcher's other routes, and shares the general route's limits
-and fallbacks. Assertions the DFA does not run, such as Java's multiline `^`
-outside `UNIX_LINES` mode and Trino's final-line `$`, use the same literal in
-the group-zero NFA's skip when no thread is live. Compilation reserves the
-literal's retained memory from the forward DFA budget and drops the literal if
-the reservation would prevent DFA initialization.
+**Leading assertions.** An assertion consumes no bytes, so a literal right
+after it can still start every match, as the Rust regex crate's prefilter
+exploits. A case-sensitive literal of 2 to 64 bytes that every path consumes
+first after a leading assertion supplies starts even for fixed-length matches.
+Reserve the literal and its search from forward DFA memory only if the DFA can
+still initialize.
 
-A word assertion that decodes characters quits the DFA when a character it
-claimed from its lead byte is malformed, or when a forward range ends just
-before a malformed character, so a check of an occurrence there quits. Where the pattern's matches have
-a longest length, the matcher settles that one occurrence without the DFA and
-the cursor resumes at the byte after it when it holds no match. Every earlier
-occurrence this find checked holds no match, and occurrences are checked in
-order, so a match at it is the leftmost-first match. The matcher runs the
-program anchored at the occurrence on OnePass, BitState, or the NFA, over the
-longest match's bytes, with the whole region as assertion context. It charges
-those bytes to the cursor's work budget, and a budget that cannot cover them
-falls back for the rest of the reset as an exhausted budget does. A word
-assertion in a settle also reads the context beside its position: one code point
-a side, except that Java's `\b` walks back over a run of nonspacing marks to
-their base. That walk runs only at a run's last mark, so a settle inside a run
-walks nothing, and only a settle whose window reaches a run's end walks it.
-Several overlapping settles can walk the same run, but the longest match bounds
-how many, so a reset's work stays linear. A settled quit does not count toward
-the quit streak. The cursor's ordinary literal loop cannot report which
-occurrence quit, so the first quit after a reset repeats that search, with its
-work refunded to the budget, in a sibling loop that reports it, and the cursor
-keeps that loop until the next reset; a matcher whose text never quits never
-runs it. A cursor that scans for a folded start run keeps the quit streak, since
-the run's search is a separate candidate loop and settling there is unmeasured.
-Before the DFA decided non-ASCII neighbors, without the settling, one byte
-outside ASCII next to an occurrence sent the rest of the find to the NFA: a
-count of `\bgot(?i)syou` over 899 KB of English with one `É` before an early
-occurrence took 364 to 628 times as long as its ASCII twin in Rust, Java, and
-Trino on Graviton and Intel.
+- If the DFA handles the assertions, scan for the literal or for a
+  [rarer folded run](#folded-run-behind-a-start-literal) and check each
+  possible start that holds the literal. Use the preceding byte to judge
+  line and word assertions. Skip the productivity test and leave windows
+  shorter than 64 bytes to other routes.
+- Otherwise, as for Java multiline `^` outside `UNIX_LINES` or Trino's
+  final-line `$`, the group-zero NFA skips to the literal when no thread is
+  live.
 
-Where matches have no longest length, as in `\bfoo\w*`, no window bounds a
-settle, so a quit there still sends the rest of the find to the other routes,
-and the cursor follows the matcher's DFA quit streak instead: a quit counts once
-and falls back without starting the DFA again, a verified match or a proven
-no-match ends the streak, and a matcher at the limit skips the cursor too.
+**Bounds.** Each reset allows three work units per region byte and each
+candidate at most 128 transitions. Scan a matching self-loop in bulk,
+charging one unit and transition per byte. Use the DFA reader and exclusive
+mutation protocol. Recover the state offset even on cached object hits
+before the end-of-text transition.
 
-The implementation uses the existing DFA reader and exclusive-cache mutation
-protocol. Cached object transitions still require recovering the authoritative
-state offset before the end-of-text transition; tests cover this warm-cache
-case directly. The cursor adds no public API and does not change one-shot,
-capturing, longest-match, anchored, or nullable searches, or fixed-length
-searches without a transparent start literal.
+Disable the cursor until reset on an unproductive scan, an unsupported shape,
+exhausted work or transitions, or failed cache mutation. Also disable it until
+reset if a live traversal reaches the end after at least 16 bytes without a
+match. Later candidates would reread the same bytes. The matcher can still use
+its forward and reverse searches.
 
-The final campaign must compare this route with the ordinary
-forward-plus-reverse path and native RE2, including dense candidates and
-protected non-capture controls.
+**Malformed text.** A word assertion can make the DFA quit on a malformed
+character it predicted from a lead byte or just beyond a forward range.
+For a bounded match and a direct literal scan, the ordinary loop cannot report
+which candidate quit. On the first quit after reset, refund the work and
+repeat the search in a loop that reports the candidate. Keep that loop until
+reset. Earlier candidates have failed, so run OnePass, BitState or the NFA
+there, anchored, up to the maximum match length with the whole region as
+context. Charge that window to the work budget. If the budget cannot cover it,
+disable the cursor until reset. On a miss resume one byte past the candidate.
+A settled quit adds nothing to the matcher's [quit
+streak](#reusable-group-zero-forward-cursor).
+
+Word checks while settling a quit can also read one code point on each side.
+Java `\b` can walk back to the base of a run of nonspacing marks, but only at
+its last mark. The maximum match length bounds how many overlapping attempts
+to settle quits can reach that end, keeping work linear. Unbounded matches
+such as `\bfoo\w*` and folded-run scans use the quit streak instead. Settling
+folded-run hits is unmeasured.
+
+**Costs.** Bulk scanning helps RE2 and Rust on cloud-flare original ReDoS and
+rsc no-exponential. On r8i it slows RE2 sherlock name-alt4 and its
+case-insensitive form, especially against the latter's fast runs. The
+case-insensitive row runs at two speeds there. Both are flat on r9g and
+neither comparison with other engines reverses. On x86 the check loop's DFA
+row and position spill to the stack every step.
+[Removing the divide](#dfa-row-index-without-a-divide), testing row
+identity, peeking a byte, moving the exit out of line or combining the
+last two left the spill.
+
+Without DFA word checks beside non-ASCII bytes or local handling of quits, one
+`É` before an early hit in 899 KB of English forced the rest of the find onto
+the NFA. In 2.1 development on Graviton and Intel, counting `\bgot(?i)syou` in
+Rust, Java and Trino took 364 to 628 times as long as on the ASCII twin.
 
 ### Reusable Group-Zero Forward Cursor
 
-Eligible group-zero matchers lazily retain the forward first-match DFA after
-the bounded candidate-start route declines the search. Repeated `find()` calls
-then use the existing count-search traversal to return one forward boundary
-without rediscovering the DFA, match mode, and acceleration state for every
-match. Fixed-length expressions derive the start from that boundary.
-Expressions that match empty at every position, with no assertion that could
-refuse one, start where the search did. One-character expressions such as `\pL`
-start at the lead byte of a valid UTF-8 character that ends at the boundary.
-Other matches retain the existing reverse DFA boundary recovery. A search the
-inner literal search takes skips the cursor: a window of at least the search's
-[minimum](#minimum-inner-literal-search-window), or any window for a gated
-one-byte search, whose first gate-passing candidate lies at least 64 bytes past
-its start or that holds none.
+After the [candidate cursor](#bounded-candidate-start-cursor) declines,
+a reusable matcher can retain the first-match DFA lazily and reuse the
+count traversal for one end per `find()`. This saves repeated setup.
+Check for an empty match at the start first. The same literal searches
+can take precedence over both cursors.
 
-The one-character rule takes 0.55x to 0.61x the base's time on the dense letter
-rows. Its first shape, measured on 97dd595b with 2 hosts a side, made r8i
-`letters-upper` (Java `\p{Lu}`, where matches are sparse) take about 1.15x the
-base's time; against the empty-match rule alone, 3 hosts a side, that cost was
-the one-character rule's, 1.125x native and 1.093x safe. The final shape, which
-shares the UTF-8 step-back helper and its ASCII early return and flattens the
-start chain, took 0.86x the first shape's time on r8i `letters-upper` and 0.91x
-to 0.94x on the letter rows, 3 hosts a side, so `letters-upper` is about 1.00x
-the base. r9g `letters-upper` is flat throughout.
+Recover the start without a reverse search when possible.
 
-Eligibility is limited to first-match programs without a required prefix,
-anchors, assertions the DFA cannot run, a class counter that finds the matches,
-or a word-run plan, which matcher iteration reaches directly. Where the DFA can
-quit beside malformed text, the cursor follows the matcher's quit streak:
-its quit counts once and the find's ordinary path skips the DFA, a search it
-completes ends the streak, and at the limit it is skipped until a reset. Empty
-matches are still handled by the existing empty-at-start check before the
-cursor runs. DFA
-allocation failure or cache-search failure falls back to the ordinary matcher
-path, and the cursor uses the same reader and exclusive-cache mutation protocol
-as other DFA searches. It adds no public API and leaves longest-match execution
-unchanged. It also serves an alternation whose every branch is one capture
-group: the tagged program picks the winning branch over the cursor's match span,
-using the matcher region as assertion context like the group-zero search, and a
-declined pick falls back to the ordinary matcher path, searching from the
-match's start.
+- An end zero bytes past the search start means the match starts where the
+  search began. So does any match of a nullable program without empty-width
+  assertions.
+- Subtract a fixed match length from the end, as in .NET.
+- For one character such as `\pL`, step back to its valid UTF-8 lead byte.
+  Share the UTF-8 helper and its ASCII shortcut. Keep the start checks in
+  one flat chain.
+
+Otherwise use the reverse DFA, including for an invalid ending.
+
+Exclude longest match, required prefixes, anchors, assertions the DFA cannot
+run, scan plans, class counters that answer the search and word-run plans. Use
+the ordinary DFA reader and exclusive mutation rules and fall back on
+allocation or search failure. A quit beside malformed text counts once across
+both cursors. Skip further forward DFA attempts on that find. A completed
+search clears the streak. After four quits skip cursors that can quit on
+non-ASCII bytes until reset. A count that skips the forward DFA skips both
+too.
+
+For [tagged alternations](#bounded-direct-bitstate-capture) the tagged
+program picks the winning capture over the cursor's span with the same
+region context. If it declines, search normally from that match start.
+
+Stepping back one character speeds up dense letter rows. A separate step-back
+loop slowed sparse Java `\p{Lu}` on r8i `letters-upper` in both native and
+safe modes. In 2.0 development on r8i, the shared helper and flat chain of
+start checks took 0.86x the separate loop's time there, removing the loss. The
+row stayed flat on r9g.
 
 ### Match Start Set for Dense All-Match Searches
 
-A group-zero matcher on the forward cursor still runs two searches a match: an
-unanchored forward search for the end and an anchored reverse search for the
-start, each with its own setup. When matches are dense, as with `03-date`'s
-date tokenizer on most text, the setups cost more than the bytes. After the
-64th cursor find of an all-match operation, if those finds advanced at most 64
-bytes each on average and at least 4 KiB of the region remain, the matcher
-runs one unanchored reverse pass from the region end down to the last match's
-end and marks every match start in a bitset. Each later find takes the first
-start at or after its position and runs one anchored first-match forward
-search from there for the end. That is the end the unanchored search would
-find, since a leftmost-first search reports the leftmost start and its
-first-match end. The approach is resharp 0.8.0's `find_all_dfa`, without its
-longest-end rule, which would break leftmost-first priority (`a|aa` on `aa`
-gives `a`).
+On dense matches such as the `03-date` tokenizer, two DFA setups per match can
+cost more than scanning the text. Following resharp 0.8.0's `find_all_dfa`,
+collect all remaining starts in one reverse pass. Each subsequent
+forward-cursor find takes the first marked start at or after its position and
+runs an anchored first-match search for the end. On `03-date` this reduces
+forward DFA steps per find. Resharp's longest end would give `aa` for `a|aa`
+on `aa` instead of `a`.
 
-Only the library's own all-match loops switch, and only where they loop on the
-engine's matcher: count and `forEachMatch` in every language, and Trino's
-count, extract-all, split, replacement, and callback replacement. A count the
-pattern's own count route answers, and a Trino operation a span matcher
-answers, never switch. Each marks its loop as one operation and ends it in a
-`finally`, so the set is released on every exit, a callback that returns
-`null`, a consumer that returns `false`, or either one throwing included. A
-caller's `find()` loop never switches: the caller may change the input between
-finds, and a cached start set would miss the change, where the JDK's matcher
-and every other find read the input afresh. A caller that wants the switch,
-such as rebar's count-spans runner, calls `forEachMatch`, which owns its loop
-and requires that the input not change until it returns, as Rust's `find_iter`
-does by borrowing its haystack. An operation that may switch marks its
-matcher undecided, and its cursor finds count through the branch a held set
-takes, so a find outside an operation counts nothing; it only tests that its
-matcher holds no set. Trino's position search stops at its occurrence, so it
-stays a one-match search. RE2's `replaceAll` loops over one-shot searches, not
-a matcher, and does not switch.
+Only library loops on a group-zero matcher can switch. These include count and
+`forEachMatch` in all four regex languages and Trino extract-all, split and
+both replacements. Counts answered by the pattern's own count route, span
+matchers, Trino position, RE2's one-shot `replaceAll` loop and single searches
+never switch. A caller's own `find()` loop never switches because it must see
+edits between calls, as in the JDK. `forEachMatch` owns its loop and requires
+stable input, like Rust's `find_iter`. Callers still handle empty-match
+advancement, Rust's skipped empties and retries after failure. The candidate
+cursor still runs first.
 
-The pass uses a many-match DFA of the reverse program, whose unanchored start
-the compiler already gives every reverse program without an end anchor. The
-longest-match reverse DFA cannot collect starts, because it drops
-lower-priority threads after a match. The pass reads the region as each find
-does: no bytes past the region end, and the byte before the pass's start, so
-line, text, and word assertions decide as an anchored search from each
-position would. A program without assertions has
-[many-match states that hold their own matches](#many-match-states-hold-their-own-matches),
-so the step that enters a position's state marks a match starting there, and
-no end-of-text step follows; otherwise, as upstream, the step that leaves it
-does.
+Decide once, after 64 successful forward-cursor finds. From the first search
+position through the last match end, allow at most 64 bytes per find on
+average and require at least 4 KiB left. The following requirements also
+apply.
 
-The bitset belongs to the operation: a matcher field, never kept in the
-pattern or its DFA caches. At the switch the operation reserves the set's
-memory, its object and its bits, from the longest-match DFA's free memory
-under the cache mutation lock, once, and releases it when a find fails, at
-reset, at the region end, when a find falls back, or when the operation ends.
-The set holds at most 1 MiB of bits, one a byte of 8 MiB of text, and at most
-half the lender's free memory. The reservation comes first, so a set that does
-not fit borrows nothing for the many-match DFA. That DFA then borrows half of
-what is left. The lender publishes it under its lock as it lends, and before
-it would refuse one of its own states or decoded word cache entries, or give
-its pointer table back for want of budget, it recalls the loan: it unpublishes
-the DFA, so the next switch builds a fresh one, and takes the memory back. A
-pass still running on the retired DFA finishes on it, so the retired loan stays
-counted through the superseded-memory reference that also counts replaced
-native pointer tables, and no new loan is made until the collector finds the
-retired DFA unreachable. The reverse share plus at most one retired loan
-bounds the reverse memory, and a dense operation leaves later searches the
-memory they had. A pass that fills the many-match DFA's cache gives the loan
-back at once, and the program builds no other start-set DFA, since its passes
-need more than half the lender's free memory. A reservation that does not fit,
-a pass that fills its cache or reaches a step whose transition must be read
-from the text, and an anchored search that fails all leave the operation on
-its find-by-find search. The pass ends at the first such step, a Unicode word
-assertion beside a byte outside ASCII, which a search decides by decoding the
-characters around it: a pass over such text would decode at nearly every byte,
-out of line, at more cost than the finds it replaces, so a dense operation
-whose Unicode `\b`, such as Rust's, meets text outside ASCII keeps its
-find-by-find search. The switch is final: an operation tries it once.
+- The cursor needs reverse recovery and the reverse program has an
+  unanchored start. Exclude fixed lengths, single characters, unconditional
+  empty matches, end anchors and inner, window, prefix or transparent
+  start literal searches.
+- The forward start scan's estimated density on English is at least one in
+  eight, or there is no such scan. Stay on individual finds if the DFA's
+  density sample would enable its byte scan in any 64 KiB piece of the
+  remainder. A dense head can hide a sparse tail.
 
-A pattern qualifies only when its finds run both searches and its scans read
-every byte anyway: no fixed length, one-character, or empty-at-every-position
-start rule, and no inner, window, prefix, or transparent start literal. Two
-gates, both checked at the switch, keep the reverse pass off text a forward
-byte scan would skip. First, a start-byte scan estimated to stop at fewer than
-one English position in eight rules the pattern out; that is an estimate, not a
-property of the input. Then the forward DFA's own density sample checks each 64
-KiB piece of the rest of the region, and if a search would turn that scan on in
-any piece, the operation stays on its find-by-find search, since a dense head
-can end in a tail that scan skips. An
-end-anchored pattern has no unanchored reverse start and does not qualify.
-Each language's iteration rules, the advance past an empty match, Rust's
-skipped empty matches, and the retry after a failed find, stay in the callers
-of the find, so answers do not change; find, contains, matches, and other
-one-match operations never switch. On `03-date` the switch takes the forward
-DFA from about 8.1 steps a find to 4.6 and replaces 4.2 reverse steps a find
-with one reverse step a byte.
+Run the unanchored reverse many-match DFA from the region end to the
+last match end with the preceding context byte, never reading beyond the
+region. Longest match would discard lower-priority starts. Without
+assertions the [entering step marks the start](#many-match-states-hold-their-own-matches)
+and no end step is needed. With assertions the leaving step marks it.
+Abandon the pass on a text-dependent step such as Rust Unicode `\b`
+beside non-ASCII text. Decoding at nearly every byte can cost more than
+individual finds. Any failed reservation, incomplete pass or failed
+anchored search leaves the operation on individual searches.
+
+**Memory.** Store one bit per position including the end. The array,
+including its header, must fit in 1 MiB, covering just under 8 MiB of
+text. Reserve the set object and array first, under the reverse
+longest-match DFA's cache lock, within half its free memory. Release on
+failure, fallback, reset, region end or operation exit. A `finally`
+covers early consumer stops, null callback results and exceptions.
+
+A new many-match DFA borrows half the remaining free memory under that lock.
+The reverse longest-match DFA unpublishes it and recalls the loan before
+refusing a state or decoded word entry or surrendering its pointer table.
+Active passes may finish. As with replaced native tables, count the retired
+loan until collection and lend nothing more until then. This bounds
+memory by the reverse share plus one retired loan. A later switch can
+rebuild the DFA unless the loan could not initialize it or a pass filled
+its cache. A full cache triggers immediate recall.
 
 ### Bounded Direct BitState Capture
 
-A leftmost-first unanchored search through a reusable matcher that asks for
-groups beyond group zero runs BitState directly when the program is not
-one-pass and the search window is at least 4 KiB and within the program's
-unanchored BitState text limit. This single pass replaces forward and reverse
-DFA boundary searches followed by an anchored capture pass. Windows outside
-those bounds, programs that cannot use BitState, and one-shot caller-buffer
-operations retain the ordinary engine cascade.
+For an unanchored leftmost-first search with subgroups, a reusable matcher can
+run BitState once instead of finding the span with two DFAs and then
+extracting captures. Require a non-OnePass program and a window of at least 4
+KiB within its unanchored BitState limit. When this skips a single-literal
+inner search on the partial program, first scan the window for that literal
+and report no match if it is absent. Other windows and one-shot caller buffers
+keep the ordinary engine order.
 
-Upstream caps the visited bitmap at 256 Kibit (32 KiB). Unanchored searches (the
-direct route above, and the capture fallback over the whole window when the DFA
-cannot find the match's span) keep that cap. Each unanchored search clears its
-bitmap over its whole window, and a find-all, count, or replace searches the
-rest of the text once per match, so its work is quadratic in the window.
-Anchored searches allow 256 KiB. The capture pass reads only the span the DFA
-found, and an explicitly anchored operation may read its whole bounded window,
-but a find-all never repeats an anchored search from each match the way it
-repeats an unanchored one. The Java port targets server workloads, where a
-larger bitmap is small compared with input pages and lets BitState rather than
-the NFA capture a longer span. With one bit for each list at each position, a
-program of L lists gets an anchored text limit of 2 Mibit / L − 1 bytes (the
-256 KiB bitmap), and an unanchored limit of 256 Kibit / L − 1 bytes, never more
-than the anchored limit after the lowering below. So the direct route exists
-only for programs of at most 63 lists, whose unanchored limit reaches 4 KiB.
+With `L` lists, each position needs `L` visited bits, including the end.
 
-The bitmap is not the whole bound: a search's job stack grows with the input and
-the program's captures, to 67 MB for `(?:(a)|a)*` on the 419,429 bytes the
-anchored bitmap alone allows. The visited bitmap admits each list at each
-position once, so a search over n bytes holds at most `1 + (n + 1) × J` jobs on
-its stack at once, where J counts a job for each BYTE_RANGE with a hint and each
-CAPTURE, EMPTY_WIDTH, or NOP that is not last, and one more for each CAPTURE's
-undo. Compilation lowers the anchored text limit until the visited bitmap,
-capture slots and job stack, at the capacity its doubling reaches, and the
-search's objects fit the forward share, the allowance the capture NFA plans
-against. A search's stack starts at sixteen jobs, or at its maximum when that is
-no more than the modeled first capacity, and grows within that count, taking its
-maximum at once near the end, so a deep search can hold its maximum where the
-modeled doubling would have stopped short. A search that outgrows a stack an
-earlier search left in its workspace holds the kept array beside the larger one
-until the copy finishes. The kept array is shorter than the search's maximum, so
-the model adds one array of its first capacity for it. A longer input takes the
-engine it would take without BitState. As in the capture NFA, a search tracks
-only the slots through the program's highest surviving CAPTURE, so a trailing
-group the simplifier removes costs it nothing.
+- Unanchored searches keep RE2's 256 Kibit (32 KiB) bitmap, including
+  fallback when the DFA cannot find the span. The limit is
+  `256 Kibit / L − 1` bytes, capped at the anchored limit. Only 63 lists
+  or fewer can reach 4 KiB. Clearing the remaining window for every
+  find, count or replacement match can cost quadratic work.
+- Anchored searches use a 256 KiB (2 Mibit) bitmap, with a text limit of `2
+  Mibit / L − 1` bytes. The capture pass clears just the known span and an
+  explicit anchor can cover the bounded input. The larger bitmap keeps longer
+  server inputs off the NFA.
 
-The job stack keeps one object per job. In December 2026 a stack packed into an
-int array, three ints a job, made one-shot capture searches up to 1.73x slower
-on Graviton (extract, extractAll, and replace without a scan plan; Java
-`URL_4096` boundaries 1.6x) and up to 1.23x on Intel, likely because each pop
-loads, at a 12-byte stride, ints a paired store has just written, which aarch64
-does not forward. Separate arrays, a stride of four, the top job held in fields,
-and reordered loads were all slower than the objects.
+RE2 gives list heads, and so BitState, only to programs of at most 512
+instructions (`prog.cc:644-652`) to keep its two-byte heads within 1 KiB.
+Regulator assigns list IDs up to 32,767 lists. As in the Rust crate's bounded
+backtracker, the bitmap and stack bound the span, letting large programs such
+as a Unicode letter class with a dozen captures use BitState for short
+matches.
 
-Upstream gives list heads, and so BitState, only to programs of at most 512
-instructions. Regulator gives output list ids to every program with at most
-32,767 lists, so BitState also runs on a larger program whenever the span fits
-within its text limit. A large program, such as a Unicode letter class with a
-dozen captures, otherwise extracted every short match's groups with the NFA,
-where the Rust crate runs its bounded backtracker. The bitmap grows with the
-list count, not the instruction count, and the job stack with the instructions
-that push jobs, so these bounds alone limit the span, as the crate bounds its
-backtracker.
+**Stack.** The bitmap alone would allow 419,429 bytes for `(?:(a)|a)*` and a
+67 MB stack. Since each list runs at most once per position, a search over `n`
+bytes holds at most `1 + (n + 1) × J` jobs. Count one job in `J` per hinted
+`BYTE_RANGE`, per nonfinal `CAPTURE`, `EMPTY_WIDTH` or `NOP`, and per
+`CAPTURE` undo. Track slots only through the highest surviving capture, as in
+the NFA.
 
-The tagged alternation program, whose many-match DFA picks the winning branch of
-an alternation whose every branch is one capture group (see [Reusable Group-Zero
-Forward Cursor](#reusable-group-zero-forward-cursor)), also serves programs of
-at most 512 flattened instructions, which upstream sends to BitState. Upstream's
-cutoff, in `prog.cc:644-652`, only keeps its list-head table, two bytes per
-instruction, within 1 KiB; capture semantics do not depend on it. The tagged
-program is charged to the forward share's remainder, and its many-match cache
-takes a third of the DFA memory left, so it stays within the budget, and a
-search that exhausts the cache resets it and retries the byte once before it
-declines. A program that does not fit or whose DFA cannot initialize is omitted,
-and a declined pick falls back to BitState and the other capture engines. On
-rebar's `unicode/overlapping-words/ascii`, a 119-instruction program, captures
-took 0.42x to 0.43x BitState's time on r9g and 0.32x to 0.33x on r8i.
+Lower the anchored limit until the bitmap, slots, objects and stack fit
+the forward share used to plan the capture NFA. Model doubling from the
+program size clamped to 16–64 jobs. Include each array, jobs for the
+last capacity and one extra initial array for a retained stack during a
+copy. A fresh stack starts at 16 jobs or, if the maximum fits the first
+modeled array, at that maximum with a floor of 16. It doubles, jumping
+to the maximum near the end. Longer texts skip BitState.
+
+Keep one object per job. In 2.3 development on Graviton, packing three
+ints per job made one-shot captures up to 1.73x slower, including extract,
+extractAll and replace without a scan plan. Java `URL_4096` boundaries
+also slowed on Graviton, and Intel lost on one-shot captures. A possible
+cause on aarch64 is failed forwarding from paired stores at a 12-byte
+stride. Separate arrays, four-int strides, top-job fields and reordered
+loads all lost to objects.
+
+**Tagged alternations.** A first-match, non-OnePass alternation without a
+required prefix can tag each branch if each is one capture in order, with no
+nested capture or line or text anchor. This includes programs within RE2's
+512-instruction limit for BitState. On rebar's
+`unicode/overlapping-words/ascii`, tagged captures beat BitState on r9g and
+r8i. Charge the program to the forward remainder and its many-match cache to a
+third of the DFA memory left. Omit it if either cannot fit or initialize. On
+exhaustion reset and retry the byte once. A declined pick leaves captures to
+BitState or the other engines. See the [forward
+cursor](#reusable-group-zero-forward-cursor).
 
 ### Extended OnePass Captures
 
-Pinned native RE2 stores OnePass capture actions in spare bits of a 32-bit
-transition word, which limits OnePass execution to group zero plus four explicit
-capture groups. Java retains that action encoding and its small-capture loop for
-requests within the native limit.
+Keep RE2's 32-bit action and small loop for group zero plus up to four
+explicit groups. The Rust regex crate extended OnePass to 16 groups
+using slot masks. Regulator supports 32 including group zero.
 
-For one-pass programs that contain higher capture slots, compilation additionally
-builds parallel 64-bit capture masks for match and transition actions. The
-separate extended loop iterates only the set capture bits and supports up to 32
-groups including group zero. The sidecar is charged to the OnePass share of the
-compiled memory budget. Requests beyond 32 groups retain the ordinary BitState
-or NFA fallback.
-
-This representation is a performance deviation, not a matching-semantics
-deviation. It avoids sending deterministic high-capture expressions through
-BitState solely because of native RE2's packed-word limit, while the more
-common requests within the native limit stay on the small-capture loop rather
-than the extended one.
+If the highest surviving capture slot is 10 through 63, charge parallel
+64-bit match and transition masks to OnePass. A separate loop visits
+only set bits. This keeps deterministic captures on OnePass without
+slowing small requests with the extended loop. Larger requests without
+masks or beyond 32 groups use the ordinary BitState or NFA fallback.
 
 ### OnePass Next-State Offsets
 
-Upstream turns each OnePass action's next state into the next state's row offset
-with a multiply on every byte, a serial chain that bounds one-pass speed.
-Compilation packs each action with its next state's row offset into one 64-bit
-step: the low half holds the action in upstream's encoding and the high half the
-offset, so one load gives both and the loops chain a load, a shift and an add per
-byte; the multiply leaves the chain.
+As in the Rust regex crate's DFAs, precompute row offsets. Pack RE2's
+action in the low half of a 64-bit step and the next row offset in the
+high half. Each byte needs a load, shift and add, avoiding a multiply
+on the dependency chain.
 
-Upstream's limit still decides which programs are one-pass: tables of upstream's
-size, with four-byte actions, must fit in a quarter of the DFA budget. The tables
-are charged at their real size, eight bytes per action, which is at most twice
-upstream's charge. The extra comes out of the DFA's share, so the same programs
-are one-pass as under upstream, compilation never fails for it, and the DFA keeps
-at least half its budget instead of three quarters.
+Test eligibility with four-byte actions as in RE2, including any parallel
+masks in the estimate. The tables must fit a quarter of DFA memory and the
+node bound must be below 65,000. Charge eight bytes per action, at most
+doubling that estimate. The wider steps alone never disqualify a program or
+fail compilation. The DFA keeps at least half the DFA budget.
 
 ### Text-Dependent Assertions In OnePass
 
-A OnePass condition holds RE2's six empty-width bits and a match-priority bit,
-and the rest of the 32-bit word holds the capture actions and the next node, so
-Rust's assertions, Java's and Trino's word boundaries, and the Java `$` and
-`\Z` and Trino `$` that also match before a final line terminator do not fit.
-OnePass evaluates them with the predicates BitState and the NFA use, on the
-same context, and a one-pass program has a single path, so Java's priority
-rules cannot select a different match. Java's multiline anchors and Trino's
-multiline `^` and `$` keep a program off OnePass. Release 2.0 built no OnePass
-tables for a program with one of these end anchors, so such a program's tables
-[yield to the forward DFAs](#memory-budgets-and-dfa-caching). The tables take
-their memory after every plan and route has reserved its own, so they never
-change which plans and routes a maxMemory builds, and ahead of the
-[short-window required bytes](#short-window-required-bytes-reject), which give
-way to them. A program that drops them runs on BitState or the NFA. A program
-release 2.0 also made one-pass keeps its charge.
-One-pass programs whose only
-text-dependent assertions are those it evaluates additionally build
-parallel EmptyOp masks for match and transition actions. The masks are charged
-to the OnePass share of the compiled memory budget. A condition that needs one
-of those assertions carries one marker bit among the six, so the loops call the
-empty-width check for it, and in these programs that check evaluates the full
-mask against the text around the position. A match condition also carries its
-node index in the bits an action uses for its next node, which locates its mask
-without another loop variable. Building compares the full masks, so two actions
-that differ only in such an assertion still make the program not one-pass.
-Other programs allocate no masks, and their empty-width check reads only the
-six bits.
+Following the Rust regex crate's OnePass engine, evaluate Rust CRLF and word
+assertions against the text. Also support Java and Trino word boundaries and
+final-terminator assertions (Java `$` and `\Z`, Trino `$`). Use the same
+predicates and context as BitState and the NFA. A single path preserves Java
+priority. Trino multiline `^` excludes OnePass. So do Java multiline `^` and
+`$` outside `UNIX_LINES`. With `UNIX_LINES`, Java multiline `^` still excludes
+OnePass unless every successful path after it consumes a byte, as in
+`(?dm)^(a)`. Trino multiline `$` and Java's under `UNIX_LINES` use the
+ordinary line-end bit.
 
-The compiler keeps Java's `$` and `\Z` and Trino's `$` rather than strip them
-as it strips RE2's `$`, so a program ending in one is not end-anchored. When
-one ends every match of a start-anchored one-pass program and a matcher's find
-covers a whole input that ends in no terminator the anchor accepts, the anchor
-holds only at the input end, and OnePass runs a full match, which keeps no
-bookkeeping for earlier matches. An input that ends in such a terminator runs a
-first match, since a lazy repetition before the anchor can then end the match
-before the terminator.
+RE2 leaves six assertion bits beside priority, captures and the next
+node. Mark a text-dependent check with one of the six and read its full
+`EmptyOp` mask from parallel match and transition arrays. A match stores
+its own node index in the next-node field to locate the mask. Compare
+full masks when building the table. Conflicting assertions rule out
+OnePass. Programs without these checks use only the six bits.
+
+Charge the masks to OnePass. Tables needing final-terminator assertions [yield
+to the forward DFAs](#memory-budgets-and-dfa-caching) and other plans and
+routes so they cannot displace them under `maxMemory`. They precede
+[short-window required bytes](#short-window-required-bytes-reject). If the
+tables no longer fit, use BitState or the NFA. Other OnePass tables keep their
+ordinary charge.
+
+Keep final-terminator assertions in the program. Stripping them like RE2's `$`
+would force an exact end. When a start-anchored OnePass program searches the
+whole input for subgroups and every match ends with such an assertion, check
+the input end. If it lacks an accepted final terminator, run a full match to
+avoid tracking earlier matches. If it ends in one, run a first match because a
+lazy repetition can stop before the terminator.
 
 ## Scan plans and generated classes
 
