@@ -11,6 +11,7 @@ that holds the full contract.
 - [Does matching run in linear time?](#does-matching-run-in-linear-time)
 - [How much memory does a pattern use?](#how-much-memory-does-a-pattern-use)
 - [How do threads share a pattern's memory?](#how-do-threads-share-a-patterns-memory)
+- [Which pattern language should I use?](#which-pattern-language-should-i-use)
 - [Which features are not supported?](#which-features-are-not-supported)
 - [Is it thread-safe?](#is-it-thread-safe)
 - [Should I enable the Vector API or native access?](#should-i-enable-the-vector-api-or-native-access)
@@ -23,222 +24,250 @@ that holds the full contract.
 No. Regulator is pure Java: there is no JNI library and no bundled native
 code. With `--enable-native-access=ALL-UNNAMED`, eligible DFA searches keep
 their pointer table of transitions in native memory, allocated through the
-JDK's foreign memory API, instead of a Java array. That memory is storage, not
-code, and the API never exposes native pointers. See
+JDK's Foreign Function & Memory API, instead of a Java array. That memory is
+storage, not code, and the public API never exposes native pointers. See
+[Runtime flags](GETTING_STARTED.md#runtime-flags) and
 [Should I enable the Vector API or native access?](#should-i-enable-the-vector-api-or-native-access).
 
 ## How can a Java engine beat the Rust regex crate?
 
-The question assumes that Java is inherently slow, and that premise is wrong.
-The JVM's JIT compiler profiles the running code and generates machine code
-for the paths the program actually uses, so an engine's hot loops run as
-machine code.
+The JVM's JIT compiler profiles hot paths and generates machine code for the
+running CPU. Regulator implements equivalents of the `regex` crate's default
+search strategies (literal prefilters, reverse anchored, suffix and inner
+searches, lazy DFA, one-pass DFA, bounded backtracker, and PikeVM). Some use
+different kernels. Regulator has no fully compiled DFA, and the crate leaves
+its own off by default.
 
-On many workloads Regulator does beat the crate, and on some it does not. The
-[README summary](../README.md#performance), measured on Graviton with native
-access enabled and patterns reused, puts Regulator ahead of the crate on both
-everyday expressions and text processing. Those are geometric means: the crate
-is still faster on some rows, such as a single `find` on a short everyday row
-and a few text-processing workloads. The
-[benchmark report](https://airlift.github.io/regulator/benchmarks/) has every
-row, both platforms, and pure-Java results.
+Regulator can advance a DFA by two bytes per table load, scan self-looping
+DFA states with vectors, and use specialized scan plans. The JIT can tune
+these paths for the patterns and hardware in use.
 
-Regulator implements an equivalent of each search strategy the `regex` crate
-uses by default (its literal prefilters, the reverse anchored, suffix, and
-inner strategies, the lazy DFA, the one-pass DFA, the backtracker, and the
-PikeVM), though some with different kernels. It adds many the crate lacks,
-though few began in Regulator: DFA steps that advance two bytes per load,
-first described for hardware DFAs; vector scans over self-looping lazy DFA
-states, adapted from Hyperscan's DFA acceleration and acceleration in the
-crate's fully compiled DFA; and scan plans for common pattern shapes, adapted
-from ClickHouse. Regulator has no fully compiled DFA; the crate leaves its
-fully compiled DFA off by default. The JIT then specializes those routes: a
-call site that uses one pattern sees one implementation, and vector scans
-compile to the running CPU's vector instructions. The Rust crate could likely
-catch up if it added the same optimizations.
-
-The short version: fast scans and cheap checks keep most input bytes away from
-any automaton, compilation picks a specialized route for each pattern's shape,
-and the JIT compiles the routes in use with the running workload's profile.
-[Why Regulator is fast](WHY_FAST.md) explains the mechanisms and where the
-crate still wins.
+The [README summary](../README.md#performance) reports geometric means on Graviton
+with native access and reused patterns. Regulator leads on both everyday
+expressions and text processing overall. The crate is faster on some rows,
+including a single `find` on short rows for several everyday patterns. See
+[Why Regulator is fast](WHY_FAST.md) and the
+[benchmark report](https://airlift.github.io/regulator/benchmarks/).
 
 ## Regulator is an RE2 port. Why is it faster than RE2?
 
-The matching algorithms and their linear-time and bounded-memory guarantees
-are ported from RE2. Most of the speed comes from work added on top, much of
-it drawn from other engines: fast early rejection, literal and multi-literal
-scans, vector and word-at-a-time kernels, a DFA table and loops tuned for the
-JVM, extended OnePass and BitState capture engines, and specialized plans for
-common shapes such as URL or key-value extraction.
-[Why Regulator is fast](WHY_FAST.md) walks through them; the
-[optimization catalog](reference/OPTIMIZATION_CATALOG.md) lists the main ones
-and credits their sources.
+The core matching algorithms and their linear-time and bounded-memory
+guarantees are ported from RE2. Most of the speed comes from work layered on
+top—much of it drawn from other engines—including early rejection, literal and
+multi-literal scans, vector and word-at-a-time kernels, DFA tables and loops
+tuned for the JVM, extended OnePass and BitState capture engines, and
+specialized plans for common pattern shapes. See
+[Why Regulator is fast](WHY_FAST.md) and the
+[optimization catalog](reference/OPTIMIZATION_CATALOG.md).
 
 ## Where do the optimizations come from?
 
-Few began here. The matching engines are ported from RE2, and most of the
-optimizations were first built in RE2, the Rust `regex` crate and its `memchr`
-and `aho-corasick` crates, Hyperscan, ClickHouse, .NET, Trino, and the
-string-matching literature. Regulator's own work is mostly making them work
-together across four regex languages and fast on the JVM. The
-[optimization catalog](reference/OPTIMIZATION_CATALOG.md) credits the sources
-of each optimization it lists and says whether it was ported, adapted, first
-described elsewhere, or inspired by another engine; a part of an entry
-credited to Regulator means a search found no earlier source. The
-[RE2 optimization registry](reference/OPTIMIZATION_REGISTRY.md) details the
-C++ RE2 optimizations. The license notices for ported code are in
+Few began in Regulator. The matching engines are ported from RE2, and most
+optimizations come from RE2, the Rust `regex`, `memchr`, and `aho-corasick`
+crates, Hyperscan, ClickHouse, .NET, Trino, and the string-matching
+literature. Regulator combines them across four regex languages, preserves
+each language's results, and tunes the implementations for the JVM. The
+[optimization catalog](reference/OPTIMIZATION_CATALOG.md) credits ports,
+adaptations, earlier descriptions, and ideas inspired by other engines.
+Credit to Regulator means a search found no earlier source. The
+[RE2 optimization registry](reference/OPTIMIZATION_REGISTRY.md) details C++
+RE2's optimizations, and license notices for ported code live in
 [LICENSE-re2.txt](../LICENSE-re2.txt) and
 [LICENSE-rust-regex.txt](../LICENSE-rust-regex.txt).
 
 ## Do optimizations ever change results?
 
-No. Every specialized route must produce exactly what the ordinary engine
-produces under the pattern's language. This holds on any input, malformed
-UTF-8 included: a Trino regular expression matches Joni on valid UTF-8, and on
-malformed input every route gives the shared engine's answer. Each language
-follows its own authority, listed in
-[Language Authorities](../REGULATOR_DECISIONS.md#language-authorities), and
-the [test map](porting/TEST_MAP.md) names each language's test oracle. The
-[maintenance guide](MAINTAINING_REGULATOR.md) defines the correctness gates a
-change must pass.
+No. Every specialized route must produce the same result as the ordinary
+engine for that language, even on malformed UTF-8. Trino regex follows Joni
+on valid UTF-8 with
+[documented differences](reference/languages/TRINO_REGEXP.md#differences-from-joni),
+such as capture-sensitive nullable loops. On malformed input the shared
+engine defines the Trino regex result. See
+[Language Authorities](../REGULATOR_DECISIONS.md#language-authorities), the
+[test map](porting/TEST_MAP.md), and the
+[maintenance guide](MAINTAINING_REGULATOR.md).
 
 ## Does matching run in linear time?
 
-Yes, per search, by default. Every search, including specialized routes, runs
-in time linear in its input with bounded memory, so it avoids the catastrophic
-cases of backtracking engines. Operations over every match, such as `count`,
-repeated `find` calls, and replacement, can total quadratic time, as in RE2
-and the Rust crate. The price is that features which need backtracking are
-not supported. RE2's opt-in `setUtf8EmptyMatchBoundaries(true)` is an
-exception to linear-time search: a search that finds an empty match inside a
-character searches again one byte later, so one search can take quadratic
-time. See the
-[execution contract](reference/languages/UNSUPPORTED_FEATURES.md#current-execution-contract).
+For a fixed pattern, each run of a matching engine takes time linear in its
+input and uses bounded memory. This includes specialized matchers. Regulator
+omits features such as backreferences that require more general backtracking.
+A single API call can run the engine several times.
+
+- All-match operations (`count`, repeated `find`, `forEachMatch`, replacement)
+  can take quadratic time in total, as in RE2 and the Rust crate. Searches
+  can read far past each match before restarting at its end or advancing
+  past an empty match.
+- With RE2's opt-in `setUtf8EmptyMatchBoundaries(true)`, an empty match
+  inside a UTF-8 character restarts the search one byte later. Even a single
+  one-shot search or `RegexpMatcher.find()` call can then take quadratic time.
+- In Rust string mode, ASCII `\B` or a pair of ASCII half boundaries can
+  match empty inside a multibyte character. Regulator retries one byte later,
+  so a single `find` call can take quadratic time. See
+  [When one search can take quadratic time](reference/languages/RUST_REGEXP.md#when-one-search-can-take-quadratic-time).
 
 Compile-time hash tables mix
 [MurmurHash3's fmix64](https://github.com/aappleby/smhasher/blob/61a0530f28277f2e850bfc39600ce61d02b518de/src/MurmurHash3.cpp#L81-L90)
-with a per-process random seed, the defense
-[Crosby and Wallach (2003)](https://www.usenix.org/legacy/events/sec03/tech/full_papers/crosby/crosby_html/index.html)
-describe, so a crafted pattern cannot force hash collisions in every process.
+with a per-process random seed (following
+[Crosby and Wallach, 2003](https://www.usenix.org/legacy/events/sec03/tech/full_papers/crosby/crosby_html/index.html))
+to make collisions harder to predict across processes. See the
+[execution contract](reference/languages/UNSUPPORTED_FEATURES.md#current-execution-contract)
+and [Linear-time contract](integrations/REGEXP_LANGUAGES.md#linear-time-contract).
 
 ## How much memory does a pattern use?
 
-Each compiled regular expression has a planning budget, 24 MiB by default,
-that covers its program, its lazily built DFA caches, and the matchers that
-compilation plans for it; SQL `LIKE` patterns have no budget. The budget is a
-cap, not a reservation, so simple patterns retain only what they use;
-`retainedSizeInBytes()` estimates what a pattern holds now. It is not a limit
-on all of a pattern's memory: capture-search workspaces, and old DFA tables
-that searches still read after a reset, sit outside it. A pattern that needs
-more to compile or to keep its DFAs cached takes a larger budget from
-`setMaxMemory`. Compilation over the budget throws
-`RegexpCompileMemoryLimitException`; ordinary matching never throws a
-memory-limit exception, because a full DFA cache resets, or gives its pointer
-table back, and repeated resets fall back to engines that need no DFA cache.
-[Memory usage](reference/MEMORY_USAGE.md) covers what the budget includes,
-how it compares with other engines' defaults, and how to measure a pattern.
+Each compiled regex and `Re2Set` has a **memory budget** of 24 MiB by
+default. Use `setMaxMemory` to change it. SQL `LIKE` has no budget.
+Regulator caps planned memory without reserving it up front.
+
+- A single regex uses about two thirds for its forward program, planned
+  forward matchers and lazy forward DFA caches, and one third for reverse
+  search. A `Re2Set` gives its program the whole budget and its many-match
+  DFA what remains.
+- Each active capture search gets a separate working-memory allowance equal
+  to the forward share, alongside the caches. The pattern can keep up to
+  eight idle workspaces each for BitState and the NFA, with one forward
+  share as the combined limit.
+
+`retainedSizeInBytes()` estimates what a pattern currently holds (heap plus
+live native DFA pointer tables). The budget excludes pattern bytes, caller
+input and results, matcher buffers, old DFA tables still in use after a reset,
+and metaspace for generated bytecode. Actual memory can exceed the budget.
+Compilation over budget throws `RegexpCompileMemoryLimitException`.
+Ordinary single-pattern matching never throws a memory-limit exception.
+A full DFA cache resets or gives back its pointer table, and repeated resets
+can trigger a fallback to a non-DFA engine. See
+[The memory budget](reference/MEMORY_USAGE.md#the-memory-budget) and
+[Memory usage](reference/MEMORY_USAGE.md).
 
 ## How do threads share a pattern's memory?
 
-Every thread that searches a pattern shares its DFA caches, inside the pattern's
-one budget. The caches' memory does not grow with threads, a state one thread
-builds serves the rest, and a search of a warm cache takes no lock. The costs
-are shared too: threads warming a cold cache take turns, and a thread whose text
-keeps resetting the cache slows every other thread on that pattern.
-Capture-search working memory belongs to each search in progress: a
-`RegexpMatcher` keeps it between finds, and a search without a matcher borrows
-it from the BitState and NFA workspaces the pattern's pool keeps and gives it
-back, so that memory grows with the searches running at once. The Rust crate
-makes the opposite choice and gives each search its own cache.
-[How threads share a pattern's memory](reference/MEMORY_USAGE.md#how-threads-share-a-patterns-memory)
-compares the designs and gives measurements.
+Threads share a pattern's DFA caches. A state built by one thread serves
+all of them, the cache budget stays fixed, and warm-cache reads take no lock.
+Threads warming the same cold cache take turns building states, and repeated
+resets can slow other threads. The Rust crate pools per-search DFA caches.
+
+Capture-search memory grows with concurrency. A `RegexpMatcher` keeps its
+BitState and NFA workspaces between finds. A one-shot search borrows a
+workspace from the pattern's lock-free pool or allocates one if none is idle.
+It returns the workspace after a hit or miss. See
+[How threads share a pattern's memory](reference/MEMORY_USAGE.md#how-threads-share-a-patterns-memory).
+
+## Which pattern language should I use?
+
+Use the compiler for the language your patterns were written in: `RustRegexp`
+for the Rust `regex` crate (Unicode-aware by default), `Re2` for RE2 (and many
+Go `regexp` patterns), `JavaRegexp` for the regular subset of
+`java.util.regex.Pattern`, `TrinoRegexp` for Trino SQL regular expressions,
+and `TrinoLikePattern` for Trino SQL `LIKE`. Regulator never guesses or falls
+back between languages, and the same pattern text can mean different things
+across languages (for example, `\w`, `(?i)` case folding, `$`, and empty-match
+iteration). The four regex compilers share matching engines and have similar
+average speeds on everyday expressions. Individual workloads can differ. See
+[Choosing a pattern language](integrations/REGEXP_LANGUAGES.md) and
+[Speed across languages](../README.md#speed-across-languages).
 
 ## Which features are not supported?
 
-Java and Trino patterns reject backreferences, lookaround, atomic groups and
-possessive quantifiers, `\G`, and surrogate escapes (Java accepts an escaped
-surrogate pair). Trino also rejects non-ASCII byte escapes. Java also rejects
-`\R`, grapheme clusters, nullable repeated captures, and canonical
-equivalence. RE2, Java, and Trino patterns reject repetition counts above
-1,000; Rust patterns take any count the crate does, bounded by the memory
-budget. Most of these conflict with linear-time matching or need substantial
-compatibility work. The Java and Trino compilers name the feature in the
-error. RE2 and Rust reject backreferences, lookaround, and the other
-backtracking constructs as invalid syntax, as their upstreams do. RE2's `\C`
-and Rust byte mode's byte escapes are supported. See
-[Unsupported features](reference/languages/UNSUPPORTED_FEATURES.md).
+Some features conflict with linear-time matching. Others need substantial
+language-specific work.
+
+- **`JavaRegexp` and `TrinoRegexp`** reject backreferences, lookaround, atomic
+  groups, possessive quantifiers, `\G` and lone surrogate escapes. Recognized
+  unsupported constructs are named in the error. In Trino, `\1` before the
+  first group opens gives `BAD_ESCAPE`. After a reluctant quantifier, `+`
+  adds a second repetition, so `a*?+` means `(?:a*?)+`.
+  Trino also rejects `\Z` and non-ASCII byte escapes (`\x80`–`\xFF` and octal
+  `\200`–`\377`), but accepts braced `\x{80}`–`\x{FF}`. Java accepts escaped
+  surrogate pairs. It rejects `\R`, grapheme clusters (`\X`, `\b{g}`), nullable
+  repeated captures unless the maximum count is 1, and canonical equivalence
+  (`(?c)`).
+- **`RustRegexp`** maps two crate error kinds to `UNSUPPORTED_CONSTRUCT`,
+  `UnsupportedLookAround` for lookaround and `UnsupportedBackreference` for
+  digit escapes such as `\1` with octal off. It rejects `\k<name>` with
+  `BAD_ESCAPE` and atomic groups with `BAD_PERL_OP`. It accepts `*+`, `++`,
+  `?+` and `{n,m}+` as stacked repetition.
+- **`Re2`** rejects `\1` and `\k<name>` with `BAD_ESCAPE` (but reads `\10`
+  as octal), and lookaround and atomic groups with `BAD_PERL_OP`. Stacked
+  repetition such as `a*+` gives `BAD_REPEAT_OP` in the default Perl mode
+  and is accepted in POSIX mode.
+- **Repetition counts** above 1,000 are rejected (`REPEAT_SIZE`) by `Re2`,
+  `JavaRegexp`, and `TrinoRegexp`; `RustRegexp` accepts any `u32` count the
+  crate does, bounded by the memory budget. RE2's `\C` and Rust byte mode's
+  raw byte escapes are supported.
+
+See [Unsupported features](reference/languages/UNSUPPORTED_FEATURES.md) for
+the full per-language error matrix and
+[Error contract](integrations/REGEXP_LANGUAGES.md#error-contract).
 
 ## Is it thread-safe?
 
-Compiled patterns are immutable and safe to share across threads; they do not
-need to be closed. Matchers such as `RegexpMatcher` hold mutable state and
-reusable workspaces, so give each thread its own. Lazily built DFA caches belong
-to the compiled pattern, as do the BitState and NFA workspaces its pool keeps
-for searches without a matcher; searches read the caches and borrow from the
-pool without a lock. See
-[Compiled patterns](reference/REGULATOR_API.md#compiled-patterns) and
+Compiled patterns are immutable, thread-safe, and do not need to be closed;
+share them across threads. Matchers (`RegexpMatcher`, `TrinoRegexpMatcher`)
+and `Options` builders are mutable and not thread-safe, so give each thread
+its own matcher. A `MatchResult` snapshots the offsets, but its group slices
+still share the input's storage. Keep that storage unchanged. Warm DFA cache
+reads and workspace pool borrows take no lock. Cache updates can take a lock. See
+[Compiling and thread safety](GETTING_STARTED.md#compiling-and-thread-safety),
+[Compiled patterns](reference/REGULATOR_API.md#compiled-patterns), and
 [Shared DFA Concurrency](../REGULATOR_DECISIONS.md#shared-dfa-concurrency).
 
 ## Should I enable the Vector API or native access?
 
-Yes, absolutely. Pass both flags to the JVM:
+Enable both in production when possible.
 
 ```text
 --add-modules jdk.incubator.vector
 --enable-native-access=ALL-UNNAMED
 ```
 
-The Vector API is a large win. No benchmark switches it off for the whole
-library, but where one route was measured both ways, moving inner-literal
-search on inputs of 1 KiB or more from word-at-a-time code to vector code cut
-its time to 0.50–0.60 of what it was on Graviton and 0.18–0.61 on Intel.
+Both flags are optional, work independently, and never change syntax, results,
+captures, or failure behavior. The measurements below cover specific routes.
+The report has no library-wide comparison with the Vector API disabled.
 
-Native access is a smaller win, but not an insignificant one. Without it, the
-DFA keeps the same pointer table in a Java array, which costs an addition per
-step. On 14 DFA-heavy rows, most picked because native access had mattered
-most there, the pure-Java table took about 5% longer than the native one at
-the median on Graviton and 7% on Intel, and at most 15% longer on Graviton and
-40% on Intel. On the same rows before pure-Java mode had that table, it took
-about 35% longer at the median and up to 3.7 times as long.
+- **Vector API** speeds up candidate scans on long searches when the JVM's
+  preferred byte vector holds 16 to 64 bytes (otherwise scalar or
+  word-at-a-time scanners run). For one inner-literal route measured both ways
+  on inputs of 1 KiB or more, vector scans cut its time to 0.50–0.60 of
+  word-at-a-time code on Graviton and 0.18–0.61 on Intel.
+- **Native access** mainly helps DFA-heavy operations by storing the optional
+  DFA pointer table in native memory instead of a Java array (which adds an
+  offset addition per step). On 14 DFA-heavy rows, most picked because native
+  access had mattered most there, the pure-Java table took about 5% longer
+  than the native one at the median on Graviton and 7% on Intel, and at most
+  15% longer on Graviton and 40% on Intel. SQL `LIKE` does not use the regex DFA.
 
 The [benchmark report](https://airlift.github.io/regulator/benchmarks/) runs
 every regex row with and without native access, always with the Vector API on,
 so its pure-Java results include vector scans. LIKE has no native route, so
-each LIKE row is measured once and appears in both views.
-
-Both flags are optional and can be enabled independently. They change only
-execution strategy, never syntax, results, captures, or failure behavior.
-
-- The Vector API speeds up candidate scans on long searches. It is used when
-  the JVM's preferred byte vector holds 16 to 64 bytes; otherwise the scalar or
-  word-at-a-time scanners run.
-- Native access mainly helps DFA-heavy operations; SQL `LIKE` routes do not
-  use the DFA.
-
-See [Runtime acceleration](reference/REGULATOR_API.md#runtime-acceleration).
+each LIKE row is measured once and appears in both views. See
+[Runtime flags](GETTING_STARTED.md#runtime-flags) and
+[Runtime acceleration](reference/REGULATOR_API.md#runtime-acceleration).
 
 ## How many uses does a pattern need to pay back its compile time?
 
-Regulator spends more on compilation and planning than the JDK and Joni,
-because it is built for data processing, where a pattern is compiled once and
-run many times.
+Regulator plans for pattern reuse. At compile time it can build the
+[bit-parallel position automaton](reference/OPTIMIZATION_CATALOG.md#bit-parallel-position-automaton-for-bounded-repeats)
+for bounded repeats and the
+[rare-class scan](reference/OPTIMIZATION_CATALOG.md#fixed-width-rare-class-scan)
+for fixed-width patterns. Each has its own eligibility rules.
 
-For the 14 everyday patterns in the default compiled form, compilation alone
+The figures below are from the Regulator 2.3 preliminary results with
+native access enabled.
+
+For the 14 everyday patterns in the default interpreted form, compilation alone
 takes about 85 to 90 times as long as the JDK's (geometric means on the two
 platforms; 39 to 280 times by pattern), and 5 to 6 times as long as Joni's (1.6
 to 36 times by pattern). It takes about twice as long as native RE2's, longer
 on 13 of the 14 patterns, and about half as long as the Rust crate's overall,
-though longer on 3 of them. Compilation builds the
-[bit-parallel position automaton](reference/OPTIMIZATION_CATALOG.md#bit-parallel-position-automaton-for-bounded-repeats)
-for bounded repeats and the
-[rare-class scan](reference/OPTIMIZATION_CATALOG.md#fixed-width-rare-class-scan)
-for fixed-width patterns up front, so that work does not wait for the first
-match. The
-[benchmark report](https://airlift.github.io/regulator/benchmarks/) estimates
-how many uses Regulator needs to catch up with each comparator, from its
-single-use and reused timings of everyday patterns; these are estimates, not
-counted executions. With native access, Regulator catches up with the JDK
+though longer on 3 of them.
+
+The [benchmark report](https://airlift.github.io/regulator/benchmarks/) estimates
+how many uses Regulator needs to catch up with each comparator, using
+single-use and reused timings. If Regulator starts behind and saves no time
+on reuse, it never catches up. The medians include only rows with an estimate.
+
+Regulator catches up with the JDK
 after about 170 uses at the median on Graviton and 160 on Intel (from the
 first use to 833 on Graviton), and with Joni after about 40 uses on either
 platform. Against the Rust crate, Regulator is ahead from the first use on
@@ -247,52 +276,44 @@ most everyday rows, 22 of the 28 on Graviton (14 patterns, each with
 first use on 7 of the 28 and catches up after about 50 uses at the median (75
 on Intel).
 
-With [generated bytecode](#when-should-i-use-generated-bytecode), a pattern
-compiles to its own JVM class, which costs more up front. Measured one fresh
-pattern at a time on short synthetic rows, a generated pattern took about
-1.3–2.1 ms to compile on Graviton (1.7–2.3 ms on Intel), against 0.01–0.14 ms
-for the default form (0.02–0.22 ms on Intel). Its time per row leveled off
-after roughly 0.26 to 1.0 million rows on Graviton (1.0 to 4.2 million on
-Intel) while the JIT compiled the class. It overtook the default form after
-about 0.6 to 1.2 million rows on Graviton (0.65 to 1.6 million on Intel), or
-1.7 to 5.3 million on Graviton counting the JIT's own compile time. These
-measurements predate a faster class generator, which barely moves the
-break-even points, because the JIT's warm-up sets them.
+With [generated bytecode](#when-should-i-use-generated-bytecode), each new
+class also needs JIT warm-up. In separate measurements of one fresh pattern
+at a time on short synthetic rows, warm-up dominated the cost. Overtaking
+the default interpreted form took hundreds of thousands to millions of rows, and
+counting the JIT's own CPU time raised that threshold further.
 
 ## When should I use generated bytecode?
 
 When a pattern is compiled once and applied many times from a call site that
-holds it as a constant, such as a query engine that generates code per query.
-The option is off by default and never changes results. An eligible pattern
-gets its own hidden JVM class; a caller that binds the pattern's method as a
-constant lets the JIT inline that class's code. The README puts generated
-patterns at typically about 1.5–2× faster than the default compiled form, once
-the JIT has compiled the class. A matcher's iteration does not get that
-benefit, because the matcher reaches the pattern through an ordinary field. A
-fresh generated pattern needs hundreds of thousands to millions of rows to pay
-back its compile time and warm-up; the
-[previous answer](#how-many-uses-does-a-pattern-need-to-pay-back-its-compile-time)
-has the numbers. See
-[Generated bytecode](reference/REGULATOR_API.md#generated-bytecode) and
+holds it as a constant, such as a query engine generating code per query. The
+option (`setGenerateBytecode(true)`) is off by default and never changes
+results. An eligible pattern can compile to its own hidden JVM class. Binding
+a method such as `find` to the pattern instance and keeping the `MethodHandle`
+constant lets the JIT inline the generated code. It typically runs
+about 1.5–2× faster than the default interpreted form once warmed up (see the
+[README](../README.md#generated-bytecode)). Matcher iteration does not get
+this inlining benefit because the matcher invokes the pattern through an
+ordinary field. Allow for the
+[warm-up cost](#how-many-uses-does-a-pattern-need-to-pay-back-its-compile-time).
+See [Generated bytecode](reference/REGULATOR_API.md#generated-bytecode) and
 [Binding a compiled pattern](reference/REGULATOR_API.md#binding-a-compiled-pattern).
 
 ## How are the benchmark results measured?
 
 On AWS R9g (Graviton) and R8i (Intel) hosts. Each comparison runs
-corresponding public operations in each library with its own input and output
-types, and input conversion is outside the timings. JVM timings use JMH
-with independent forks; native RE2 and the Rust crate run through a C++
-harness. Results are averaged across at least three independent hosts and
-reported with approximate 95% intervals. A difference whose interval includes
-parity, or one too small to matter, is shown as a tie; the report also labels
-the first "no clear difference". The README summary is a geometric mean of
-per-workload time ratios, which describes the benchmark collection, not any
-application's workload mix. See
-[Benchmark methodology](benchmarks/METHODOLOGY.md),
-[Workload organization](benchmarks/WORKLOAD_ORGANIZATION.md), and
-[Measurement quality](benchmarks/MEASUREMENT_QUALITY.md).
+corresponding public operations using each library's own input and output
+types, with input conversion outside the timings. JVM timings use JMH with
+independent forks. Native RE2 and the Rust crate run through a C++ harness.
+Results are averaged across at least three independent hosts and reported with
+approximate 95% intervals. A difference is a tie if the ratio interval or
+the range of host ratios includes parity, the ratio is near one, or the gap
+is too small. The report labels an interval including parity "no clear
+difference". The README summary gives geometric means of per-workload time
+ratios. Your application's workload mix may differ.
 
-You can run the benchmarks yourself, as
-[AWS execution](benchmarks/METHODOLOGY.md#aws-execution) and the
-[AWS collection guide](../tools/re2-benchmark/aws/README.md) describe, but one
-full run on both platforms costs about $150 on AWS Spot.
+AWS benchmark run costs vary with instance prices, run time, and retries. See
+[Benchmark methodology](benchmarks/METHODOLOGY.md),
+[Workload organization](benchmarks/WORKLOAD_ORGANIZATION.md),
+[Measurement quality for 1.0](benchmarks/MEASUREMENT_QUALITY.md),
+[AWS execution](benchmarks/METHODOLOGY.md#aws-execution), and the
+[AWS collection guide](../tools/re2-benchmark/aws/README.md).
