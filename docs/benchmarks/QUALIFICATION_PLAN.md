@@ -181,9 +181,10 @@ sample.
 
 ## Workload manifest
 
-The populations, comparator applicability, and family-balanced reporting rules
-are defined in [`WORKLOAD_ORGANIZATION.md`](WORKLOAD_ORGANIZATION.md). Raw row
-count is never a workload weight.
+The populations, comparator applicability, and reporting and weighting rules
+are defined in [`WORKLOAD_ORGANIZATION.md`](WORKLOAD_ORGANIZATION.md). A
+summary is the geometric mean over one platform's eligible rows, each row
+weighted equally, and populations are never combined into one overall score.
 
 Store the final manifest as data, not duplicated Java and C++ constants. Every
 case has a stable identifier and records pattern bytes, input-generation seed,

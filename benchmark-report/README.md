@@ -5,11 +5,11 @@ benchmark report. The build writes a Pages-ready site to
 `target/benchmark-report/benchmarks/`.
 
 Each language page compares its Regulator API with the corresponding library:
-the pinned Rust `regex` crate through its `str` and bytes APIs, native RE2,
-JDK `Pattern`, Joni, or Trino's SQL LIKE route. The default is the Rust page,
-or RE2 for captures without Rust, with native memory on R9g for release
-campaigns or C9g for historical captures. The URL fragment stores the
-language, CPU, and memory selection, even when opening a local file.
+the pinned Rust `regex` crate through its `str` and bytes APIs, native RE2, JDK
+`Pattern`, Joni, or Trino's SQL LIKE route. The default is the Rust page, or
+RE2 for captures without Rust, with native memory on R9g for release campaigns
+or C9g for the preliminary 1.0 capture. The URL fragment stores the language,
+CPU, and memory selection, even when opening a local file.
 
 Local checks require Node.js 22 or newer and Python 3.11 or newer on `PATH`.
 
@@ -37,9 +37,9 @@ README generation invokes the report's TypeScript summary through Node.js, so
 install the report dependencies before running `update-readme` or `check`.
 The summary uses the same workload classification and equivalent-work checks
 as the dashboard. It has separate everyday and text-processing columns, each
-using R9g native-access measurements for release campaigns or C9g for
-historical captures. It takes a geometric mean of the eligible row time ratios,
-with each row weighted equally. Each row retains its existing
+using R9g native-access measurements for release campaigns or C9g for the
+preliminary 1.0 capture. It takes a geometric mean of the eligible row time
+ratios, with each row weighted equally. Each row retains its existing
 aggregation of paired-host measurements; raw repetitions are not pooled.
 Everyday regex results use reused contains/count operations, not find. LIKE uses warmed
 matches, excludes `ORDERED_DENSE_FALSE`, and includes both measured DFA settings
@@ -322,14 +322,15 @@ simplified rules, and Regulator's filtered collection before its first-match
 loop, a control measured on the Java and Trino regex pages. Each shard's
 comparator selects its page: RE2 for native `FilteredRE2`, Rust for the
 `regex-filtered` crate, Java for a JDK `Pattern` loop, and Trino regex for a
-Joni loop. Every row's details say how the page's comparator runs the rules,
-and a control row's also say that it is Regulator without its prefilter. A
-control row shares its filtered row's comparator measurement, which the
-quality summary counts once. Baseline import rejects a uap-core row compared
-with another comparator, an unknown system, a rule set that does not match its
-row identity, or a time not in nanoseconds per operation. These rows carry the
-`applications` population and never enter the README summary or language
-comparison.
+Joni loop. The Rust page names the table's comparator `regex-filtered`, not the
+regex crate the rest of the page compares with. Every row's details say how the
+page's comparator runs the rules, and a control row's also say that it is
+Regulator without its prefilter. A control row shares its filtered row's
+comparator measurement, which the quality summary counts once. Baseline import
+rejects a uap-core row compared with another comparator, an unknown system, a
+rule set that does not match its row identity, or a time not in nanoseconds per
+operation. These rows carry the `applications` population and never enter the
+README summary or language comparison.
 
 LIKE's default row order starts with prefix, suffix, exact and contains checks,
 then ordered literals and fixed-character gaps, then one-character wildcards.

@@ -203,8 +203,9 @@ the median on Graviton and 7% on Intel, and at most 15% longer on Graviton and
 about 35% longer at the median and up to 3.7 times as long.
 
 The [benchmark report](https://airlift.github.io/regulator/benchmarks/) runs
-every row with and without native access, always with the Vector API on, so
-its pure-Java results include vector scans.
+every regex row with and without native access, always with the Vector API on,
+so its pure-Java results include vector scans. LIKE has no native route, so
+each LIKE row is measured once and appears in both views.
 
 Both flags are optional and can be enabled independently. They change only
 execution strategy, never syntax, results, captures, or failure behavior.
