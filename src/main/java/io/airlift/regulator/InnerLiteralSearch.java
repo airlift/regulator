@@ -124,8 +124,8 @@ final class InnerLiteralSearch
     // literal verification and scanner lookahead can read beyond it. Rebar's
     // folly/awyer-inn-busted rejects a hit about every 3.9 bytes. Once 64 were rejected, no other
     // rebar row's search, in any language, averaged under 10.1 bytes between them, the least
-    // being lh3lh3 date counted as one text, whose grep lines hold at most 58 rejected hits; see
-    // REGULATOR_DECISIONS.md, Inner Literal Byte Gates.
+    // being lh3lh3 date counted as one text, whose grep lines hold at most 58 rejected hits.
+    // For the fallback rule, see REGULATOR_DECISIONS.md, Inner Literal Byte Gates.
     static final int MINIMUM_DENSE_REJECTED_HITS = 64;
     static final int DENSE_REJECTED_HIT_SPACING = 8;
 
@@ -670,7 +670,8 @@ final class InnerLiteralSearch
         // Patterns without a gate keep this loop free of the gate check, and gated ones run their
         // own copy: with the check in one shared loop, patterns without a gate measured up to
         // about 4% slower, on lh3lh3 uri (Graviton) and lh3lh3 email (Intel) before their
-        // prefixes were gated; see REGULATOR_DECISIONS.md, Inner Literal Byte Gates.
+        // prefixes were gated. For the loop choice, see
+        // REGULATOR_DECISIONS.md, Inner Literal Byte Gates.
         if (hasByteGates) {
             return searchGated(text, contextStart, contextEnd, start, end, toLiteralEnd);
         }
