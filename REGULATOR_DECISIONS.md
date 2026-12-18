@@ -311,959 +311,500 @@ make `^(😀)$` miss its own literal.
 
 ### RE2 Any-Byte Escape Option
 
-Upstream RE2 accepts `\C`, which matches any one byte, so in UTF-8 mode a
-non-empty match can start or end inside a multi-byte character. Regulator
-accepts it by default, as upstream does. Opt-in
-`Re2.Options.setAnyByteEscape(false)` rejects `\C` with `BAD_ESCAPE` in both
-UTF-8 and Latin-1 modes, for callers whose non-empty UTF-8 matches must keep
-whole characters. Only UTF-8 mode gains that guarantee: in Latin-1 mode every
-byte is a character, so `.` still matches one byte of a UTF-8 `é`. An empty
-match such as `\B` can still split a character unless
-`setUtf8EmptyMatchBoundaries(true)` is set too; see
-[RE2 Empty-Match Options](#re2-empty-match-options).
+Keep upstream RE2's `\C` by default outside POSIX mode. Callers can
+reject it with `BAD_ESCAPE` in either encoding by setting
+`setAnyByteEscape(false)`. This keeps nonempty UTF-8 matches on character
+boundaries in valid input. Latin-1 still treats each byte as a character.
+[Empty matches](#re2-empty-match-options) need a separate rule because even
+`\B` can split a character.
 
 ### RE2 Empty-Match Options
 
-Upstream RE2 lets a zero-width assertion such as `\B` match inside a multi-byte
-UTF-8 character, and Regulator does too by default. Upstream has no matcher or
-count: `FindAndConsume` consumes one match and does not advance past an empty
-one, and the C++ library's only all-match loop, `GlobalReplace`, skips an
-empty match at the end of the previous match, as Go's `FindAll` does.
-Regulator's `replaceAll` follows `GlobalReplace`, while `RegexpMatcher.find()`
-and the pattern's `count()` and `forEachMatch()` keep the JDK's rule of
-permitting one empty match where the previous match ended. Two opt-in
-`Re2.Options` serve callers who need otherwise:
+Upstream has no matcher or count API. Regulator follows the JDK for
+`find()` iteration, `count` and `forEachMatch`, allowing an empty match at
+the previous match end. `replaceAll` skips it like RE2's `GlobalReplace`.
+`setEmptyMatchAfterMatch(false)` gives iteration in either encoding the
+`GlobalReplace` rule, which Go's `FindAll` also uses.
 
-- `setUtf8EmptyMatchBoundaries(true)` skips, in UTF-8 mode, an empty match that
-  splits a valid multi-byte character of the search context in an unanchored
-  search, and fails it in an anchored search. The context is the whole Slice
-  for one-shot calls and the region for a matcher. A UTF-8 `Re2Set` in `FIND`
-  mode cannot filter spans it never computes, so with this option it rejects a
-  pattern whose structure allows an empty match when the pattern is added.
-- `setEmptyMatchAfterMatch(false)` skips, in both encodings, an empty match at
-  the end of the previous match in a matcher's `find()` and the pattern's
-  `count()` and `forEachMatch()`, as upstream's `GlobalReplace` and
-  Regulator's `replaceAll` do.
+Upstream permits empty matches inside UTF-8 characters.
+`setUtf8EmptyMatchBoundaries(true)` filters the selected match in UTF-8
+mode. When an empty match splits a character, an anchored search fails.
+An unanchored search retries one byte later, so it can skip another
+alternative at that position and a single call can take quadratic time.
+A UTF-8 `FIND` set has no spans to filter, so it rejects
+potentially empty patterns at `add` under this option. See the
+[RE2 reference](docs/reference/languages/RE2.md) for context boundaries.
 
-Only a pattern that can match empty is affected, and only such a pattern
-compiles to the class that applies the filters, so every other pattern keeps
-its routes, and only that class's searches and matchers run the filters.
-A compile without the options never links the class. When every compile
-linked it, one-shot no-match searches of default patterns ran 3–5% slower on
-Intel, because HotSpot no longer saw a single implementation of the methods the
-class overrides and stopped inlining them. Unlinked, default patterns measure
-the same as before the options existed, on AWS Graviton and Intel.
-
-With `setUtf8EmptyMatchBoundaries(true)`, a search that finds an empty match
-splitting a character searches again one byte later, so one search of a
-pattern that can match empty can take time quadratic in its input. This is
-accepted because only an RE2 pattern whose caller opts in, and that can match
-empty, pays it.
+Only patterns that can match empty and need a filter use a separate subclass.
+Linking it on every compile cost HotSpot inlining and slowed default one-shot
+misses on Intel.
 
 ### RE2 Never-Capture Option
 
-`Re2.Options.setNeverCapture(true)` makes every group non-capturing, named
-groups included, so `(?P<name>a)(b)` has no capturing groups and no names.
-This follows upstream's documented option, "parse all parens as
-non-capturing", rather than its parser: upstream's `parse.cc` checks the flag
-only for a bare `(`, and its `(?P<name>` and `(?<name>` path calls
-`DoLeftParen(name)` without it, so upstream reports one group named `name`.
-Upstream's own never-capture test uses only unnamed groups.
+`setNeverCapture(true)` suppresses named captures too. This follows RE2's
+documented rule for all parentheses. Upstream `parse.cc` checks only bare
+parentheses and calls `DoLeftParen(name)` unconditionally for named groups.
 
 ### Rust Frontend
 
-- `RustRegexp` is a separate compiler for the pattern language of the pinned
-  Rust `regex` crate. Its results must match the crate's on valid UTF-8 input,
-  and in byte mode on any input, except for Unicode property names and
-  characters that differ between the crate's Unicode 16.0 tables and the
-  pinned Unicode 18.0 database (see the
-  [Rust language reference](docs/reference/languages/RUST_REGEXP.md#unicode-properties)),
-  and for the alternation rule recorded below.
-  The pinned crate is the authority, recorded in committed fixtures; the Maven
-  build never builds the crate's golden tool, and runs it only when
-  `-Dregulator.fuzz.rustOracle` names it.
-- Alternation is leftmost-first as the crate documents it: in `x|y`, `x` is
-  preferred, so `a*a|a*b` on `ab` matches `a`. The pinned crate's HIR
-  constructors lift a prefix common to every alternative out of the
-  alternation, so the crate matches `a*a|a*b` as `a*(?:a|b)` and reports
-  `ab`. That differs from its own rule whenever the lifted prefix can match
-  more than one length. Upstream tracks it as
-  [rust-lang/regex#1400](https://github.com/rust-lang/regex/issues/1400), and
-  its fix, [#1401](https://github.com/rust-lang/regex/pull/1401), is
-  unreleased. Regulator departs from the crate here and follows the
-  documented rule, as it does for RE2's `[Kk]|x`, so an alternation means
-  the same thing whatever its alternatives share.
-- `RustRegexpParser` builds a private syntax tree shaped like the crate's and
-  checks the nest limit before translating, so the crate's error precedence is
-  preserved. Each crate error kind maps to a `RegexpParseErrorCode`, and the
-  message names the kind.
-- Rust patterns use the shared `RegexpMatcher`. A pattern-level search flag
-  makes it skip empty matches that end where the previous match ended and,
-  outside byte mode, empty matches that split a UTF-8 character. It also makes
-  ranges and regions keep the whole Slice as assertion context, as the crate's
-  `Input::range` does. There is no Rust-specific matcher type.
-- Byte mode, the crate's `regex::bytes::Regex`, is an option on
-  `RustRegexp.Options` rather than a separate compiled type, following the
-  encoding option on `Re2.Options`. It is named after the crate's bytes API
-  rather than Latin-1, because only constructs without Unicode mode match
-  single bytes; Unicode-mode constructs still match UTF-8. The parser marks the
-  byte classes and literals that can match a byte above 0x7F as Latin-1 nodes,
-  and the compiler and expression analyses read the encoding from each node; an
-  ASCII byte construct reads alike in both encodings, and the any-byte dot
-  (`ANY_BYTE`) carries no such flag and is recognized by its kind. Separately,
-  byte mode sets the pattern-level Latin-1 flag, so empty matches advance one
-  byte, as in Latin-1 mode, and the matcher lets an empty match split a
-  character.
-- Outside byte mode, inputs are not validated. The crate's `Regex` only
-  accepts valid UTF-8, so results on malformed input are unspecified rather
-  than an error, and valid input pays no validation scan. A pattern that runs
-  on a scan plan still reports what the ordinary engine reports on malformed
-  input; see [RE2 Scan Plans](#re2-scan-plans). Byte mode needs no validation
-  either: its results match the crate on any input.
-- CRLF multi-line anchors, Unicode `\b` and `\B`, and the start, end, and
-  half word boundaries are Rust-only empty-width predicates, evaluated only
-  when a program contains one. ASCII `\b` and `\B` reuse RE2's boundaries.
-  Unicode `\b` and `\B` are Rust predicates because the crate decodes the
-  character on each side and treats a side that does not decode as a non-word
-  character, and `\B` also requires each side that is present to decode; byte
-  mode exposes both rules.
-- The forward and reverse DFAs evaluate these predicates. A state records
-  whether the byte before its position is an ASCII word byte or a CR (an LF in
-  reverse). In a program with a Unicode word assertion, four flag bits instead
-  record the last character: an ASCII byte or text edge, a word or non-word
-  character, the class of a character whose continuation bytes are still
-  being read, or unknown. Between ASCII bytes and text edges each assertion is
-  its ASCII form, so ASCII text takes the same states as before. Inside a
-  valid character every Unicode word assertion is false. A lead byte whose
-  every valid character has one class under the language's word rule decides
-  the assertion from its byte class, and the state claims that class until the
-  character ends. Every other transition that needs a non-ASCII neighbor,
-  including every such reverse transition, decodes both sides from the text
-  with the language's own predicate and caches the destination in a side
-  table keyed by state, neighbor kinds, and byte class, so a destination that
-  depends on the text never enters the shared byte slot. A claimed lead's
-  transition that would end the search or report a match is not cached in the
-  byte slot, because the rest of the character could still show the claim
-  wrong; it too is decided from the text and cached under its decoded context
-  like any other context transition. The forward byte map refines its classes
-  once for each kind of non-ASCII byte the DFA tells apart, wherever its bytes
-  lie, so a kind splits only where the pattern's own classes split it. The
-  kinds are a continuation byte, a word or non-word lead of each length, and
-  every other byte. The crate's lazy
-  DFA makes the ASCII assumption and quits on every byte outside ASCII. This
-  DFA quits only when a character it claimed from its lead byte turns out
-  malformed, or when a forward range ends just before a malformed character,
-  and the search reruns on OnePass, BitState, or the NFA. The side table is
-  allocated when such a program first meets non-ASCII text and is charged to
-  the DFA's memory budget. A quit depends on the text, so it is never
-  cached, and apart from ending a count's bail streak, as
-  [Count Fallback After Repeated Bails](#count-fallback-after-repeated-bails)
-  describes, it marks nothing on the program. Only the matcher that saw it
-  reacts: after four consecutive unanchored searches whose DFA fails, its later
-  unanchored searches of that input skip the DFA until it is reset, because
-  text that quits one search usually quits the next, and each quit costs a DFA
-  start before the fallback. A search whose DFA completes ends the streak. The
-  transition loops contain no Rust-language branches; the predicates live where
-  states are built. The text context a decoding transition reads is the last
-  parameter of each search loop, and the uncomputed transition and the start
-  lookup reach the decoding steps through one branch, so a DFA that never
-  decodes keeps its argument registers and inlining. With the context among
-  the loops' leading parameters, where x86 passes six arguments in registers
-  and AArch64 eight, and with the decoding steps inside the transition, which
-  grew past C2's 200-byte limit for inlining a method that throws often,
-  searches that never decode ran 2 to 5% slower on Intel and no slower on
-  Graviton.
-- OnePass evaluates these predicates too, as
-  [Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)
-  describes.
-- Unicode properties, `\d`, `\s`, `\w`, and Unicode word boundaries read the
-  pinned database, as Pinned Unicode Properties describes. `\w` and the word
-  boundaries use the database's word characters, the UTS #18 class that Java's
-  `IsWord` also is. Case-insensitive patterns use the database's simple case
-  folding, the RE2 rule, as Pinned Unicode Case Folding describes.
-- Property names follow the crate's rules rather than the names the other
-  languages layer on the database. They are built from the database's property
-  and value aliases by the naming rules of the crate's table generator, so a
-  name Unicode added after the crate's tables, such as `Age=17.0`, is accepted
-  ahead of the crate. The database holds every property the crate supports,
-  so none is rejected or approximated.
-- Repetition counts above 1,000 are accepted, as in the crate, which takes
-  any `u32` count its size limit allows, and so are nested counts whose
-  product exceeds 1,000. A count past the `int` range reads as the `int`
-  maximum. The expansion is bounded as in every language: compilation fails
-  with `RegexpCompileMemoryLimitException` when the expansion does not fit
-  `maxMemory`, and the shared expansion budget rejects most oversized
-  expansions before building them, as
-  [Memory Budgets And DFA Caching](#memory-budgets-and-dfa-caching)
-  describes.
-- Any non-negative nest limit is accepted, because parsing, the nest-limit
-  check, and translation all walk the syntax tree with explicit stacks.
-  Above the default limit, classes keep two parse costs that `RuneRangeSet`
-  accepts: n log² n for nested unions whose operand weights stay just past its
-  balanced-merge ratio, and the class size per `~~` toggle of wide ranges.
-- A repetition of a body that can match the empty string keeps the crate's
-  priority, which is crate parity rather than a new difference. The crate
-  compiles `x*` as `(?:x+)?`, as RE2 does, but searches that program
-  unflattened. Upstream RE2's flattening enters the loop's list as if fresh
-  from inside an iteration, so a lower-priority branch of the iteration runs
-  ahead of the loop's exit: C++ RE2 matches `ab` with `a(?:|b+)*` where the
-  crate matches `a`. A forward Rust program with such a loop, greedy or lazy,
-  gives each alternation on a cycle of instructions that consume no input a
-  list of its own, which a search visits once, and so flattens to about its
-  own size. RE2 programs keep upstream's flattening. Trino ends a loop, greedy
-  or lazy, on an empty iteration, as Joni does (see the
-  [Trino language reference](docs/reference/languages/TRINO_REGEXP.md#other-matching-differences-from-joni)),
-  so its program has no such cycle, and Java's loops follow the JDK's
-  own rule instead (see
-  [Java Regular-Subset Frontend](#java-regular-subset-frontend)). For the
-  same reason the parser keeps a lazy repetition of a different lazy
-  repetition, such as `(?:a+?)??`, rather than squashing it to `a*?` as RE2
-  does; the squashes that keep priority stay.
-- The crate's 10 MiB compiled-size limit is not reproduced, because an
-  approximation of the crate's size estimate would disagree near the limit.
-  Compilation is bounded by `maxMemory` instead; the
-  [Rust language reference](docs/reference/languages/RUST_REGEXP.md#compilation-options)
-  describes the patterns this accepts. The two limits disagree in both
-  directions: Regulator accepts some patterns the crate rejects as too large,
-  and, at the default budget, rejects some the crate accepts, such as
-  `\w{n}x` for the larger n the reference gives.
+`RustRegexpParser` builds a private syntax tree and checks nesting before
+translation to preserve the pinned `regex` crate's error precedence and
+error kinds. Explicit stacks let callers raise the nest limit without
+depending on Java stack depth. For deeply nested classes, `RuneRangeSet`
+accepts O(n log² n) work on uneven unions near its merge threshold and
+linear work per wide `~~` toggle to avoid more complex tree operations.
+
+Regulator follows the crate's documented leftmost-first rule. On `ab`,
+`a*a|a*b` matches `a`. The pinned crate factors out the variable-length `a*`
+and returns `ab`. See
+[rust-lang/regex#1400](https://github.com/rust-lang/regex/issues/1400) and the
+fix in [#1401](https://github.com/rust-lang/regex/pull/1401). For other
+exceptions see the [Rust reference](docs/reference/languages/RUST_REGEXP.md).
+
+Preserve the crate's priority in greedy and lazy loops whose bodies can
+match empty. RE2's flattening can try a lower-priority branch before exiting
+the loop. In forward Rust programs each alternation on a cycle that consumes
+no input gets its own instruction list, visited once per position. The parser
+also keeps nested lazy repetitions separate when combining them would
+change priority. RE2 programs keep upstream's order.
+
+Accept `u32` counts and nested products beyond RE2's 1,000 cap. Counts above
+the Java `int` range saturate at its maximum. Bound expansion by `maxMemory`
+because estimating the crate's compiled size would still disagree near its
+limit. The limits differ in both directions, especially for large Unicode
+classes. At the default budget Regulator rejects some patterns the crate
+accepts, including `\w{n}x` for large `n`. See
+[Rust compilation options](docs/reference/languages/RUST_REGEXP.md#compilation-options).
+
+Use one compiled type and the shared matcher for both crate APIs. Byte
+mode permits arbitrary input, but Unicode constructs still read UTF-8.
+Mark byte operations in the tree so the two can coexist. The pattern's
+byte flag lets empty matches split characters and advance one byte at a time.
+Outside byte mode, Regulator assumes valid input as the crate does, saving a
+validation pass. Results on malformed input are unspecified, but [scan
+plans](#re2-scan-plans) must agree with the ordinary engine.
+
+Both modes keep the whole input as assertion context even for matcher
+regions, like the crate's `Input::range`. Iteration skips an empty match at
+the previous match end. Outside byte mode a search also skips empty matches
+inside characters. An unanchored search retries one byte later. An anchored
+call cannot move ahead and fails at a split character.
+
+Rust's CRLF anchors and word assertions run on the DFA and
+[OnePass](#text-dependent-assertions-in-onepass). ASCII `\b` and `\B` use
+RE2's flags. Unicode assertions need decoded neighbors because a malformed
+side counts as non-word but can still invalidate `\B` or a half boundary.
+See [byte mode](docs/reference/languages/RUST_REGEXP.md#byte-mode).
+
+The lazy DFA in `regex-automata` quits on non-ASCII bytes for Unicode word
+assertions. Inspired by [resharp's use of neighboring characters](docs/reference/OPTIMIZATION_CATALOG.md#unicode-word-assertions-decided-on-the-dfa),
+Regulator keeps the DFA running on non-ASCII text in Rust, Java and Trino.
+
+- Use ASCII flags between ASCII bytes and text edges. A forward DFA can
+  also infer a word class from a lead byte when all its valid characters
+  agree. Refine the byte map by lead length and class, continuation bytes
+  and other bytes. Track an unfinished character until its bytes confirm
+  the inference.
+- Decode both neighbors for other transitions that need them, including
+  reverse transitions and any decision to stop or report a match that
+  would rely on an unconfirmed character. Cache the result by state,
+  neighbor kinds and byte class in a lazy, budgeted table. A shared byte
+  slot cannot distinguish those contexts.
+- If a character contradicts the inference or a forward range ends just
+  before a malformed character, retry on OnePass, BitState or the NFA.
+  Never cache a text-dependent failure. After four consecutive unanchored
+  searches with DFA failures on such a program, the matcher skips further
+  unanchored DFA attempts until reset. A completed DFA search breaks the
+  streak. When a literal cursor quits while checking an occurrence, the
+  matcher can settle that occurrence on OnePass, BitState or the NFA without
+  counting a quit if the cursor budget covers the maximum match length. Counts
+  handle [quits separately](#count-fallback-after-repeated-bails).
+
+Keep the text context last in the search loops and decoding behind a branch
+on uncached paths. Passing it early and inlining decoding into transition
+construction hurt register use and C2 inlining on Intel searches that never
+decode.
 
 ### Java Regular-Subset Frontend
 
-- `JavaRegexp` is a separate compiler for the documented regular subset of
-  `java.util.regex.Pattern`. It does not reinterpret rejected Java syntax as
-  RE2 syntax and does not add a dialect selector to `Re2.compile`.
-- A pattern that is not valid UTF-8 throws a `BAD_UTF8` parse error at its
-  first invalid byte. Inputs are not validated as UTF-8. The JDK assigns no
-  meaning to malformed UTF-8, so Java has a garbage-in/garbage-out
-  contract: Regulator makes no promise about matching malformed input. A
-  pattern that runs on a scan plan still reports what the ordinary engine
-  reports on malformed input; see [RE2 Scan Plans](#re2-scan-plans).
-- Java's `$`, `\Z`, multiline anchors, and combining-aware word boundaries use
-  frontend-specific empty-width predicates, and a scan plan checks the same
-  final-terminator rule for `$` and `\Z`. In the ordinary engine, programs
-  containing `$`, `\Z`, or a multiline anchor stay off the DFA, except that
-  under `UNIX_LINES` a program whose `$` or `\Z` ends every match lowers it in
-  its reverse program, whose DFA runs the final-line reverse search that
-  [Trino Text-Dependent Assertions And Full Case Folding](#trino-text-dependent-assertions-and-full-case-folding)
-  describes; protected DFA transition loops do not contain Java-language
-  branches. OnePass evaluates `$` and `\Z`, as
-  [Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)
-  describes; a multiline anchor keeps a program on BitState or NFA. The word
-  boundaries run on the DFA as Rust's Unicode word assertions do (see
-  [Rust Frontend](#rust-frontend)): between ASCII bytes and region edges each
-  is its ASCII form, because the JDK's word characters there are
-  `[0-9A-Za-z_]` in both character-class modes and a nonspacing mark is never
-  ASCII. Next to any other byte the DFA decides them with the JDK's rule, as
-  it does Rust's. OnePass evaluates them exactly, as
-  [Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)
-  describes.
-- Java patterns use the shared `RegexpMatcher`. A matcher region is the
-  assertion context, as a JDK region with default bounds is, except that, as in
-  the JDK, `$` and `\Z` do not match at the start of a nonempty region that
-  splits a CR LF (without `(?d)`). A range overload behaves like a JDK region
-  with transparent, non-anchoring bounds. As in the JDK, `find(int)` resets the
-  region to the whole input before it searches. After a failed `find`,
-  `matches`, or `lookingAt`, the next `find()` searches again from the end of
-  the last match, or from the region start when nothing has matched since the
-  last reset. The JDK's resume point after a failure can move instead, because
-  its backtracker reuses that position inside `?`, `{n,m}`, lazy quantifiers,
-  and repeated groups. Regulator does not follow that, so `\d{3}` and `\d\d\d`
-  behave the same: on `123 45 x`, after `find(4)` fails, the next `find()`
-  finds `123`, which the JDK finds only for `\d\d\d`. After an empty match
-  at the region end, later `find()` calls keep failing without searching, as
-  in the JDK. The JDK's `start()` and `end()` then still report that empty
-  match while `group()` returns null; Regulator throws, as after any failed
-  `find()`.
-- A capture inside a repeated group reports the last iteration the match
-  used. The JDK differs where it runs a repetition of a group whose body has
-  no alternation, optional part, or variable count as a group loop, and
-  Regulator does not follow it. That loop never restores the captures inside
-  the group, so they can keep values from abandoned iterations, back-offs, or
-  failed attempts: on `aab`, `(?:(a))*ab` reports group 1 at 1:2 where
-  Regulator reports 0:1. A greedy variable count of a capturing group inside
-  another repetition writes the group again as it backs off, over a later
-  iteration: on `aaa`, `(?:(a){1,2})*` reports 1:2 where Regulator reports
-  2:3. A linear engine keeps no record of abandoned iterations, and the JDK's
-  own answer changes under equivalent rewrites such as `(?:(a|a))*ab`, which
-  reports 0:1. The differential fuzzer leaves those groups uncompared.
-- Multiline `^` excludes end-of-input even with `UNIX_LINES`. In that mode
-  the compiler combines LF-only beginning-of-line with Java's non-EOF
-  assertion, using the same context-sensitive fallback. When every path from
-  the caret to a match consumes a byte, the caret is never at the end of the
-  input, so it compiles to RE2's beginning-of-line alone and no longer keeps
-  the program off the DFA and OnePass. UNIX multiline `$` retains its LF-only
-  rule, including a boundary between CR and LF.
-- Unicode character classes and properties use the pinned database, as
-  described in Pinned Unicode Properties, and case folding uses its case
-  mappings, as described in Pinned Unicode Case Folding. Word boundaries read
-  the database's word characters, nonspacing marks, letters, and digits.
-  `UNICODE_CHARACTER_CLASS` implies `UNICODE_CASE`, matching the JDK flag
-  contract.
-- `JavaRegexp.Options` exposes the supported compile flags as mutable chainable
-  options. Compilation snapshots their values and copies the pattern bytes.
-- A repetition of a body that can match the empty string follows the JDK's
-  loop rule, which is JDK parity rather than a new difference: an iteration
-  that consumes nothing ends the repetition, even below its minimum count. The
-  JDK's Loop and LazyLoop nodes also start each iteration afresh, so a loop
-  nested in the body starts over on every iteration instead of continuing
-  where the previous one left it. Joni's unbounded loops end and start their
-  iterations the same way, so Java and Trino lower every unbounded loop over a
-  body that can match empty alike, greedy or lazy, with an input-progress
-  lowering: each iteration enters the body through the loop's own entry, an
-  iteration that consumes nothing goes to the exit, and only one that consumes
-  reaches the choice between another iteration and the exit, where a lazy loop
-  tries the exit first. The lowering represents pre-consumption and
-  post-consumption execution with ordinary program counters, clones each
-  epsilon-reachable instruction at most once per loop, charges every retained
-  instruction to the existing program budget, and leaves the shared execution
-  engines unchanged. Each entry is a copy of the body's start, which holds the
-  entries of the loops nested in it, so in both languages a nest of such loops
-  grows with the square of its depth: the default memory budget rejects a nest
-  of about 280 loops such as `(?:a?b?(?:a?b?...)*)*`, which the JDK and Joni
-  run. In Java, the simplifier drops a repeated empty group and cuts any other
-  body that matches only the empty string, such as an assertion or `\b+$`, to
-  one copy, since the JDK never runs its second iteration. A counted
-  repetition of two or more copies of any other nullable body stays counted,
-  and the compiler gives each copy an exit from the repetition that it takes
-  when it consumes nothing. When that body matches empty only through an
-  assertion and the minimum count is two or more, what the pattern matches can
-  depend on the reading direction, as in `(?:^a?){2}`, so the pattern compiles
-  no reverse program.
-- `\G`, `\R`, nullable repeated captures, canonical equivalence, lookaround,
-  backreferences, atomic groups, and possessive quantifiers remain deterministic
-  compile-time rejections because their observable semantics do not map to the
-  current bounded linear-time execution contract.
-- The grapheme cluster `\X` and the grapheme cluster boundary `\b{g}` are
-  rejected as unsupported, because Unicode's grapheme cluster segmentation is a
-  separate algorithm that no Regulator engine implements.
-- Escapes that name a lone surrogate, which the JDK accepts, are rejected as
-  unsupported, because no UTF-8 text contains a lone surrogate. The rule is
-  about how a pattern spells a character, not what a set contains:
-  `[\x{D800}-\x{DFFF}]` is rejected because its endpoints are such escapes,
-  while `\p{Cs}`, the same set, compiles as in the JDK, as does a range such as
-  `[\x{D7FF}-\x{E000}]` whose endpoints are not surrogates. A set's surrogate
-  members match no valid UTF-8 text, and on malformed input they may match an
-  encoded surrogate, which the garbage-in/garbage-out contract allows.
+`JavaRegexp` parses the supported JDK `Pattern` subset directly. Falling
+back to RE2 could silently change the meaning of rejected syntax. Compilation
+snapshots the flags. As in the JDK, `UNICODE_CHARACTER_CLASS` implies
+`UNICODE_CASE`.
 
-Java match positions remain UTF-8 byte offsets over `Slice`, not the JDK's
-UTF-16 code-unit offsets. Java parse-error offsets count UTF-8 bytes in the
-original pattern, including when quoting rewrites it before parsing.
+Reject malformed UTF-8 patterns at the first invalid byte. Parse-error offsets
+count bytes of the original pattern even after quote rewriting. The JDK
+defines no behavior for malformed UTF-8 input, so matching skips validation
+and leaves results unspecified. [Scan plans](#re2-scan-plans) must still agree
+with the engine. Match positions count UTF-8 bytes. Unlike the JDK's UTF-16
+offsets, they cannot fall between surrogate halves.
+
+The shared matcher follows JDK region bounds, including the
+[split CRLF exception](#allocation-free-matcher-regions). `find(int)` resets
+to the whole input. After failure, resume at the last match end or the
+region start, independent of the backtracker's temporary positions. After a
+terminal empty match, further `find()` calls fail. The JDK's `start()` and
+`end()` still report that match. Regulator invalidates group access as after
+any failure. Captures report the last iteration used by the match. Retaining
+abandoned iterations would make results depend on how the JDK compiled
+equivalent patterns. See the [Java matching
+examples](docs/reference/languages/JAVA_REGEXP.md#matching).
+
+Use Java predicates for combining-aware word boundaries and line endings.
+Word boundaries use the [shared DFA strategy](#rust-frontend). OnePass can
+evaluate them and final-terminator `$` and `\Z`. Java-specific multiline
+assertions require BitState or the NFA in the ordinary engine. The forward
+DFA cannot evaluate Java's final-terminator assertions. Two `UNIX_LINES`
+cases need less context.
+
+- Multiline `$` uses the ordinary LF boundary, even within CRLF. Multiline `^`
+  must also exclude end of input. Drop that extra test only when every
+  successful path after it consumes a byte. The DFA and OnePass can then
+  handle the caret.
+- A final-LF `$` or `\Z` that ends every match can use the
+  [reverse search](#trino-text-dependent-assertions-and-full-case-folding)
+  shared with Trino.
+
+Java and Trino compile unbounded repetitions of nullable bodies with an
+explicit exit on an empty iteration, following JDK `Loop` and `LazyLoop`
+and Joni. Each iteration restarts nested loops. Only a consuming path can
+choose another iteration, and a lazy loop tries the exit first. Copying the
+instructions reachable before consumption once per loop lets ordinary
+program counters track progress. Those copies count against the program
+budget and grow quadratically with nesting depth. Deep nests can exhaust
+the default budget even when the JDK and Joni run them.
+
+Java also stops counted repetitions on an empty iteration, even below
+the minimum. Drop repeated empty groups and reduce bodies that can only
+match empty to one test. Other nullable counted bodies need an exit on
+each copy. With a minimum of two or more and every empty path passing an
+assertion, reading backwards can change the result. Omit the reverse
+program in that case.
+
+Reject backreferences, lookaround, atomic groups, possessive quantifiers,
+`\G`, `\R` and canonical equivalence because the bounded engines lack their
+semantics. A nullable body with captures needs JDK capture resets the
+program cannot express unless the maximum count is one. Grapheme clusters
+need a separate segmentation algorithm. Reject lone surrogate escapes
+because no valid UTF-8 text can contain one. Sets such as `\p{Cs}` still
+compile. See [unsupported features](docs/reference/languages/UNSUPPORTED_FEATURES.md#why-features-are-unsupported)
+for the individual reasons.
 
 ### Trino Compatibility Adapter
 
-- `TrinoRegexp` implements Trino's contains, count, position, extraction, split,
-  and replacement behavior over the public Slice API. It does not call execution
-  engines directly.
-- Trino's Java-style `$g` and `${name}` replacement grammar and adjacent empty
-  replacement behavior remain separate from native RE2 rewrite syntax.
-  Malformed references throw `TrinoRegexpReplacementException` with the failing
-  replacement byte offset.
-- String replacement parses its template at the first match, so a nonmatch
-  returns the original `Slice` even when the replacement is malformed. It
-  retains only referenced captures, bounds match-record storage, sizes output
-  to the result, and caches each pattern's last template of at most 256 bytes.
-  Callback replacement streams because its results are unknown before matching.
-- `TrinoRegexpParser` compiles the supported Trino/Joni regular subset directly
-  rather than routing syntax through the RE2 parser or a dialect enum.
-  Unsupported constructs and same-text/different-meaning collisions are
-  rejected explicitly, apart from the documented differences below.
-- Unbounded repetition of a nullable body, greedy or lazy, uses the
-  input-progress lowering that
-  [Java Regular-Subset Frontend](#java-regular-subset-frontend) describes.
-  Directly nested `?`, `*`, and `+` quantifiers, greedy or lazy, first use
-  modern Joni's parser reduction table in the Trino parser before counted
-  repetitions are expanded. Trino's pinned Joni also reduced `(?:x+?)+` to `x+?` and
-  `(?:x+?)*` to `(?:x+?)?`, which change what the pattern matches; Joni
-  [f757501](https://github.com/jruby/joni/commit/f7575010f3ca4deff55642f34062a9ea09783091)
-  and Oniguruma
-  [7dde69a](https://github.com/kkos/oniguruma/commit/7dde69aef839ffa7ab12f5c14133f8c7dd28d237)
-  removed them as bugs ([Ruby #17341](https://bugs.ruby-lang.org/issues/17341)),
-  so `(?:a+?)+` matches all of `aa`, where Trino matches each `a`.
-- Capture-sensitive nullable loops can differ from Joni after that no-progress
-  point. Joni's backtracking engine retains capture histories and may reconsider
-  a different iteration path to extend the match; Regulator's bounded Thompson
-  state does not retain that backtracking history. For `(?:(a??)|b)*a` on
-  `baa`, Regulator returns successive group-zero matches `ba` and `a`, while
-  Joni returns one `baa` match. The pattern remains supported with Regulator's
-  bounded input-progress semantics. This is a documented Joni incompatibility,
-  not an unsupported pattern. A separate capture-aware engine is deferred until
-  there is concrete user demand for exact Joni behavior in this case.
-- `contains` may select the shared ordered-literal matcher when expression
-  analysis proves two or more case-sensitive literals separated by unrestricted
-  dot-star gaps. It finds each literal in turn and checks each gap between two
-  found literals against the characters the engine's `.` accepts: ASCII, and a
-  lead byte `C2`-`F4` with its continuation bytes, so overlong three- and
-  four-byte forms, encoded surrogates, and values above U+10FFFF pass, while
-  bare continuation bytes, `C0`, `C1`, `F5`-`FF`, and truncated sequences do
-  not. A gap that fails leaves the answer to the engine on the whole input,
-  since a later placement of the literals may still match. So every operation
-  gives the same answer on malformed input: on `first`, `FF`, `second`
-  `contains` is false and `extract` is null, where Joni matches; Trino's
-  garbage-in, garbage-out contract leaves either answer open. Release 2.1's
-  `contains` did not read the gaps, and so answered true there while the other
-  operations found no match. The compiled `TrinoCompiledPattern` remains
-  authoritative for every other operation, including captures and boundaries.
-  The matcher retained size is deducted from the forward-DFA budget;
-  compilation keeps the ordinary RE2 route when that optional allocation does
-  not fit.
-- A pattern that is not valid UTF-8 throws a `BAD_UTF8` parse error at its
-  first invalid byte, as `JavaRegexp`, `RustRegexp`, and UTF-8 `Re2` patterns
-  do. This deliberately differs from Trino, whose non-strict Joni path accepts
-  such a pattern and compares its malformed bytes byte-for-byte; that reading
-  is unspecified, so Regulator treats the pattern as a syntax error. Inputs are
-  not validated as UTF-8, as in Trino, and malformed input follows the shared
-  engine on every route, as
-  [Trino Specialized Byte Scans](#trino-specialized-byte-scans) records.
-  So a range, property, or complement that includes surrogates, such as
-  `[\x{D7FF}-\x{E000}]` or `\p{Cs}`, compiles as in Joni, and its surrogate
-  members match no valid UTF-8 text. On malformed input such a class may match
-  an encoded surrogate as one character, where Joni reads its three bytes
-  separately and does not match them.
-- Behavior of pinned Joni that depends on how it compiles or searches a
-  pattern, rather than on what the pattern says, is an engine defect and is not
-  copied, whether or not modern Joni or Oniguruma fixed it. The seeded
-  differential test against pinned Joni found most of these, and its grammar
-  leaves out each one:
-  - a braced property in a class read as brace-less after a greedy quantifier
-    or a brace-less `\pL`, through a lexer field that Trino's fork added for
-    brace-less `\pL`
-    ([airlift/joni 807c625](https://github.com/airlift/joni/commit/807c62538b6b3d4b18d3f7b7edcae509cd109fc6)),
-    which Trino did not intend
-  - an internal error for an empty group repeated exactly 2 through 100 times,
-    such as `(?:){2}`
-  - a reluctant `{0}?` that runs its body, and a reluctant counted repeat of an
-    empty capture that ends the loop around it (Oniguruma
-    [2b725c1](https://github.com/kkos/oniguruma/commit/2b725c132854cd2e253321bd1bfc3dbac5647589),
-    [ca64663](https://github.com/kkos/oniguruma/commit/ca64663ca8bb34ca7dc219d18ec6e475cca9dec8))
-  - counted repeats of two or more over a body that can match empty, whose
-    captures and empty-iteration stops depend on the compiled repeat
-  - a stale previous character for `\b` and `\B` after a greedy `.*` or `.+`
-    (Joni
-    [e97e5bf](https://github.com/jruby/joni/commit/e97e5bf0bac9664d93fc13ac6c0d382e84cfab9c))
-  - a class holding a negated class that tests a non-ASCII character by its
-    first byte, after set operations leave the class with no multibyte ranges
-    (Oniguruma
-    [ce189d1](https://github.com/kkos/oniguruma/commit/ce189d190417b783ba0e249eca7cc1875c012861)
-    fixed the matching case)
-  - the missed empty match at the end of a multibyte input, recorded under
-    [Trino Text-Dependent Assertions And Full Case Folding](#trino-text-dependent-assertions-and-full-case-folding)
-  - a search tried only at the start when a dotall `.*` follows only anchors and
-    boundaries, so `(?s)$.*` does not match `ab`
-  - the scripts `Olck`, `Sundanese`, and `Saurashtra`, which share the internal
-    numbers pinned Joni uses for ASCII `\s`, `\d`, and `\w` and so match those
-    instead of their scripts' characters (Joni
-    [416f5f9](https://github.com/jruby/joni/commit/416f5f9bcd8ce9482648702fbe428aa5ae0b51e6))
+`TrinoRegexp` parses Trino's language directly and implements its operations
+on `Slice`. Keep SQL registration, `CHAR` padding, blocks and error translation
+in Trino. Keep Trino's replacement grammar and adjacent empty matches
+separate from RE2 rewrites.
 
-  The [Trino language reference](docs/reference/languages/TRINO_REGEXP.md)
-  gives an example of each.
-- Where Trino's pinned Joni, `io.airlift:joni:2.1.5.3`, and modern Joni
-  disagree, the behavior is judged a bug or intended Trino behavior, as
-  [Language Authorities](#language-authorities) describes. A bug is not copied;
-  the Trino language follows the rule modern Joni and Oniguruma settled on
-  instead, so `[a-zA-Z0-9-_]` matches `-`, which pinned Joni drops. Intended
-  behavior stays even where modern Joni changed it, as with the ASCII `\d`,
-  `\s`, and `\w`. The
-  [Trino language reference](docs/reference/languages/TRINO_REGEXP.md) records
-  each call.
+Validate a template only when a match needs it, so a miss returns the source
+even for an invalid template. A pre-scan determines how many leading captures
+the matcher retains. The bounded match records store only the referenced ones.
+Size the result to the output. Cache one valid template up to 256 bytes per
+pattern for reuse across rows. Stream callback results because their sizes are
+unknown. See [Trino
+operations](docs/reference/languages/TRINO_REGEXP.md#operations).
 
-Trino SQL registration, `CHAR` padding, block construction, and error-code
-translation belong in the Trino repository rather than the Regulator library.
+Trino leaves malformed UTF-8 unspecified. Reject malformed patterns at the
+first invalid byte instead of treating broken sequences as literal bytes.
+Skip input validation, but require every route to agree with the shared
+engine's byte ranges. This includes classes containing surrogates, which
+can match encoded surrogates only on malformed input.
+
+For `contains`, two or more case-sensitive literals separated by unrestricted
+dot-stars can share LIKE's ordered search if it fits the forward DFA budget.
+Check each intervening gap against the engine's dot, which accepts some
+ill-formed sequences. If all literals occur but a gap fails, search the
+whole input with the engine. A later placement could still match. Other
+operations keep their own routes.
+
+The [Trino reference](docs/reference/languages/TRINO_REGEXP.md) gives the
+examples behind these judgments.
+
+- Keep Trino's ASCII shorthands, braced hex, brace-less properties outside
+  classes and strict property spellings despite changes in modern Joni.
+  See [Pinned Unicode Properties](#pinned-unicode-properties) for `Word` and
+  bracket punctuation.
+- Bound expansion with the shared 1,000 repeat limit, including nested
+  products. Unknown letter escapes are literal only for ASCII letters.
+- Follow modern Joni on dashes after ranges, incomplete `\u` escapes and
+  octal overflow. Follow Oniguruma on decimal overflow. A wrapped number
+  must never turn into a reference to an unrelated capture.
+- Reduce directly nested `?`, `*` and `+` before count expansion. Pinned Joni
+  also reduces `(?:x+?)+` to `x+?` and `(?:x+?)*` to `(?:x+?)?`. Omit those
+  reductions, following
+  [Joni](https://github.com/jruby/joni/commit/f7575010f3ca4deff55642f34062a9ea09783091)
+  and
+  [Oniguruma](https://github.com/kkos/oniguruma/commit/7dde69aef839ffa7ab12f5c14133f8c7dd28d237)
+  on [Ruby #17341](https://bugs.ruby-lang.org/issues/17341). Thus `(?:a+?)+`
+  matches all of `aa` where Trino matches each `a`.
+- Use [Java's input-progress rule](#java-regular-subset-frontend) for
+  unbounded nullable loops. Keep capture-sensitive loops supported even
+  though Joni can extend a match by revisiting capture histories that
+  bounded Thompson states discard.
+
+Treat results that depend on lexer state, instruction layout or search
+shortcuts as defects even when modern Joni still exhibits them.
+
+- Parse braced properties independently of stale
+  [lexer flags](https://github.com/airlift/joni/commit/807c62538b6b3d4b18d3f7b7edcae509cd109fc6).
+- Resolve scripts by name despite Joni's
+  [property ID collisions](https://github.com/jruby/joni/commit/416f5f9bcd8ce9482648702fbe428aa5ae0b51e6).
+- Test [nested
+  classes](https://github.com/kkos/oniguruma/commit/ce189d190417b783ba0e249eca7cc1875c012861)
+  on whole characters and evaluate
+  [boundaries](https://github.com/jruby/joni/commit/e97e5bf0bac9664d93fc13ac6c0d382e84cfab9c)
+  after greedy dots against the actual neighbor.
+- Respect counts even on empty groups and nullable bodies. A reluctant
+  [zero count](https://github.com/kkos/oniguruma/commit/2b725c132854cd2e253321bd1bfc3dbac5647589)
+  skips its body and a counted [empty capture](https://github.com/kkos/oniguruma/commit/ca64663ca8bb34ca7dc219d18ec6e475cca9dec8)
+  must not end an enclosing loop by itself.
+- Check later positions even for a dotall `.*` following only assertions.
+  An optional prefix before multiline `^` must also search normally.
 
 #### Trino Regexp Literal Searches
 
-Boolean `contains` of a pattern planned as a contained literal, such as
-`.*lit.*` or `lit.*`, dot-star literal spans, and every literal of the
-ordered-literal matcher, such as `a(?s:.*)b`, search a literal of two or more
-bytes with the LIKE frontend's call-free first-and-last-byte scan and
-out-of-line verification; see [Trino LIKE Frontend](#trino-like-frontend).
-`Slice.indexOf` stopped at every occurrence of the literal's first byte, which
-lost time where that byte is common and lost cells to Joni, and the ordered
-matcher verified candidates inside its scan loop, which C2 did not unroll. The
-contains search is built once at compilation, charged to the forward-DFA
-budget, and shared with dot-star spans; a one-byte contains or dot-star literal,
-a contains search that does not fit, and, as described below, a window shorter
-than 64 bytes keep `Slice.indexOf`. A plain literal pattern such as `lit` keeps
-its exact-literal route and probe-byte scan for boolean find. On the normative
-rows, against the previous routes, dot-star
-contains took 0.459x the time on r9g and 0.413x on r8i, dot-star count 0.527x
-and 0.472x, and ordered contains 0.710x and 0.791x. No win against Joni became a
-loss, and 2 r9g and 11 r8i dot-star contains cells and 12 r8i dot-star count
-cells went from a loss to a win. r8i accepts Russian ordered rows at 1.12x, 4 to
-5 ns per row more, and `russian/dotstar-low-selective` (`-то`) contains at
-1.34x, 22.4 to 30.1 ns per row, still over twice as fast as Joni.
-`english/dotstar-low-none` (`waffles`) is slower on both platforms: contains
-1.35x on r9g (8.8 to 11.9 ns per row), count 1.45x on r9g (8.0 to 11.6 ns) and
-1.48x on r8i (10.1 to 14.9 ns), still 1.9x to 3.4x as fast as Joni; why is not
-established. Pooled over dot-star contains, dot-star count, and ordered
-contains, the previous routes' forks had a 90th-percentile spread of 42% to 51%
-against 8% to 10% for the pair scan, landing in a fast mode or one about 1.5x
-slower, so their per-cell noise is wide; the cause is not established. The r8i
-`english/ordered-none` (`Yeah`, `there`) loss in a confirmation measurement,
-1.17x, came from that fast mode: in the initial comparison the pair scan matched
-the previous route's slower mode, 22.7 against 22.9 ns per row. The ordered
-contains results predate the gap check that the [Trino Compatibility
-Adapter](#trino-compatibility-adapter) describes, which also reads the bytes
-between found literals.
+Use [LIKE's first-and-last-byte scan](#trino-like-frontend) for ordered
+literals and, in all four regex languages, for contained literals and
+dot-star spans. A frequent first byte makes `Slice.indexOf` stop too often.
+Contained literals and dot-star spans share a search charged to the
+forward DFA budget. Both keep `Slice.indexOf` for one-byte literals, searches
+that do not fit the budget and windows below 64 bytes. Ordered searches probe
+both ends even in short windows and use a word scan for one byte.
 
-Candidates are verified in 8-byte words for literals of 8 or more bytes, in two
-4-byte reads for literals of 4 to 7 bytes, and a byte at a time below 4 bytes.
-Against verifying a byte at a time, everyday Trino dot-star rows took 0.83x the
-time on r9g and 0.82x on r8i, recovering about 81% and 64% of the short-row
-slowdown against release 1.0 that the pair scan opened; `.*coolfunctionname.*`
-contains went from 18.2 to 13.8 ns per row on r9g. The nginx IP-literal row
-(`173.203.157.20`) is accepted at 1.08x to 1.13x on both platforms, 3 to 4 ns
-per row: 94% of its candidates differ at the second byte, where a word compare
-costs more than a byte compare. r8i also accepts gharchive `"PullRequestEvent"`
-at up to 1.07x and LIKE `WILDCARD_CHAIN` at 1.07x. An early exit after the
-second byte removed the r9g loss but cost 1.33x on r8i gharchive, so it was not
-taken.
+Widening a hit to its [dot-star span](docs/reference/OPTIMIZATION_CATALOG.md#dot-star-literal-span)
+follows GNU grep's line search. Searching for each literal after the previous
+one follows [Trino's `FjsMatcher`](docs/reference/OPTIMIZATION_CATALOG.md#ordered-literals).
 
-The measurements above cover only Trino rows. Under the one engine path of
-release 2.1, every language's boolean `contains` of a contained literal of two
-or more bytes, and its dot-star spans, use the same search, but only on a window
-of at least 64 bytes; a shorter window takes `Slice.indexOf`, in Trino as well,
-whose short windows release 2.0 searched. A preliminary dispatch A/B on
-synthetic rows measured short RE2, Java, and Rust `find` with the search at
-0.69x to 0.71x the time on r9g and 0.62x to 0.71x on r8i, with `matches` and
-`lookingAt` flat. The 2.1 full run, which searched every window, found real
-short rows slower: RE2 and Rust `.*coolfunctionname.*` contains, on rows of 8 to
-46 bytes, took 1.23x to 1.24x the time of `Slice.indexOf` on r9g and 1.43x to
-1.49x on r8i, about 3 to 5 ns per row. `.*Googlebot.*` over Apache log lines of
-about 100 to 300 bytes took 0.68x to 0.69x on r9g and 0.76x to 0.78x on r8i, and
-other everyday rows were flat. Removing the search for those languages, as
-planned, would have given back the log-line win. An AWS same-host sweep of the
-window on r9g and r8i, on real Apache log lines cut to 16 to 256 bytes for
-`.*Googlebot.*` and `.*coolfunctionname.*` in all four languages, put the
-crossover between 48 and 64 bytes: at 48 bytes and below `Slice.indexOf` took
-0.70x to 0.95x the search's time on r8i and 0.84x to 1.01x on r9g; at 64 bytes
-it tied on r8i, at 0.995x to 1.04x, and took 1.11x to 1.16x on r9g; from 96
-bytes up the search won by up to 2.9x. Trino's short rows behaved as the others'
-did, so one cutoff of 64 bytes serves every language instead of a removal for
-some.
+Short rows favor the cheaper startup. Using the pair scan on every window
+slowed RE2 and Rust `.*coolfunctionname.*` contains on r9g and r8i. Removing it
+for those languages would lose the `.*Googlebot.*` gain on Apache logs on both
+hosts. Exact literals keep their own route. Short exact spans normally use
+`Slice.indexOf` unless a later probe byte selects the prefix scan.
 
-Exact-literal spans on short rows, which count, position, and extract a plain
-literal, keep their first-byte search. Alternatives rejected:
+- Pair scans for short exact spans lost on short r8i Russian rows including
+  position, r9g log count and r9g tiny rows including `extractAll`.
+- An r8i-only switch kept the unexplained Russian losses for little gain.
 
-- The pair scan for short-row exact-literal spans won only 3% to 4% on r9g and
-  8% to 12% on r8i, and lost 1.53x to 1.78x on short r8i Russian rows (14.0 to
-  24.9 ns for position), 1.31x on an r9g log-row count (39.7 to 52.0 ns), and
-  up to 1.54x on r9g tiny rows (20.9 to 32.2 ns for `extractAll`).
-- The same change on r8i alone adds a platform branch for that marginal gain
-  and keeps its unexplained Russian losses.
+An AWS same-host sweep of the window on r9g and r8i, on real Apache log lines
+cut to 16 to 256 bytes for `.*Googlebot.*` and `.*coolfunctionname.*` in all
+four languages, put the crossover between 48 and 64 bytes: at 48 bytes and
+below `Slice.indexOf` took 0.70x to 0.95x the search's time on r8i and 0.84x
+to 1.01x on r9g; at 64 bytes it tied on r8i, at 0.995x to 1.04x, and took
+1.11x to 1.16x on r9g; from 96 bytes up the search won by up to 2.9x.
 
-Why the pair scan loses on short Russian rows on r8i is not established; the
-inference is that Cyrillic literals begin and end with bytes that fill the
-text, so the pair scan rejects little that a first-byte scan would not.
+The pair scan lost these cases against first-byte substring search or,
+for ordered literals, in-loop verification. The ordered comparisons
+exclude the regexp gap check.
+
+- r8i lost on Russian ordered rows and `russian/dotstar-low-selective`
+  (`-то`) contains. `english/ordered-none` (`Yeah`, `there`) lost against
+  the faster of two observed modes on r8i.
+- `english/dotstar-low-none` (`waffles`) lost on r9g contains and on r9g
+  and r8i count. The cause is unresolved.
+
+Verify candidates by 8-byte words, two 4-byte reads at lengths 4–7, and
+individual bytes below that. Compared with byte verification, the nginx
+IP literal `173.203.157.20` lost on r9g and r8i because most candidates fail
+at byte two. r8i also lost on GH Archive `"PullRequestEvent"` and LIKE
+`WILDCARD_CHAIN`.
+
+- A second-byte early exit helped r9g but slowed r8i GH Archive.
 
 ### Trino Text-Dependent Assertions And Full Case Folding
 
-`TrinoRegexp` implements Joni's final-LF `$`, multiline `^`, Unicode `\b` and
-`\B`, and multi-code-point case folding. These are frontend semantics and do
-not change the RE2 language accepted by `Re2.compile`. Joni's multiline `^`
-matches at the start of empty input and after an internal LF, but not at the
-position after a terminal LF.
+Trino's multiline `^` matches at input start, even on empty input, and after
+internal LF only. Use the DFA's two spare empty-width bits for forward and
+reverse Trino line flags and distinguish terminal LF in the start cache.
+Resolve the pending boundary when building a transition so warm searches pay
+no language test. Count a lone multiline
+`^` as one plus the internal LFs. Multiline `$` uses the ordinary LF rule.
+[OnePass](#text-dependent-assertions-in-onepass) can evaluate multiline `$`,
+final-LF `$` and word boundaries, but lacks the special multiline caret. Like
+the DFA, it uses Joni's boundary set, including six Latin-1 numbers beyond
+`Word`.
+The DFA shares [Rust's decoding strategy](#rust-frontend). For eligible
+patterns that cannot match empty, a DFA count avoids allocating a matcher.
+If that count gives up, the matcher skips the forward DFA.
 
-Final-line, multiline begin-line, and Unicode-boundary assertions require
-surrounding input context that is not represented by the ordinary RE2
-empty-width flags. The semantic program retains these assertions.
+Keep final-LF `$` in the forward program. Boolean terminal-literal plans can
+compare at the end and just before a final LF. For more general expressions,
+use RE2's reverse search for an end-anchored match. This also serves Java's
+`UNIX_LINES` final-LF assertions.
 
-Trino multiline begin-line uses the two spare DFA empty-width bits. A forward
-state after LF keeps the ordinary begin-line bit pending; transition
-construction supplies the Trino bit only when the next symbol is not
-end-of-text. The reversed program supplies the corresponding end-line bit when
-it crosses an internal LF or reaches the original input beginning, while
-suppressing it before a terminal LF. Start-state caches distinguish internal LF
-boundaries from a terminal LF, including nonzero Slice offsets. Unicode `\b`
-and `\B` run on the DFA as Rust's Unicode word assertions do (see
-[Rust Frontend](#rust-frontend)): between ASCII bytes and text edges each is
-its ASCII form, because Joni's word characters there are `[0-9A-Za-z_]` and its
-six extra Latin-1 numbers are outside ASCII. Next to any other byte the DFA
-decides them with Joni's rule, as it does Rust's. Other text-dependent assertions,
-except Rust's and the Java word boundaries, remain ineligible for DFA
-execution. OnePass evaluates the final-line `$` (see
-[Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)),
-while multiline `^` and `$` keep a program off OnePass.
+- Apply [Hyperscan's lowering](docs/reference/OPTIMIZATION_CATALOG.md#reverse-only-search-for-a-final-line-end)
+  of the terminal assertion to `\n?\z` only in the reverse expression.
+  Every alternative must end that way with no such assertion elsewhere,
+  no other unsupported DFA assertion and no [Java counted
+  repetition](#java-regular-subset-frontend) whose match depends on the
+  reading direction.
+- For an unanchored window ending at its context end, search backwards
+  from there. The optional LF preserves possible starts. A start anchor
+  or stripped prefix requires the window start. Otherwise a boolean search
+  can stop at the first start it finds.
+- The longest reverse match finds the leftmost start. Infer group zero's
+  end only if the pattern cannot consume LF. Otherwise, or for captures,
+  run the original program anchored there, since the lowered span can
+  include an extra LF.
+- Other windows and anchored calls keep the original program. So do
+  searches where the lazy reverse program exceeds budget or its DFA fails.
+  Defer the [long-window literal check](#required-literal-absence-on-long-windows)
+  until reverse failure on eligible windows.
 
-Non-nullable counts containing only the Trino line assertions use the same DFA
-route and do not allocate a matcher. The exact multiline begin-line expression
-uses a count-only plan that returns one for the input start plus the number of
-LF bytes before the final byte. Other operations retain the semantic program,
-and other nullable expressions retain ordinary matcher iteration.
+This costs another simplification and can replace one BitState capture pass
+with two searches. On Graviton and Xeon, Trino host replacement without its
+scan plan slowed down because the reverse DFA reads the URL backwards before
+the anchored capture pass. Keeping only the original forward program also cost
+time on Trino host-and-port extraction on Graviton, where results were
+bimodal. The same choice sped up Trino rust-src-tools searches.
 
-Boolean `find` and `lookingAt` of exact terminal-literal shapes such as
-`literal$` and `\Aliteral$` compare the literal at the absolute end or
-immediately before one final LF. Other expressions with a terminal final-line
-`$` run on the semantic program, ahead of which a reverse-only search may
-answer or narrow the call. A second forward program that lowered the terminal
-assertion to `\n?\z` for boolean and group-zero calls was removed: scan
-plans, word-run, tagged-alternation, whole-input-capture, and ordered-literal
-routes had yielded to it, and without it most rows it served ran faster,
-Trino's rust-src-tools rows in about a fifth of their time, with one loss, a
-bimodal Trino host-and-port extraction on Graviton, 1.23 times as long on two
-of three forks. Its removal also took away the reverse program those patterns
-had: with no reverse DFA, an unanchored search for `\w$` or
-`[XYZ]ABCDEFGHIJKLMNOPQRSTUVWXYZ$` ran BitState or the Pike NFA over the whole
-window, so the 2.2 candidate before this change ran rebar's medium rsc rows on
-32 KiB and 1 MiB 60 to 92 times as long as Joni and `\w$` on 1 MiB 20 to 27
-times as long, while Java's `(?d)^.*$`, one find per line, ran on OnePass at
-4.3 to 5.2 times its 2.1 time. No warm DFA search loop contains a
-frontend-specific branch; the Trino check runs only while an uncached
-transition is constructed.
+- Omitting the reverse DFA slowed Trino's rebar `\w$` (1 MiB) and medium rsc
+  (32 KiB and 1 MiB) misses and Java's per-line `(?d)^.*$` searches on Graviton
+  and Xeon.
+- A second lowered forward program displaced faster routes on Trino
+  rust-src-tools.
 
-So only the reverse program is lowered. Where the program's only assertions
-the DFA cannot run are final-line ends, and one is the last element of every
-alternative, through captures and concatenations, with none anywhere else, the
-reverse program compiles lazily from the suffix with those ends lowered to
-`\n?\z`, in the reverse share like every reverse program; such a pattern's
-reverse program lowers its final-line end. An unanchored ordinary-engine search
-whose window ends its context first runs that program's longest-match DFA back
-from the window end, as RE2 runs an end-anchored program's reverse DFA alone. A
-semantic match ends at the context end or one byte before a final LF, exactly
-where a lowered match's `\n?` begins, so the leftmost start of a lowered match
-ending at the window end is the semantic leftmost match's start. The search
-rejects a window without a match, often within a few bytes, or finds that start,
-which a start anchor or a stripped required prefix requires to be the window
-start. A boolean call needs no more; one without a start anchor or required
-prefix stops its search at the first match start it reaches, as RE2's
-earliest-match search does. For a pattern that cannot consume LF, group zero
-ends at the window end, or at a final LF when the match starts before it, since
-the match cannot hold that LF; a pattern that can match empty qualifies, because
-a match that starts at the window end is empty there. Other group-zero calls and
-captures run the submatch engines anchored at the found start. A window that
-ends before its context end, an anchored call, a reverse program that did not
-fit, and a reverse DFA that fails all continue on the semantic program as
-before. The routes that answer ahead of the ordinary engine keep their place.
-When the final-line reverse search is available and the window ends its context,
-the [long-window required literal
-check](#required-literal-absence-on-long-windows) is deferred until the reverse
-search fails; every other window is checked as before. The cost is a second
-simplification of the lowered suffix at compile time, and captures that now run
-the reverse DFA and an anchored submatch rather than one direct BitState pass.
-With engine-call counters in place of timing, each `\w$` and rsc row went from
-up to 1,048,578 NFA steps or 65,534 literal-scan units to one reverse DFA search
-of two to four DFA reads on a no-match input, and the per-line finds of
-`(?d)^.*$` went from OnePass to the reverse DFA.
+Keep the shared boolean OnePass loop separate so avoiding capture scratch
+arrays does not depend on HotSpot eliminating allocations at mixed call sites.
 
-Boolean OnePass execution uses a dedicated primitive loop without capture
-scratch arrays. Keeping it separate prevents mixed capture and non-capture call
-profiles from making allocation depend on HotSpot scalar replacement. Capture
-execution retains its existing loop and finalization behavior; this is a shared
-engine specialization rather than a Trino-specific branch.
+[Trino's regexp documentation](https://github.com/trinodb/trino/blob/c7503d170344c4e266f03fdb39e53c82aa7e3594/docs/src/main/sphinx/functions/regexp.md)
+leaves case folding unspecified. Follow [Oniguruma's rules](https://github.com/kkos/oniguruma/blob/4ef89209a239c1aea328cf13c05a2807e5c146d1/doc/RE)
+with [pinned full folding](#pinned-unicode-case-folding). Joni's Unicode 4.1
+tables differ in both directions. Both `ẞ` and U+1DF95 fold to `ss` only in
+Regulator. Regulator pairs `Ɂ` with `ɂ`, while Joni pairs it with `ʔ`. SQL
+`upper` and `lower` do not define regex folding. Match the original bytes
+without a Java string conversion.
 
-Full case folding is Unicode 18.0 full case folding from the pinned database,
-as described in Pinned Unicode Case Folding. Trino's pinned
-`io.airlift:joni:2.1.5.3` dependency instead carries fixed jcodings fold tables
-built from Unicode 4.1 data.
+Fold a literal run as one sequence. Escapes, quotes and other syntax that
+preserves adjacency must not change a match. A change of `i` ends the run.
+Preserve run boundaries through simplification wherever a fold could cross
+them. For multi-character folds, share suffixes in the forward graph and
+prefixes in the reverse graph to keep size linear in the folded length.
+Simple folds keep the ordinary compiler.
 
-Unicode full case folding keeps dotted capital `İ` and dotless small `ı` apart
-from `I` and `i` outside its Turkic mappings, and so does Joni: `İ` folds only
-to `i` followed by a combining dot above, and `ı` has no fold. An exhaustive
-test checks the Trino rule against the JDK's full case folding comparison, for
-every character the JDK assigns, on Java 26 and newer.
+Follow Joni's class order. Finish set operations, fold once, then complement
+a negated outer class. Positive classes can also match whole-character
+spellings of a member's fold, confined to that class. Negated classes consume
+one character. Bare class and property escapes stay unfolded.
 
-Keep the Unicode 18.0 mappings rather than reproducing omissions in Joni's
-Unicode 4.1 data. Mappings added or changed since then differ in both
-directions: capital `ẞ`, added in
-[Unicode 5.1's case-folding data](https://www.unicode.org/Public/5.1.0/ucd/CaseFolding.txt),
-folds to `ss` in Regulator but not in Joni, as does U+1DF95 from Unicode 18.0,
-and capital glottal stop `Ɂ`, which Unicode 5.0 paired with the new small `ɂ`,
-still folds with `ʔ` in Joni. Review changed expectations when moving the
-database to a new Unicode version; do not remove newly supported folds merely
-to retain Joni's old table contents.
+Do not reproduce pinned Joni's tokenization effects that split escapes, quotes
+or mixed-width text, limit expansion by position, merge repeated runs,
+mishandle Greek iota subscripts or consume part of a fold. See
+[Trino folding rules](docs/reference/languages/TRINO_REGEXP.md#unicode-data-and-case-folding)
+for the run boundaries and
+[matching differences from Joni](docs/reference/languages/TRINO_REGEXP.md#other-matching-differences-from-joni)
+for the tokenization examples.
 
-Literals that require full folding compile to a shared-suffix graph whose size
-is linear in the folded literal length, and the reverse program that finds
-match starts mirrors it. Patterns that need only simple folding retain the
-ordinary compiler.
-
-Case-insensitive character classes fold in Joni's order. A bracket class's
-members, nested classes, and set operations are evaluated without folding, and
-the finished class is folded once; a negated class is folded before its
-complement. Class and property escapes outside brackets are not folded. So
-`(?i)\p{Lu}` does not match `a`, while `(?i)[\p{Lu}]` does, and
-`(?i)[a-z&&[B]]` matches neither `b` nor `B`.
-
-A positive case-insensitive class also matches every whole-character spelling
-of a member's multi-character fold, as Joni's class string alternatives do:
-`(?i)[ﬃ]` matches `ffi`, `ﬀi`, and `fﬁ`. The spelling is matched inside the
-class and never merges with adjacent pattern literals, so `(?i)[ß]s` does not
-match `sß`. A negated class consumes one character. Each spelling is built
-from plain classes rather than a full-fold literal.
-
-A run of literal characters written next to each other under the same
-case-insensitivity folds as one sequence: its Unicode 18.0 full case folding
-is compared with the text's. Escapes, `\Q...\E` quotes, extended-mode
-whitespace and comments, comment groups, an exact repeat of one, such as
-`{1}`, `{1,1}`, or `{1}?`, and flag changes other than `i` do not end a run, so
-`(?i:\x66f)` and `(?i:f(?s)f)` match `ﬀ`, and `(?i:sß)` matches `ßs`. Nor does
-a noncapturing group without a quantifier; its contents act as if written in
-its place, so `(?i:s(?:s))` matches `ß` and `(?i)(?:[a]s)s` matches `aß`.
-Captures, alternation, every other quantifier, assertions, and classes end a
-run, even when they match only the empty string or cannot match at all, so
-`(?i)ff{0}f` does not match `ﬀ`. Any change of `i` also ends a run, so
-`(?i)s(?-i)(?i)s` does not match `ß`. Simplification respects the runs the
-parser builds: repetition expansion, coalescing, alternation factoring, and the
-removal of empty or impossible nodes never split a run, and join two runs only
-when no fold can cross their boundary.
-
-Trino's
-[regexp documentation](https://github.com/trinodb/trino/blob/c7503d170344c4e266f03fdb39e53c82aa7e3594/docs/src/main/sphinx/functions/regexp.md)
-does not describe case folding, so for it Regulator reads
-[Oniguruma's `doc/RE`](https://github.com/kkos/oniguruma/blob/4ef89209a239c1aea328cf13c05a2807e5c146d1/doc/RE),
-whose rules Joni implements, together with what a user can predict from the
-pattern. The run rule meets that test. The results below depend instead on how
-pinned Joni tokenizes the pattern, so Regulator treats them as bugs of the fork
-rather than Trino's intent, the judgment Language Authorities reserves for
-Trino. Regulator does not follow these results of pinned Joni's tokenization:
-
-- separate string nodes for escapes and quotes
-- a limit on case-fold expansion: `(?i:sß)` rejects `ßs`, but `(?i)xyzsß`
-  accepts `xyzßs`
-- the rewrite of an exact repeat such as `(?i)ß{2}`, which then matches `sßs`
-- the split of strings of mixed UTF-8 width: `(?i)aaİ` does not match its own
-  text
-- the Greek letters with iota subscript, whose full fold is two or three
-  characters: the 54 with a case partner, U+1F80–1FAF, U+1FB3, U+1FBC, U+1FC3,
-  U+1FCC, U+1FF3, and U+1FFC, and the nine without one, U+1FB2, U+1FB4, U+1FB7,
-  U+1FC2, U+1FC4, U+1FC7, U+1FF2, U+1FF4, and U+1FF7; for U+1F80–1FAF, U+1FB2,
-  U+1FC2, and U+1FF2, pinned Joni's case-insensitive pattern matches only the
-  letter's full fold, so pinned `(?i)ᾀ` matches `ἀι` but neither `ᾀ` nor `ᾈ`,
-  and pinned Joni and modern Joni 2.2.9 both miss each of the 63 when a class
-  follows it, so in either Joni `(?i)ᾳ[0-9]` does not match `ᾳ5`
-
-These differences are separate from the Unicode-table difference above.
-
-Trino's Joni regex functions pass the original Slice bytes to Joni; they do
-not apply SQL `upper`/`lower`. Those functions use Slice case conversion and
-are not regex-folding oracles. No input or pattern is converted through Java
-String to implement matching.
-
-Trino inputs are not validated as UTF-8. Trino patterns must be valid UTF-8;
-unlike Trino's non-strict Joni path, which compares malformed literal pattern
-bytes byte-for-byte, Regulator rejects such a pattern. Neither rule exposes a
-separate Latin-1 fallback language.
-
-Pinned Joni also misses the empty match of a nullable expression before `$` or
-`\z` at the end of an input when the expression's maximum length is at least
-one byte and shorter than the input's last UTF-8 character, so `q?$` does not
-match `Ω`, while Java `Pattern` finds it; plain `$` is unaffected, and modern
-Joni 2.1.31 keeps the defect. Its search optimizer moves the first search
-position to the expression's maximum length in bytes before the end, rounds a
-position inside that character up to the end, and then tries no position at
-all. This is treated as a Joni search-optimizer defect rather than a Trino
-language rule; Oniguruma
-[b77e5f3](https://github.com/kkos/oniguruma/commit/b77e5f34d3640ae46cc63b71f08aafe5362c7092)
-fixed it ([Ruby #8210](https://bugs.ruby-lang.org/issues/8210)).
-`TrinoRegexp` follows the Java semantics and has a direct regression test for
-this case. The final benchmark matrix must cover direct, reverse-only, short
-OnePass, allocation, and ordinary-route final-line cases.
+A nullable expression before `$` or `\z` must still try the end of input.
+Pinned Joni can round its search start past the last candidate inside a
+multibyte character. Follow [Oniguruma's fix](https://github.com/kkos/oniguruma/commit/b77e5f34d3640ae46cc63b71f08aafe5362c7092)
+for [Ruby #8210](https://bugs.ruby-lang.org/issues/8210).
 
 ### Trino LIKE Frontend
 
-`TrinoLikePattern` is a separate language frontend rather than an RE2 dialect.
-It compiles Slice pattern bytes and matches complete Slice inputs. On valid
-UTF-8 input, `%`, `_`, and escape semantics follow Trino's SQL execution path,
-using Trino `LikeMatcher` with optimization disabled as the semantic authority.
-Malformed input and supplementary literals deliberately differ, as described
-below.
+Parse SQL LIKE directly and match the entire input. Translating to regex
+would introduce a second escape grammar and different malformed-input
+rules. Reject malformed pattern bytes at the first invalid offset because
+Trino's replacement decoding gives them no specified meaning. Allow any
+Unicode scalar as the escape, including supplementary characters beyond
+Trino SQL's single UTF-16 unit. See the
+[LIKE reference](docs/reference/languages/TRINO_LIKE.md).
 
-A pattern that is not valid UTF-8 throws `TrinoLikePatternSyntaxException` at
-its first invalid byte, as `TrinoRegexp`, `JavaRegexp`, `RustRegexp`, and UTF-8
-`Re2` patterns do. This deliberately differs from Trino, which decodes such a
-pattern with the JVM's replacement behavior; a malformed pattern has no
-specified meaning, so it is a syntax error. Syntax-error byte offsets are
-relative to the pattern Slice.
+Normalize wildcard runs. Use direct comparisons for exact, prefix and suffix
+patterns. For `_`, use a literal-gap plan where possible and a dedicated
+wildcard automaton otherwise. General wildcard matching shares one growable
+workspace per thread across immutable patterns. First use and growth can
+allocate.
 
-Wildcard runs are normalized during parsing. Exact, prefix, and suffix forms
-use direct byte operations. Ordered literals use the shared
-`OrderedLiteralMatcher`, which finds each literal of two or more bytes in turn
-with the contains search below, whose KMP fallback preserves linear progress
-once failed candidates compare more bytes than the search has covered, plus a
-small budget, and a one-byte literal with a word scan for that byte. Patterns
-containing `_` use a dedicated LIKE wildcard automaton. This frontend does not
-translate LIKE into a regex string and does not fall back to the RE2 engine.
+Testing literal patterns directly follows Rust, .NET and Trino. For contains
+searches of two or more bytes, use [Muła's word
+scan](docs/reference/OPTIMIZATION_CATALOG.md#call-free-pair-word-scan) on the
+first and last bytes, as in RE2's front-and-back prefix scan. Combine it with
+Mycroft's zero-byte test and memchr's overlapping final load. Verify
+candidates outside the loop so C2 can unroll it. Switch to Knuth–Morris–Pratt
+when failed comparisons exceed the bytes covered plus a fixed allowance,
+bounding work on long partial matches. Interpreted one-byte contains uses
+`Slice.indexOf`.
 
-Contains of a literal of two or more bytes scans for the literal's first and
-last bytes together, in a call-free word loop that stops at the first possible
-candidate, then verifies candidates out of line with the shared kernel's KMP
-handoff, counted from where the search started; a one-byte literal uses
-`Slice.indexOf`. The pair scan beats a first-byte scan when the literal's
-first byte is common and costs a little when it is rare. On aarch64 C2 cannot
-encode the SWAR constant `-0x0101010101010101` as an immediate and rebuilt it
-every word, so both loops read the positive `0x0101010101010101` from a field,
-which C2 keeps in a register. On the normative rows gate it took 0.40x the
-time of `Slice.indexOf` on r8i and 0.43x on r9g, and beat Trino's LIKE in 51
-and 48 of 55 grid cells, against 16 and 18 for `Slice.indexOf`, with no major
-regression; r8i accepts English `low-selective`, 17.82 to 21.49 ns per row
-(1.21x).
+AArch64 C2 cannot encode the negated SWAR constant as an immediate and can
+rebuild it on every word. Read the positive constant from a field so C2 can
+keep it in a register.
+[`klauspost/compress` and the Go compiler report](docs/reference/OPTIMIZATION_CATALOG.md#swar-constants-held-in-registers)
+describe the same problem on ARM.
 
-r8i also accepts two edge losses on 32 KiB synthetic inputs filled with one
-byte, both still over 5x faster than Trino's LIKE, as exceptions to the gate's
-edge rule. On `CONTAINS_ABSENT`, 1.12x, the input is all `x`, so the literal's
-first byte never appears and the pair scan does more work per word than a
-first-byte scan. The rest of the 1.31x on `CONTAINS_LATE` appeared with the
-verification loop reading the SWAR constant from a field, and only when the
-scan reaches a candidate; its mechanism is not established. Alternatives
-measured:
+The pair scan beat `Slice.indexOf` on the normative rows overall on r9g and
+r8i. It saves work when the first byte is common but does extra work when it
+is rare. Against `Slice.indexOf`, r8i lost on English `low-selective` and two
+32 KiB edge controls, `CONTAINS_ABSENT` and `CONTAINS_LATE`. Both edge losses
+are accepted exceptions. The extra late-hit cost remains unexplained.
 
-- `Slice.indexOf` stops at every occurrence of the literal's first byte, so it
-  lost to Trino's LIKE when that byte was common.
-- Checking candidates inside the word loop kept C2 from keeping that loop
-  innermost or unrolling it; on x86-64 it took 1.97x the time of
-  `Slice.indexOf` on long GH Archive rows whose first byte is rare.
-- An adaptive scan, by first byte until failed candidates grow dense and then
-  by both ends, lost Chinese short rows on r9g by up to 1.47x and won less
-  overall, 0.61x on r8i and 0.56x on r9g.
+- `Slice.indexOf` alone lost to Trino LIKE on common first bytes.
+- In-loop checks blocked unrolling and lost on long x86-64 GH Archive rows.
+- Switching from one probe to two on dense hits lost on short r9g Chinese rows.
 
-Interpreted ordered literals, and the first literal of a literal-gap plan, use
-the same split search, as do the Trino regexp routes in [Trino regexp literal
-searches](#trino-regexp-literal-searches). On the normative ordered rows,
-interpreted ordered LIKE took 0.767x the time of verifying in line on r9g and
-0.776x on r8i, and turned no win against Trino's LIKE into a loss; one r8i
-Chinese cell went from a loss to a win. The gap-matcher cells time
-`BenchmarkLiteralGapMatcher.sharedMatcher` and `.likePublic` on the same ten
-scenarios each: sparse input with no match or one late match, a late match after
-a failed candidate, input dense with the first literal for a long and a short
-gap, and a late three-literal chain. The gap matcher took 0.77x to 0.99x the
-time on 15 of the 20 gap-matcher cells on r9g, and 0.74x to 0.90x on the r8i
-sparse-absent and retry cells. These costs are accepted:
+Share the split scan across ordered literals, the first literal of a gap
+plan and [regexp searches](#trino-regexp-literal-searches). Ordered
+one-byte literals use a word scan. LIKE's `%` can ignore intervening bytes.
+Only regexp `contains` has to check those gaps.
 
-- TPC-H Q13, 1.23x on r9g (498 to 611 ns per row, against Trino's 994) and
-  1.15x on r8i (641 to 735 ns, against 951). Its short comments have frequent
-  candidates, where splitting verification costs.
-- r8i Russian ordered rows, 1.13x, 4 to 5 ns per row more, still faster than
-  Trino's LIKE.
-- Edge controls with separated fork ranges: `MIXED_LATE` 1.08x on r8i (2,780.0
-  to 3,000.1 ns) and `ORDERED_LATE` 1.05x on r9g (2,790.6 to 2,923.4 ns), both
-  still faster than Trino's LIKE.
-- Nine r8i 32 KiB gap-matcher cells, which have no Trino comparison: three
-  dense cells, 1.05x to 1.09x, and six late cells over `x` filler with one
-  injected match, 1.03x to 1.09x. The late cells have the shape of
-  `CONTAINS_ABSENT` above: the first literal's first byte is absent from the
-  `x` filler, so the pair scan does more work per word than a first-byte scan.
+Compared with in-loop verification, the split cost time on frequent
+candidates, including TPC-H Q13 on r9g and r8i for interpreted and
+[generated LIKE](#generated-trino-like-kernels). Generated searches also
+lost on r8i Russian `mid-selective` and r9g `WILDCARD_CHAIN` and Apache
+`high-none`. Interpreted searches lost on r8i Russian ordered rows and
+`MIXED_LATE`, and r9g `ORDERED_LATE`.
+On r8i, `BenchmarkLiteralGapMatcher` lost three dense and six late 32 KiB
+cases with no Trino comparison. The late cases have no first-byte hits in
+the filler, like `CONTAINS_ABSENT`.
 
-Splitting only an ordered search's first literal cost less on Q13, 1.19x and
-1.13x, but won less on every ordered geomean, 0.789x on r9g and 0.805x on r8i
-for LIKE and 0.729x and 0.813x for regexp, and was rejected. Generated LIKE
-emits the same split search for contained and ordered literals and accepts
-1.06x to 1.07x on Q13; see [generated Trino LIKE
-kernels](#generated-trino-like-kernels).
-
-The LIKE and Trino-regexp parsers remain separate language frontends, but they
-share the ordered-literal matcher's literal search. LIKE's `%` reads nothing
-between the literals; Trino regexp uses the matcher only for boolean
-`contains`, and checks each gap between two found literals against the
-characters the engine's `.` accepts, leaving a gap that fails to the engine, as
-the [Trino Compatibility Adapter](#trino-compatibility-adapter) describes.
-Count, position, extraction, replacement, split, and unsupported shapes retain
-the complete RE2 execution route.
-
-There is deliberately no literal-count cutoff between ordered scanning and the
-DFA. The evidence comes from the earlier cutoff study, measured before ordered
-searches verified candidates out of line. On both target architectures,
-candidate distribution—not counts of 2, 8, or 32—determined the winner. A C8i
-32-literal dense-at-start match was the one protected loss: 335.7 ns with
-ordered scanning versus 225.7 ns with the DFA. The same ordered route improved
-the other 23 C8i protected rows, every C9g protected row, and large sparse or
-late-miss rows by up to tens of times. A runtime near-cursor counterfactual
-reduced the dense loss by 51 ns, but expanded C2 main code by 61% on C8i and 46%
-on C9g and caused stable 6-16% protected regressions. That hybrid is rejected;
-the study's 110 ns absolute dense cost is retained rather than discarding the
-general wins or adding an input-distribution heuristic.
-
-Compiled patterns are immutable and thread-safe. General wildcard matching uses
-one growable workspace per thread shared across all compiled LIKE patterns, so
-the first qualifying match on a thread may allocate while warmed repeated
-matching does not. There are no capture, boundary-result, rewrite, or partial
-input operations in the LIKE API.
-
-The final benchmark campaign must compare every route with Trino's semantic and
-optimized LIKE implementations. Exact, prefix, and suffix operations are
-expected to be dominated by fixed call overhead, so report absolute time as
-well as ratios for those tiny operations.
+- Splitting only the first ordered literal helped Q13 but gave up gains
+  across ordered LIKE and regexp searches.
+- A literal-count cutoff misses the effect of candidate distribution. The
+  ordered scan with in-loop verification lost to the DFA on a C8i
+  dense-at-start 32-literal match. Sparse and late misses favored scanning.
+- Switching to the DFA at run time for hits near the cursor grew C2 code on
+  C8i and C9g and slowed other cases.
 
 #### Malformed LIKE Input
 
-Every LIKE plan matches as if each invalid UTF-8 sequence in the input had been
-replaced by U+FFFD, one replacement per maximal invalid subpart (Unicode
-chapter 3, as in the WHATWG Encoding Standard). Such a subpart is one
-character: `_` consumes it, `%` spans it, and it never equals a literal. The
-JVM's decoder is not the definition; it replaces an encoded surrogate such as
-`ED A0 80` with one U+FFFD rather than three.
+Count each maximal invalid UTF-8 subpart as one character for `_` and `%`,
+following Unicode chapter 3 and the WHATWG Encoding Standard. It matches
+no literal, even U+FFFD. Trino's wildcard matcher can swallow ASCII or fail
+inside `%` where its byte scans succeed. JVM replacement decoding also
+groups encoded surrogates differently. One width rule keeps every plan
+and wildcard normalization consistent.
 
-One decoding serves every plan. Pattern literals are valid UTF-8 after parsing,
-and under this decoding every ASCII byte and every lead byte starts a new
-character, so a raw byte occurrence of a literal always starts and ends on
-character boundaries. Exact, prefix, suffix, contains, ordered-literal, and
-short-literal plans therefore keep comparing raw bytes without decoding, while
-the literal-gap and wildcard matchers step over characters with the same
-shared width rule. Because `%` and `_` count the same characters everywhere,
-normalizing `%_` and `_%` stays sound.
-
-On valid UTF-8 this equals Trino's SQL LIKE except for one case. Trino's NFA
-stores literal characters as UTF-16 units, so a supplementary literal between
-wildcards of a pattern containing `_` never matches; Trino returns false for
-`%😀_%` against `😀x`. That is a Trino defect; Regulator returns true.
-
-On malformed input Regulator deliberately differs from Trino. Trino's NFA takes
-a character's width from its lead byte without checking continuation bytes,
-so an overlong `C0 AF` is one character, `C1 A3` decodes as `c`, and an `F0`
-swallows the next three bytes, including ASCII. A byte it cannot decode fails
-the whole match, even inside `%`, while its raw-byte plans ignore the same
-byte, so its result can depend on the plan a pattern selects. Trino treats
-malformed `VARCHAR` as garbage in, garbage out; the maximal-subpart rule is
-the understandable one, and the pinned corpus test lists every row where it
-differs from Trino.
-
-A U+FFFD literal in a pattern matches only the bytes `EF BF BD` in the input,
-not an invalid sequence that the rule reads as U+FFFD.
+Every ASCII or lead byte starts a character under this rule, so a valid
+literal found by byte search always covers whole characters. Only plans
+that count characters need the width calculation. Compare supplementary
+literals as whole characters too. The one known matching difference on valid
+UTF-8 is in patterns containing `_`. Trino's NFA compares literals as UTF-16
+units, so a supplementary literal between wildcards never matches. See
+[LIKE input examples](docs/reference/languages/TRINO_LIKE.md#utf-8-and-malformed-input).
 
 #### Short LIKE Literal Comparisons
 
-Exact, prefix, and suffix literals of 1-16 UTF-8 bytes use precomputed
-overlapping word comparisons. Longer literals retain Slice equality. Check
-input length first, then the short comparator, then the ordinary strategy
-switch. The short comparator reads the input without the slice's bounds
-checks, so the length check must come first: the minimum size includes the
-literal. Complex plans keep their interface call in a separate helper. Measured
-with the comparison words in a separate short-literal object, this shape
-reduced `matches()` from 270 to 187 bytecode bytes, with a 78-byte helper; it
-changes compilation boundaries, not complex matching algorithms. The literal's
-words now live in the pattern's own fields, and `matches()` is 203 bytecode
-bytes.
+For exact, prefix and suffix literals of 1–16 bytes, store the first and
+last comparison words directly in the pattern. This combines .NET 5's word
+comparisons with [overlapping loads from glibc and memchr](docs/reference/OPTIMIZATION_CATALOG.md#short-literal-in-two-words).
+Check input length before reading them because the reads skip `Slice` bounds
+checks. Longer literals use `Slice` equality. Keep complex matchers behind
+a helper so the short comparison stays small enough to inline.
 
-Focused Java 25 qualification on C8i, C8g, and C9g compared isolated callers,
-constant-pattern generated callers with mixed shared profiles, and callers
-that rotate patterns. Against the short-kernel prototype, the selected shape
-saves 1.08-1.45 ns, or 20-24%, on six-byte suffixes in the interleaved matching
-profile. Exact costs 0.01-0.06 ns and prefix costs 0.11-0.24 ns. In that
-qualification these short cases remained faster than Trino. The interpreted
-TPC-H part-type rows, such as `PROMO%` and `%BRASS`, beat Trino on Graviton
-only once the comparator read the input without per-read bounds checks. The
-original Intel literal-gap benchmark recovers from 3044 to 2801 ns, close to
-the 2776 ns pre-kernel control.
+Keeping complex matchers behind the helper sped up six-byte suffixes in
+the interleaved profile. Against the
+short-kernel prototype, short exact and prefix matches cost more in mixed
+profiles across the C8i, C8g and C9g study. C8g also lost on ordered matching,
+interleaved literal gaps and some long literals, including the interleaved
+512-byte suffix with overlapping fork ranges. C9g exact compilation plus first
+use lost against the pre-kernel control. The cause of each timing change is
+not established.
 
-Accepted costs versus the prototype include C8g ordered matching, 4158 to
-4331 ns, and interleaved gap matching, 4220 to 4352 ns. These are +4.2% and
-+3.1%, or about +0.0053 and +0.0040 ns per input byte. The latter gives up a
-prototype gain and returns close to the pre-kernel control. Long C8g literal
-comparisons also lose several nanoseconds in some caller profiles; the
-interleaved 512-byte suffix changes from 30.43 to 33.82 ns with overlapping
-fork ranges. Normalize that comparison against its 512 compared bytes, not
-the full input. With the separate short-literal object, construction took 144
-bytes per pattern, including that object's 40 bytes. C9g exact compilation
-plus first use remains slower than the pre-kernel control, 15.71 to 16.84 ns.
-
-A merged comparison branch sometimes wins long ARM literals but costs about
-0.4-0.5 ns on short ARM exact/prefix cases and fails to recover the original
-Intel gap regression. An explicit concrete-matcher switch enlarged the method
-and hit HotSpot's hot-method-size inlining limit. Neither was retained.
-Generated-code inspection confirms different inlining and compilation layouts,
-but does not establish the causal instruction for every timing change. The
-selected structure is the best tested compromise, not a universal optimum or
-a full Trino SQL benchmark. Preserve its shape unless new qualification
-supports changing it.
+- Per-read checks cost the win over Trino on Graviton TPC-H `PROMO%` and `%BRASS`.
+- A separate comparator object added an allocation per short pattern.
+- Merging comparison branches hurt short ARM exact and prefix matches
+  and left the Intel literal-gap regression.
+- Switching on concrete matcher types exceeded HotSpot's hot inlining limit.
 
 ## Memory and concurrency
 
