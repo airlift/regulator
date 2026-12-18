@@ -1,47 +1,39 @@
 # Regulator benchmarks
 
-Start with [the methodology](METHODOLOGY.md) for comparison rules, AWS
-measurements, profiling, and performance diagnosis. Local work is limited to
-builds and untimed verification.
+## Reading the results
 
-[Workload organization](WORKLOAD_ORGANIZATION.md) defines ordinary operations,
-bulk text, compilation, and diagnostic or stress workloads, and explains how
-to summarize them without letting row counts skew the results.
+- [How we measure](HOW_WE_MEASURE.md) explains the README summary, pattern
+  reuse, comparisons, uncertainty and the symbols in the report.
+- The [interactive report](https://airlift.github.io/regulator/benchmarks/)
+  shows the current results by language, platform and memory mode. Expand
+  individual workloads or download the published data.
+- [Versioned report data](../../benchmark-report/data/) includes earlier
+  releases. The [manifest](../../benchmark-report/data/manifest.json) identifies
+  the current capture.
 
-[Language comparisons](LANGUAGE_COMPARISON_PLAN.md) defines the shared regex
-workload, comparators, pattern lifecycles, and the difference between
-incompatibility and timeout.
+## Maintaining the benchmarks
 
-[`BENCHMARK_INVENTORY.md`](../../tools/re2-benchmark/baseline/BENCHMARK_INVENTORY.md)
-classifies every executable benchmark mode and identifies the sole formal
-baseline path.
+- [Methodology](METHODOLOGY.md) covers comparison contracts, target hosts,
+  profiling and performance investigations.
+- See [workload organization](WORKLOAD_ORGANIZATION.md) to add cases and
+  [language comparisons](LANGUAGE_COMPARISON_PLAN.md) to verify them.
+- [Benchmark inventory](../../tools/re2-benchmark/baseline/BENCHMARK_INVENTORY.md)
+  lists the executable modes and their roles.
+- [Qualification plan](QUALIFICATION_PLAN.md) and the
+  [AWS guide](../../tools/re2-benchmark/aws/README.md) cover preparing and
+  running a release campaign.
+- [Report build and publication](../../benchmark-report/README.md) and
+  [reproducing timing intervals](../../benchmark-report/analysis/README.md)
+  describe how to verify the results.
+- [Scan plans](SCAN_PLAN.md) and the [ClickBench diagnostic](CLICKBENCH_REGEXP.md)
+  describe specialized matching and its benchmarks.
 
-[The qualification plan](QUALIFICATION_PLAN.md) defines the full campaign for
-a released artifact.
+## Release records
 
-The [measurement-quality assessment](MEASUREMENT_QUALITY.md) explains the
-follow-up collection, within-process and across-host variation, native controls,
-and how to read the mean-cost intervals. Historical gap-ledger flags stay
-separate from current measurement uncertainty.
-
-The [interactive benchmark report](https://airlift.github.io/regulator/benchmarks/)
-loads the committed versioned result data and supports platform, memory-mode,
-and sortable workload comparisons. Its source and update instructions are in
-[`../../benchmark-report/`](../../benchmark-report/). The site shows only the
-current report; earlier reports' data files stay in
-[`benchmark-report/data/`](../../benchmark-report/data/), with the 1.0
-campaign's write-up in [`RESULTS_1.0.md`](RESULTS_1.0.md).
-
-The report and its download publish every campaign row except those the
-[publication boundary](METHODOLOGY.md#publication-boundary) hides.
-Measurement-quality studies are separate supporting evidence. Internal route
-probes, scaling diagnostics, failed attempts, and the complete captured campaign
-remain in the indexed private archive and are not additional release benchmarks.
-
-Intermediate measurements, rejected experiments, raw profiles, and campaign
-notebooks are local working data and are not committed. Preliminary reports are
-the exception: each preserves every published row's actual source revision,
-host coverage, and uncertainty. Commit the final public
-machine-readable release data with the provenance required to reproduce its
-conclusions, and index the separate private evidence needed to audit the wider
-campaign.
+- Regulator 1.0 has a [results write-up](RESULTS_1.0.md),
+  [measurement-quality evidence](MEASUREMENT_QUALITY.md) and
+  [supporting files](results-1.0/README.md).
+- Private archive indexes list checksums and retrieval locations for
+  [1.0](results-1.0/raw-archives.json), [2.0](results-2.0/raw-archives.json),
+  [2.1](results-2.1/raw-archives.json), [2.2](results-2.2/raw-archives.json)
+  and [2.3](results-2.3/raw-archives.json).
