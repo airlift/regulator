@@ -3,21 +3,13 @@
 **Compiler:** `RustRegexp.compile(pattern)`
 
 `RustRegexp` implements the pattern language of the Rust `regex` crate's
-`Regex` type, and in [byte mode](#byte-mode) its `regex::bytes::Regex` type,
-pinned at regex 1.13.1 with regex-syntax 0.8.11 and regex-automata 0.4.18.
-Results match the crate on valid UTF-8 input, and in byte mode on any input,
-for every pattern both accept, except where they depend on Unicode data:
-properties, the Unicode `\d`, `\s`, and `\w` classes, word boundaries, and case
-folding follow Regulator's Unicode 18.0 database rather than the crate's
-Unicode 16.0 tables; see [Unicode properties](#unicode-properties). They also
-differ on an alternation whose alternatives share a prefix that can match more
-than one length; see [Matching](#matching).
-Compilation rejects every pattern the crate rejects as invalid, plus the
-[unsupported features](#unsupported-features) below. Regulator can accept a
-pattern the crate refuses as too large; see
-[Compilation options](#compilation-options). Patterns are UTF-8 `Slice`
-values. Inputs are `Slice` values, which hold UTF-8 text outside byte mode.
-Positions are byte offsets, as in the crate.
+`Regex` type — and in [byte mode](#byte-mode), its `regex::bytes::Regex` type —
+pinned at `regex` 1.13.1, `regex-syntax` 0.8.11, and `regex-automata` 0.4.18
+(see [Language Authorities](../../../REGULATOR_DECISIONS.md#language-authorities)).
+Patterns and inputs are `Slice` values with byte offsets
+([Working with Slice inputs](../../GETTING_STARTED.md#working-with-slice-inputs)).
+Patterns must be valid UTF-8 in both modes; an invalid pattern throws
+`RegexpParseException` with `BAD_UTF8`.
 
 ```java
 RustRegexp regexp = RustRegexp.compile(
@@ -28,244 +20,249 @@ if (matcher.find()) {
 }
 ```
 
-## Pattern validation and capture metadata
-
-Use `RustRegexp.parse(pattern)` to check a pattern and read its capture
-metadata without building a matching engine; see
-[pattern validation and capture metadata](../REGULATOR_API.md#pattern-validation-and-capture-metadata).
-`parse(pattern, options)` applies every [compilation option](#compilation-options)
-except `setMaxMemory`, `setByteFrequencies`, and `setGenerateBytecode`, so byte
-mode and the nest limit can change the result.
+`RustRegexp` provides the shared matching, capture, and iteration APIs
+([Matching APIs](../REGULATOR_API.md#matching-apis)) and has no replacement
+methods. Use `RustRegexp.parse(pattern, options)` to validate syntax and read
+capture metadata without compiling
+([Pattern validation and capture metadata](../REGULATOR_API.md#pattern-validation-and-capture-metadata));
+all syntax options — including byte mode and `setNestLimit` — apply to `parse`.
+`FilteredRustRegexp` prefilters collections of Rust patterns (in either mode)
+using simple case folding; a raw byte above `0x7F` in byte mode (such as
+`(?-u:\xFF)`) produces no atom, so `(?-u:\xC3\x89)xyz` requires only `xyz`
+([Filtered collections](../REGULATOR_API.md#filtered-collections)).
 
 ## Matching
 
-The compiled-pattern operations have the same signatures as `JavaRegexp`:
-boolean `find`, `lookingAt`, and `matches`; `count`; `forEachMatch`, which
-passes each match's boundaries to a consumer; caller-owned capture
-arrays through `findInto`, `lookingAtInto`, and `matchesInto`; immutable
-`MatchResult` values; and reusable `RegexpMatcher` instances with an optional
-retained prefix of capturing groups. Matching is leftmost-first, as the crate
-documents it. Where the crate's HIR constructors break that rule, as in
-`a*a|a*b`, which the crate matches as `a*(?:a|b)`, Regulator follows the rule;
-see [Rust Frontend](../../../REGULATOR_DECISIONS.md#rust-frontend). Captures
-are zero-copy Slice views.
+Matching is leftmost-first, as the crate documents it. Where the pinned crate's
+HIR constructors depart from leftmost-first on a shared variable-length prefix,
+Regulator follows leftmost-first; see
+[Differences from the Rust regex crate](#differences-from-the-rust-regex-crate).
 
-`RustRegexp` returns the shared `RegexpMatcher`, which applies the crate's
-search rules to Rust patterns:
+- **Empty matches.** Outside byte mode, a search never reports an empty match
+  that splits a UTF-8 character; it searches again one byte later, so an empty
+  pattern on `é` matches at byte offsets 0 and 2, and anchored `lookingAt` or
+  `matches` at a mid-character offset fails. Successive `find()` calls, `count`,
+  and `forEachMatch` skip an empty match ending where the previous match ended
+  (as the crate's `find_iter` does), so `a*` on `a` yields only `a`.
+- **Anchors and line terminators.** `^` and `$` match text start and end by
+  default, and `\A` and `\z` always do. With multiline mode (`(?m)`), `^` and
+  `$` match line boundaries separated by `\n` (`^` matches at start of empty
+  input and after a terminal `\n`). In `(?mR)` mode, `\r`, `\n` and `\r\n` each
+  count as one terminator, so neither anchor matches inside `\r\n`. Without
+  `(?s)`, `.` excludes `\n` and, with `(?R)`, also `\r`.
+- **Case folding.** Case-insensitive matching (`(?i)`) uses Unicode 18.0 simple
+  case folding (`CaseFolding.txt` statuses C and S) by default, and ASCII case
+  folding when Unicode mode is off (`(?-u)`).
+- **Ranges and matcher regions.** Both range overloads (`find(input, start, end)`,
+  etc.) and `matcher.reset(input, start, end)` search `[start, end)` while
+  keeping the whole `Slice` as assertion context, as the crate's `Input::range`
+  does. `\bb` therefore does not match `b` in `[1, 2)` of `ab`.
+- **Malformed UTF-8 input.** Outside byte mode, inputs are not validated,
+  because `regex::Regex` accepts only valid UTF-8. Matching malformed UTF-8
+  produces unspecified results; use [byte mode](#byte-mode) or validate the
+  input first if it may contain malformed bytes.
 
-- Outside byte mode, a search never reports an empty match that splits a UTF-8
-  character; it searches again one byte later. An empty pattern on `é` matches
-  at byte offsets 0 and 2.
-- Successive `find()` calls skip an empty match that ends where the previous
-  match ended, as the crate's `find_iter` does. `a*` on `a` yields only `a`.
-  `count` and `forEachMatch` follow the same rules.
-- Outside byte mode, `lookingAt` and `matches` anchored at an offset that
-  splits a character fail, because an anchored search cannot move past it.
+Unicode `\b` and `\B`, start/end/half word boundaries, and CRLF multiline
+anchors can run on the DFA and OnePass engines over valid UTF-8 (including
+non-ASCII text such as Cyrillic, Greek, and accented characters). The crate's
+lazy DFA gives up on non-ASCII bytes for Unicode word assertions. Regulator's
+DFA uses the lead byte when it determines the word class and otherwise decodes
+the text. If malformed UTF-8 forces the DFA to quit, the search reruns on
+OnePass, BitState or the NFA.
 
-A range overload or a matcher region searches `[start, end)` but keeps the
-whole Slice as assertion context, as the crate's `Input::range` does. `^`, `$`,
-`\b`, and the other assertions see the bytes outside the range, so `\bb` does
-not match `b` in the range `[1, 2)` of `ab`.
+### Byte mode
 
-Outside byte mode, inputs are not validated, because the crate's `Regex` only
-accepts valid UTF-8. Matching malformed UTF-8 input produces unspecified
-results; use byte mode, or validate the input first, if it can contain
-malformed bytes. Patterns must be valid UTF-8 in both modes, because the crate
-parses Rust strings; an invalid pattern fails with `BAD_UTF8`.
+`RustRegexp.Options.bytes()`, or `setBytes(true)`, compiles the pattern as
+`regex::bytes::Regex`, which matches arbitrary bytes. Results match the crate
+on every input, including malformed UTF-8, apart from the differences listed in
+[Differences from the Rust regex crate](#differences-from-the-rust-regex-crate):
 
-`FilteredRustRegexp` prefilters a large collection of Rust patterns by the
-literal atoms each one requires; see
-[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). It
-canonicalizes atoms and text with simple case folding, as the crate and a UTF-8
-`FilteredRe2` fold, and one collection can hold patterns of both modes. A byte
-above 0x7F that a [byte-mode](#byte-mode) pattern matches as a raw byte, such as
-`(?-u:\xFF)`, gives no atom, so `(?-u:\xC3\x89)xyz` requires only `xyz`, as
-[Language-Specific Filtered Collections](../../../REGULATOR_DECISIONS.md#language-specific-filtered-collections)
-records.
-
-## Byte mode
-
-`RustRegexp.Options.bytes()`, or `setBytes(true)`, compiles the pattern as the
-crate's `regex::bytes::Regex`, which matches arbitrary bytes. Results match the
-crate on every input, including bytes that are not UTF-8, apart from the
-alternation difference in [Matching](#matching):
-
-- Without Unicode mode, `.`, negated classes, `\W`, `\D`, `\S`, and the escapes
-  `\x80` through `\xFF` match single bytes: `(?-u:.)` matches the byte `0xFF`,
-  and `(?-u:\xFF)` matches only that byte. Outside a class, a non-ASCII
-  literal, a braced or Unicode escape such as `\x{E9}`, and an enabled octal
-  escape keep their UTF-8 encoding. A non-ASCII character in a class and a
-  Unicode property still fail.
-- In Unicode mode, constructs match only valid UTF-8: `.` and `[^a]` never
-  match a malformed byte, and `\xFF` is the character U+00FF.
-- An empty match may split a UTF-8 character, and `lookingAt` and `matches` may
-  start inside one. An empty pattern on `é` matches at byte offsets 0, 1, and
-  2. Iteration still skips an empty match that ends where the previous match
-  ended.
-- Unicode word boundaries read the character the crate decodes on each side,
-  and a side that does not decode is not a word character. `\B` requires each
-  side that is present to decode, so it never matches inside a character.
-  `\b{start-half}` requires the side before the position to be non-word and
-  `\b{end-half}` the side after it, and each requires that side to decode if
-  it is present. At the start or end of the text, the missing side counts as
-  non-word. The crate decodes the character before a position from the nearest
-  byte that is not a continuation byte, within the four bytes before the
-  position, ignoring any stray continuation bytes after it, so in `a\x80`, `\b`
-  matches at offset 2, and in `a\x80b`, `\B` matches at offset 2.
+- Without Unicode mode (`(?-u)`), `.`, negated classes, `\W`, `\D`, `\S`, and
+  `\x80`–`\xFF` match single bytes: `(?-u:.)` matches `0xFF`, and `(?-u:\xFF)`
+  matches only that byte. Outside a class, non-ASCII literals, braced or Unicode
+  escapes such as `\x{E9}`, and enabled octal escapes keep their UTF-8 encoding.
+  A non-ASCII character inside a class and any Unicode property still fail.
+- In Unicode mode (`(?u)`), constructs match only valid UTF-8: `.` and `[^a]`
+  never match a malformed byte, and `\xFF` is U+00FF.
+- After an empty match, iteration advances one byte. Empty matches can split
+  a UTF-8 character, and `lookingAt` and `matches` may start inside one. An
+  empty pattern on `é` matches at byte offsets 0, 1, and 2.
+  Iteration still skips an empty match ending where the previous match ended.
+- Unicode word boundaries decode the character on each side and treat a side
+  that does not decode as non-word. `\B` requires each present side to decode,
+  so it never matches inside a character. `\b{start-half}` requires the side
+  before the position to be non-word and `\b{end-half}` the side after it, and
+  each requires that side to decode if present. Missing sides at text edges
+  count as valid and non-word. The character before a position is decoded from
+  the nearest non-continuation byte within four bytes before the position,
+  ignoring stray continuation bytes after it, so in `a\x80` `\b` matches at
+  offset 2, and in `a\x80b` `\B` matches at offset 2.
 
 ## Supported constructs
 
 | Category | Constructs |
 |---|---|
 | Atoms | Literals, `.`, and character classes |
-| Composition | Concatenation and ordered alternation with `|` |
-| Repetition | Greedy and lazy `*`, `+`, `?`, `{n}`, `{n,}`, and `{n,m}`, with any count the crate accepts |
-| Groups | Numbered captures, `(?P<name>...)`, `(?<name>...)`, and noncapturing groups, with the crate's capture-name rules |
-| Anchors | `\A`, `\z`, `^`, and `$`, with multi-line and CRLF modes |
+| Composition | Concatenation and ordered alternation with `\|` |
+| Repetition | Greedy and lazy `*`, `+`, `?`, `{n}`, `{n,}`, and `{n,m}`, with any `u32` count the crate accepts |
+| Groups | Numbered captures, `(?P<name>...)`, `(?<name>...)`, and noncapturing `(?:...)` groups, with the crate's capture-name rules |
+| Anchors | `\A`, `\z`, `^`, and `$`, with multiline and CRLF modes |
 | Boundaries | `\b`, `\B`, `\<`, `\>`, `\b{start}`, `\b{end}`, `\b{start-half}`, and `\b{end-half}`, in Unicode and ASCII forms |
 | Character classes | Nested classes, ranges, negation, union, intersection `&&`, difference `--`, symmetric difference `~~`, and `[[:alpha:]]`-style ASCII classes |
-| Predefined classes | Unicode `\d`, `\s`, and `\w` by default; ASCII forms when Unicode is off |
+| Predefined classes | Unicode `\d`, `\s`, and `\w` by default; ASCII forms when Unicode mode is off |
 | Unicode properties | `\pL`, `\p{Greek}`, `\p{sc=Greek}`, `\p{sc:Greek}`, and `\p{sc!=Greek}`, with the crate's names and loose matching |
 | Escapes | `\x`, `\u`, and `\U` in fixed and braced forms, `\a`, `\f`, `\t`, `\n`, `\r`, `\v`, escaped metacharacters, and octal escapes when enabled |
 | Inline flags | `i`, `m`, `s`, `R`, `U`, `u`, and `x`, including scoped and negated forms |
 
-Without Unicode mode, a construct that could match part of a UTF-8 character
-fails with `BAD_UTF8`, as `regex::Regex` does: `(?-u:.)`, `(?-u:\xFF)`, and
-negated ASCII classes. [Byte mode](#byte-mode) accepts them. Unicode literals
-stay UTF-8 literals, and Unicode properties fail with `BAD_CHAR_CLASS`.
+- **Non-Unicode mode (`(?-u)`).** Outside [byte mode](#byte-mode), any construct
+  that could match part of a UTF-8 character (`(?-u:.)`, `(?-u:\xFF)`, negated
+  ASCII classes) fails with `BAD_UTF8`, as `regex::Regex` does. Unicode literals
+  remain UTF-8 literals, and Unicode properties fail with `BAD_CHAR_CLASS`.
+- **Octal escapes.** Without `setOctal(true)`, any escaped digit (`\0`–`\9`) is
+  a backreference and fails with `UNSUPPORTED_CONSTRUCT`. With `setOctal(true)`,
+  `\0`–`\777` are code points of up to three octal digits, and `\8` and `\9` are
+  unrecognized escapes (`BAD_ESCAPE`).
+- **Repetition counts.** Counts above 1,000 and nested counts whose product
+  exceeds 1,000 are accepted up to `u32` max (overflow throws `REPEAT_SIZE`),
+  bounded during compilation by the
+  [memory budget](../MEMORY_USAGE.md#the-memory-budget).
+- **Nest limit.** `setNestLimit` bounds the depth of groups, repetitions,
+  alternations, concatenations, and classes as the crate counts it (so `ab`
+  needs a limit of 1). Any non-negative value is accepted; exceeding it throws
+  `PATTERN_TOO_LARGE`.
 
-Case-insensitive matching uses the crate's rule, simple case folding
-(`CaseFolding.txt` statuses C and S), from Regulator's Unicode database, the
-same rule as RE2 patterns. Unicode `\d` is `Decimal_Number`, `\s` is
-`White_Space`, and `\w` and Unicode word boundaries use the UTS #18 word
-characters, all read from the database.
+## Unicode
 
-## Compilation options
+Unicode `\d` is `Decimal_Number`, `\s` is `White_Space`, and `\w` and Unicode
+word boundaries use the UTS #18 word characters. With `(?-u)`, `\d`, `\s`
+(including `\x0B`), `\w`, and word boundaries use ASCII definitions.
+Case-insensitive matching uses simple case folding (`CaseFolding.txt` statuses C
+and S).
 
-`RustRegexp.Options.defaults()` creates mutable, chainable options matching the
-crate's `RegexBuilder` settings, and `RustRegexp.Options.bytes()` creates them
-in byte mode. Names follow `JavaRegexp.Options` where the concept is the same:
+All Unicode properties, classes, word boundaries, and case folding come from
+Regulator's pinned Unicode 18.0 database, so results are identical on every JVM;
+see [Unicode data policy](../../integrations/UNICODE.md).
 
-| Option | Crate setting | Default |
-|---|---|---|
-| `setCaseInsensitive` | `case_insensitive` | off |
-| `setMultiline` | `multi_line` | off |
-| `setDotMatchesNewline` | `dot_matches_new_line` | off |
-| `setCrlf` | `crlf` | off |
-| `setSwapGreed` | `swap_greed` | off |
-| `setComments` | `ignore_whitespace` | off |
-| `setUnicode` | `unicode` | on |
-| `setOctal` | `octal` | off |
-| `setBytes` | `regex::bytes::RegexBuilder` in place of `regex::RegexBuilder` | off |
-| `setNestLimit` | `nest_limit` | 250 |
-| `setMaxMemory` | none; replaces `size_limit` and `dfa_size_limit` with Regulator's compilation, DFA-cache and capture-search budget | 24 MiB |
-| `setByteFrequencies` | none | `ByteFrequencies.uniform()` |
-| `setGenerateBytecode` | none | off |
+### Unicode properties
 
-The crate rejects a pattern whose compiled program exceeds its 10 MiB
-`size_limit`, such as `\w{1000}`. Regulator does not reproduce that estimate.
-It accepts such a pattern unless compiling it exceeds `maxMemory`, which throws
-`RegexpCompileMemoryLimitException` rather than a parse error. A pattern the
-crate refuses as too large has no crate result to differ from. A long run of
-one large class, such as `\w{1000}`, compiles to a class counter of about
-116 KB in place of a program, and so does a pattern that is one group around
-such a run, `(\w{1000})`. Regulator can also reject a pattern the crate
-accepts: at the default `maxMemory`, it rejects `\w{n}x` for n from 124, which
-needs just over 24 MiB, to 209, the longest the crate accepts, which needs about
-41 MiB, and `(?:\w+\s){122}`, which also needs just over 24 MiB.
-
-Repetition counts above 1,000 are accepted, as in the crate, and so are nested
-counts whose product exceeds 1,000. As in every language, the budget counts a
-repetition as written out, as [compiled patterns](../REGULATOR_API.md#compiled-patterns)
-describes. Compilation throws `RegexpCompileMemoryLimitException` when the
-expansion does not fit `maxMemory`, and the shared budget rejects most
-oversized expansions before building them, so `(?:a{1000}){1000}`, a million
-copies of `a`, fails at the default budget.
-
-Without octal syntax, any escaped digit is a backreference and fails with
-`UNSUPPORTED_CONSTRUCT`. With it, `\0` through `\777` are code points of up to
-three octal digits, and `\8` and `\9` are unrecognized escapes.
-
-The nest limit bounds the depth of groups, repetitions, alternations,
-concatenations, and classes, counted the way the crate counts it, so even `ab`
-needs a limit of 1. Any non-negative limit is accepted, as in the crate.
-
-`setByteFrequencies` chooses which literal byte an unanchored search scans for;
-it affects speed, not results. It also ranks the folded byte pairs and folded
-runs that case-insensitive prefix scans probe, and decides whether a find scans
-for a folded run behind a leading assertion's literal in place of that literal,
-using English text frequencies under the default. See
-[Byte frequencies](../REGULATOR_API.md#byte-frequencies).
-`setGenerateBytecode` compiles an eligible pattern's scan plan
-into its own class; it also affects speed, not results. See
-[Generated bytecode](../REGULATOR_API.md#generated-bytecode).
-
-Compilation copies the pattern and snapshots the option values. Compiled
-patterns are thread-safe; options and matchers are not.
-
-## Unicode properties
-
-Every property the crate supports is supported:
+Every property family the crate supports is supported:
 
 - general categories, including `Any`, `ASCII`, and `Assigned`
 - scripts and `Script_Extensions`
-- `Age`, which, as in the crate, matches the characters assigned in the given
-  version or earlier
+- `Age` (cumulative: matches characters assigned in the given version or earlier)
 - `Grapheme_Cluster_Break`, `Word_Break`, and `Sentence_Break`
 - the binary properties of `PropList.txt`, `DerivedCoreProperties.txt`, and
-  `emoji-data.txt`, and `Bidi_Mirrored`
+  `emoji-data.txt`, plus `Bidi_Mirrored`
 
-Property and value names follow the crate's lookup order, its loose matching,
-and its errors for unknown names and values. `RustUnicodePropertyTables` builds
-them from the property and value aliases in Regulator's Unicode 18.0 database,
-by the naming rules of the crate's table generator. Character membership comes
-from the same database, as in the other languages, so it is the same on every
-JVM. A value the crate names but has no characters for, such as `Surrogate` or
-`Unknown`, fails with the crate's value-not-found error.
+Property and value names follow the crate's lookup order, loose matching, and
+error reporting, with names that `RustUnicodePropertyTables` builds from the
+property and value aliases in Regulator's Unicode 18.0 database using the
+crate's naming rules. A value the crate names that has no characters, such as
+`Surrogate` or `Unknown`, fails with the crate's value-not-found error
+(`BAD_CHAR_RANGE`). Because the crate's tables are Unicode 16.0 and Regulator's
+database is Unicode 18.0, names and changes introduced after 16.0 follow Unicode
+18.0; see
+[Differences from the Rust regex crate](#differences-from-the-rust-regex-crate).
 
-Regulator's database is Unicode 18.0 and the crate's tables are Unicode 16.0,
-so where Unicode changed after 16.0, results follow Unicode 18.0, as the
-crate's will once it moves to 18.0. Names Unicode added after 16.0, such as
-`\p{Age=17.0}` and the script `Jurchen`, compile here and fail in the crate.
-Characters Unicode assigned after 16.0, and older characters whose properties
-Unicode changed, such as U+0295, which Unicode 17.0 changed from `Ll` to `Lo`,
-match by their 18.0 properties, including in case-insensitive matching.
+## Compilation options
+
+`RustRegexp.Options.defaults()` creates mutable, chainable options for UTF-8
+string mode (`regex::RegexBuilder`). `RustRegexp.Options.bytes()` selects
+byte mode and leaves Unicode enabled. For thread safety and option
+snapshotting, see
+[Compiled patterns](../REGULATOR_API.md#compiled-patterns).
+
+| Method | Default | Effect |
+|---|---|---|
+| `setCaseInsensitive(boolean)` | `false` | Enables case-insensitive matching (`i`; crate `case_insensitive`) |
+| `setMultiline(boolean)` | `false` | Lets `^` and `$` match line boundaries (`m`; crate `multi_line`) |
+| `setDotMatchesNewline(boolean)` | `false` | Lets `.` match `\n` and `\r` (`s`; crate `dot_matches_new_line`) |
+| `setCrlf(boolean)` | `false` | Recognizes `\r`, `\n` and `\r\n` in multiline mode and excludes `\r` from `.` unless `s` is set (`R`; crate `crlf`) |
+| `setSwapGreed(boolean)` | `false` | Swaps greedy and lazy quantifiers (`U`; crate `swap_greed`) |
+| `setComments(boolean)` | `false` | Ignores whitespace and `#` comments (`x`; crate `ignore_whitespace`) |
+| `setUnicode(boolean)` | `true` | Enables Unicode character classes and case folding (`u`; crate `unicode`) |
+| `setOctal(boolean)` | `false` | Enables octal escapes up to 3 digits (`octal`) |
+| `setBytes(boolean)` | `false` | Enables [byte mode](#byte-mode) (`true` in `bytes()`; `regex::bytes::RegexBuilder`) |
+| `setNestLimit(int)` | `250` | Maximum syntax nesting depth, must be `>= 0` (`nest_limit`) |
+| `setMaxMemory(long)` | 24 MiB | Sets the positive [memory budget](../MEMORY_USAGE.md#the-memory-budget) in bytes (replaces crate `size_limit` and `dfa_size_limit`) |
+| `setByteFrequencies(ByteFrequencies)` | `uniform()` | Sets the [byte distribution](../REGULATOR_API.md#byte-frequencies) for literal probe selection |
+| `setGenerateBytecode(boolean)` | `false` | Enables [generated bytecode](../REGULATOR_API.md#generated-bytecode) ([binding](../REGULATOR_API.md#binding-a-compiled-pattern)) |
+
+See [Shared regex options](../REGULATOR_API.md#shared-regex-options) for the
+three engine options. Byte frequencies and generated bytecode can change
+performance without changing match results.
+
+The crate's default 10 MiB `size_limit` rejects `\w{1000}`. Regulator uses
+its [memory budget](../MEMORY_USAGE.md#the-memory-budget) instead. It normally
+charges repetitions as written out and rejects most oversized expansions
+before building them. An expansion that does not fit throws
+`RegexpCompileMemoryLimitException` (so
+`(?:a{1000}){1000}` fails at the default budget). If the whole pattern is
+a long run of one large class or a group around it, as in `\w{1000}` or
+`(\w{1000})`, a class counter of about 116 KB can replace the expanded
+program. Regulator can also reject patterns the crate accepts. At the default
+24 MiB budget it rejects `\w{n}x` for `n` from 124 (just over 24 MiB) to 209
+(the crate's max, needing about 41 MiB), and `(?:\w+\s){122}` (just over 24 MiB).
 
 ## Unsupported features
 
 The following crate features are not offered:
 
 - the crate's replacement syntax
-- the `line_terminator` setting; `^`, `$`, and `.` use `\n`, or `\r` and `\n`
-  in CRLF mode, as with the crate's default
-- the `size_limit` estimate; see [Compilation options](#compilation-options)
+- the `line_terminator` setting (see [Matching](#matching) for the LF and
+  CRLF rules)
+- the `size_limit` estimate (replaced by `setMaxMemory`)
 
-See [Unsupported Regular-Expression Features](UNSUPPORTED_FEATURES.md) for the
-design reasons and future-support policy.
+Except for the Unicode differences below, syntax rejected by the crate also
+fails here. A pattern the crate rejects only for its size can still compile
+here (see [Compilation options](#compilation-options)).
 
-## Errors
+For syntax errors, `RegexpParseException` names the crate's error kind (such as
+`UnsupportedLookAround`). Its `byteOffset()` is the start of the crate's error
+span, and `errorCode()` maps the kind to the closest Regulator code. Invalid
+UTF-8 fails before syntax parsing, at the first invalid byte.
 
-Compilation throws `RegexpParseException` for every pattern the crate rejects
-as invalid, but not for one it refuses only as too large; see
-[Compilation options](#compilation-options). Its message names the crate's
-error kind, such as `UnsupportedLookAround`, its `byteOffset()` is the start of
-the crate's error span, and `errorCode()` maps the kind to the closest
-Regulator category: `BAD_ESCAPE` for escape errors, `MISSING_PAREN` for an
-unclosed group, `UNSUPPORTED_CONSTRUCT` for lookaround and backreferences,
-`PATTERN_TOO_LARGE` for the nest limit, and so on.
+- `UNSUPPORTED_CONSTRUCT` — lookaround (`UnsupportedLookAround`) and
+  backreferences when octal is off (`UnsupportedBackreference`)
+- `BAD_PERL_OP` — atomic groups `(?>...)`, unrecognized or duplicate flags,
+  repeated or dangling flag negation (an unfinished `(?i` gives `MISSING_PAREN`)
+- `BAD_ESCAPE` — unrecognized escapes (`\G`, `\Z`, `\R`, `\X`, `\k<name>`,
+  `\b{g}`), invalid hex or lone surrogate escapes (`\uD800`)
+- `BAD_UTF8` — invalid UTF-8 in the pattern, or non-Unicode constructs that can
+  match partial UTF-8 bytes outside byte mode
+- `BAD_CHAR_CLASS` — Unicode properties and non-ASCII class literals when
+  Unicode is off
+- `BAD_CHAR_RANGE` — unknown property names or values, invalid ranges
+- `MISSING_PAREN` / `UNEXPECTED_PAREN` / `MISSING_BRACKET` / `BAD_NAMED_CAPTURE`
+  / `REPEAT_ARGUMENT` / `REPEAT_SIZE` — syntax and `u32` count overflow errors
+- `PATTERN_TOO_LARGE` — `setNestLimit` or capture limit exceeded
 
-Exceeding `maxMemory`, including by a repetition whose expansion is too large
-for it, throws `RegexpCompileMemoryLimitException`. There is no fallback to
-another language.
+Exceeding the memory budget throws `RegexpCompileMemoryLimitException`. There is
+no fallback to another language. See
+[Unsupported regular-expression features](UNSUPPORTED_FEATURES.md) for the
+cross-language error matrix and policy.
 
-## Performance
+## Differences from the Rust regex crate
 
-Unicode `\b` and `\B`, every start, end, and half word boundary, and CRLF
-multi-line `^` and `$` read the text around a position. Patterns that use them
-still run on the DFA and OnePass engines, as patterns with ASCII `\b` and `\B`
-and `\n` multi-line anchors do. The crate's lazy DFA evaluates a Unicode word
-assertion only between ASCII bytes and gives up next to any other byte. This
-DFA also decides it next to valid non-ASCII characters, from a lead byte whose
-characters share one class or from the decoded text, so Cyrillic, Greek, and
-accented text stay on the DFA. A DFA search that meets the assertion beside
-malformed UTF-8 reruns on the OnePass, BitState, or NFA engine.
+Results match the pinned crate (`regex` 1.13.1 / `regex-syntax` 0.8.11 /
+`regex-automata` 0.4.18) on valid UTF-8 input — and in byte mode on arbitrary
+bytes — for patterns both accept, subject to the differences below:
+
+1. **Unicode 18.0 vs. 16.0.** Regulator uses Unicode 18.0 data while the pinned
+   crate uses Unicode 16.0. Names added after 16.0 (such as `\p{Age=17.0}` and
+   the script `Jurchen`) compile in Regulator and fail in the crate. Characters
+   assigned or reclassified after 16.0 (such as U+0295, changed from `Ll` to
+   `Lo` in 17.0) follow Unicode 18.0, including in case-insensitive matching.
+2. **Alternation with a shared variable-length prefix.** Regulator follows the
+   documented leftmost-first rule: `a*a|a*b` on `ab` matches `a`. The pinned
+   crate's HIR constructors lift the shared prefix out (`a*(?:a|b)`) and match
+   `ab` (tracked upstream as `rust-lang/regex#1400`). See
+   [Rust Frontend](../../../REGULATOR_DECISIONS.md#rust-frontend).
+3. **Memory budget vs. `size_limit`.** Regulator uses its 24 MiB default
+   [memory budget](../MEMORY_USAGE.md#the-memory-budget) instead of the crate's
+   10 MiB `size_limit` and 2 MiB `dfa_size_limit`, so the two limits accept and
+   reject different large patterns. For example, `\w{1000}` compiles here,
+   while `\w{124}x` and `(?:\w+\s){122}` compile in the crate but need more
+   than 24 MiB here.
+4. **Omitted crate APIs.** Regulator does not offer the crate's replacement
+   syntax or `line_terminator` option.

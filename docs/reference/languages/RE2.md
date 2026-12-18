@@ -2,11 +2,14 @@
 
 **Compiler:** `Re2.compile(pattern)`
 
-Use `Re2` for patterns written in the RE2 language. A Java or Trino pattern may
-also compile, but that does not guarantee the same matching behavior.
-
-Patterns and inputs are `Slice` values. UTF-8 mode reports byte offsets relative
-to the logical Slice. Latin-1 mode treats each input byte as one character.
+`Re2` implements the pattern language of Google RE2, following pinned upstream
+C++ RE2 (commit `972a15cedd008d846f1a39b2e88ce48d7f166cbd`) through its code
+and generated goldens (see
+[Language Authorities](../../../REGULATOR_DECISIONS.md#language-authorities)).
+Patterns and inputs are `Slice` values with byte offsets
+([Working with Slice inputs](../../GETTING_STARTED.md#working-with-slice-inputs)).
+UTF-8 mode requires valid UTF-8 patterns (`BAD_UTF8`);
+[Latin-1 mode](#latin-1-mode) interprets each byte as one character.
 
 ```java
 Slice input = Slices.utf8Slice("key=42");
@@ -18,142 +21,218 @@ while (matcher.find()) {
 }
 ```
 
-Use `pattern.find(input)` to check for a match, and `pattern.count(input)` to
-count non-overlapping matches. Counting includes empty matches and
-advances as `matcher.find()` does: one UTF-8 code point after an empty
-match, or one byte in Latin-1 mode. Counting and `matcher.find()` both skip the
-empty matches that `setUtf8EmptyMatchBoundaries(true)` and
-`setEmptyMatchAfterMatch(false)` filter. These operations avoid retrieving
-captures and can use more specialized paths than matcher iteration.
-`pattern.forEachMatch(input, consumer)` passes each match's boundaries, the
-ones `matcher.find()` finds, to a consumer; see
-[Matching APIs](../REGULATOR_API.md#matching-apis).
+`Re2` provides the shared matching, capture, and iteration APIs
+([Matching APIs](../REGULATOR_API.md#matching-apis)), native RE2 rewrites
+(`replaceFirst`, `replaceAll`, `extract`, and `Re2.quote`; see
+[Rewrites](../REGULATOR_API.md#rewrites)), `Re2.parse(pattern, options)`
+([Pattern validation and capture metadata](../REGULATOR_API.md#pattern-validation-and-capture-metadata)),
+and multi-pattern matching through `Re2Set` and `FilteredRe2`
+([Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching)).
+`FilteredRe2` rejects mixed UTF-8 and Latin-1 patterns, canonicalizes with
+simple case folding in UTF-8 (ASCII lowercasing in Latin-1), and may produce
+longer or differently numbered atoms than upstream `FilteredRE2`
+([Prefilter Atoms](../../../REGULATOR_DECISIONS.md#prefilter-atoms)).
 
-Counting is not always allocation-free. The first call may initialize cached
-tables, and patterns without a specialized counting path create a matcher and
-workspace on each call. Iterating with a matcher can cost less for short inputs
-or one-off counts; reusing that matcher can also avoid workspace allocations.
-Compare the complete operation on your workload.
+## Matching
 
-`FilteredRe2` prefilters a large collection of RE2 patterns by the literal
-atoms each one requires; see
-[Multi-pattern matching](../REGULATOR_API.md#multi-pattern-matching). Its atoms
-can be longer than upstream `FilteredRE2`'s and are numbered differently, as
-[Prefilter Atoms](../../../REGULATOR_DECISIONS.md#prefilter-atoms) records.
+- **Match order.** Default Perl mode uses leftmost-first matching.
+  `Re2.Options.posix()` or `setLongestMatch(true)` selects POSIX
+  leftmost-longest matching.
+- **Empty matches.** `RegexpMatcher.find()`, `count()`, and `forEachMatch()`
+  include empty matches, permit one empty match where the previous match ended
+  (matching the JDK rule), and advance one UTF-8 code point after an empty
+  match (one byte in Latin-1). On malformed UTF-8 they can advance several
+  bytes, for example two bytes past a truncated `E2 82`. `replaceAll()` skips
+  an empty match at the end of the previous match, matching upstream RE2's
+  `GlobalReplace`. Two options change these rules:
+  - `setEmptyMatchAfterMatch(false)` makes `find()`, `count()`, and
+    `forEachMatch()` skip an empty match at the previous match end (matching
+    `replaceAll()` and `GlobalReplace`). On malformed UTF-8, each still steps
+    past an empty match as it does by default. `Re2Set` ignores this option.
+  - `setUtf8EmptyMatchBoundaries(true)` makes UTF-8 searches skip an empty match
+    (such as `\B`) that splits a valid multi-byte character, or fail it in an
+    anchored search. Character boundaries are those of the whole `Slice` for
+    one-shot calls and of the region for a matcher (region edges count as
+    boundaries). For whole-input boundaries, keep both region edges on
+    character boundaries. Filtering runs on the selected match, so a skipped
+    empty alternative can shadow a `\C` alternative at the same offset. Pair
+    with `setAnyByteEscape(false)` to prevent nonempty matches from splitting
+    valid UTF-8 too.
+    Retrying one byte past a skipped empty match can make one `find` call
+    quadratic in the input length.
+    `FilteredRe2` honors this option. For a UTF-8 `Re2Set` in `FIND` mode,
+    `Builder.add` rejects any pattern whose structure allows an empty match.
+    `LOOKING_AT` and `FULL` sets ignore this option.
+- **Anchors and line terminators.** In default Perl mode, `^` and `$` match only
+  text start and end. `\A` and `\z` always do. With `(?m)` (or in
+  POSIX mode unless `setOneLine(true)`), `^` and `$` match line boundaries on
+  `\n` only (`^` matches at start of empty input and after a terminal `\n`). `.`
+  excludes `\n` unless `(?s)` or `setDotMatchesNewline(true)`;
+  `setNeverNewline(true)` excludes `\n` even with `(?s)`, except for `\C`.
+- **Case folding.** Case-insensitive matching (`(?i)` or
+  `setCaseSensitive(false)`) uses Unicode 18.0 simple case folding
+  (`CaseFolding.txt` statuses C and S) in UTF-8 mode, and ASCII folding in
+  Latin-1 mode. Without folding, `[Kk]` matches only its two letters, even
+  inside an alternation (`[Kk]|x` does not match the Kelvin sign).
+- **Ranges and matcher regions.** Range overloads keep the whole `Slice` as
+  assertion context, while `matcher.reset(input, start, end)` uses the region
+  itself as assertion context; see
+  [Range overloads vs. matcher regions](../REGULATOR_API.md#range-overloads-vs-matcher-regions).
+- **Malformed UTF-8 input.** In UTF-8 mode, matching follows upstream RE2: `.`
+  and classes match their compiled byte ranges. For example, `.` rejects a
+  lone `FF` byte but accepts overlong three- and four-byte forms, encoded
+  surrogates and some values above U+10FFFF. `\C` matches any single byte.
+
+### Latin-1 mode
+
+`Re2.Options.latin1()`, or `setEncoding(Encoding.LATIN1)`, interprets both
+patterns and inputs as raw Latin-1 bytes (`0x00`–`0xFF`), one byte per
+character. Patterns need not be valid UTF-8, `.` and negated classes match
+single bytes, case folding is ASCII-only, and empty matches advance by one byte.
+Latin-1 patterns have no scan plan and do not generate bytecode.
 
 ## Supported constructs
+
+The table describes the default Perl-like syntax.
 
 | Category | Constructs |
 |---|---|
 | Atoms | Literals, `.`, character classes, negated classes, and `\C` for one byte |
-| Composition | Concatenation and ordered alternation with `|` |
+| Composition | Concatenation and ordered alternation with `\|` |
 | Repetition | `*`, `+`, `?`, `{n}`, `{n,}`, and `{n,m}`, including reluctant forms |
 | Groups | Numbered captures, `(?P<name>...)`, `(?<name>...)`, and noncapturing `(?:...)` groups |
 | Anchors | `^`, `$`, `\A`, `\z`, ASCII word boundary `\b`, and non-boundary `\B` |
 | Character classes | Ranges, negation, ASCII POSIX classes, ASCII Perl classes, and Unicode properties from the pinned database |
-| Escapes | C-style escapes, octal and hexadecimal escapes, Unicode escapes, and `\Q...\E` quoting |
-| Inline flags | `i`, `m`, `s`, and `U`, including scoped forms and flag removal |
+| Escapes | C-style escapes (`\a`, `\f`, `\t`, `\n`, `\r`, `\v`), octal and hexadecimal escapes, `\x{...}`, and `\Q...\E` quoting |
+| Inline flags | `i`, `m`, `s`, and `U`, including scoped and negated forms |
 
-Counted repetitions reject minimum or maximum counts above 1,000. Unbounded
-forms such as `x*` and `x{3,}` remain supported.
+- **Repetition counts.** Minimum or maximum counts above 1,000, and nested
+  counts whose expansion exceeds 1,000, fail with `REPEAT_SIZE`. Unbounded forms
+  such as `x*` and `x{3,}` are supported.
+- **POSIX syntax mode.** `setPosixSyntax(true)` selects RE2's POSIX syntax.
+  `setPerlClasses(true)`, `setWordBoundary(true)`, and `setOneLine(true)`
+  selectively re-enable `\d`/`\s`/`\w`, `\b`/`\B`, and one-line `^`/`$`.
+- **Any-byte escape `\C`.** Accepted by default in Perl mode, as in upstream
+  RE2. POSIX mode and `setAnyByteEscape(false)` both reject `\C` with
+  `BAD_ESCAPE` in UTF-8 and Latin-1.
 
-Unicode property groups default to upstream's: `\pL`, `\p{Name}`, `\p{^Name}`,
-`\PL`, and `\P{Name}` name a General_Category value, the union of a major
-class such as `L`, a script under its long name such as `Greek`, or `Any`, with
-an exact, case-sensitive match. Unassigned code points are in no group except
-`Any`, so `\p{C}` is `Cc`, `Cf`, `Co`, and `Cs`. The groups hold Unicode 18.0
-data from Regulator's pinned database on every JVM, where upstream's tables are
-Unicode 15.1 data, so scripts and characters added since then, such as Garay,
-match only in Regulator, and code points Unicode has reclassified since then,
-such as U+0295 from `Ll` to `Lo` and U+1171E from `Mn` to `Mc`, are in
-different groups. Case-insensitive matching uses Unicode 18.0 simple case
-folding, upstream RE2's rule, on every JVM:
-`(?i)k` matches the Kelvin sign, but `(?i)i` matches neither dotted capital `İ`
-nor dotless small `ı`. Upstream's tables are Unicode 15.1 data, so characters
-added since then fold only in Regulator. See
-[`UNICODE.md`](../../integrations/UNICODE.md).
+See the [RE2 syntax reference](https://github.com/google/re2/wiki/Syntax) for
+the complete upstream syntax table.
 
-With `Re2.Options.setExtendedUnicodeProperties(true)`, `\p` and `\P` resolve
-names as the Rust language does, over the same pinned database: the
-properties, loose name matching, and `name=value`, `name:value`, and
-`name!=value` forms of [Unicode properties](RUST_REGEXP.md#unicode-properties).
-RE2 keeps its `\p{Cs}` group, which the crate leaves out, and its `\p{^...}`
-negation. Every name the default lookup accepts keeps its group under the
-option except `C`, which gains the unassigned code points: `^\pC$` matches
-U+0378 only with the option set.
+## Unicode
 
-An explicit letter pair such as `[Kk]` matches only its two letters, including
-inside an alternation. Regulator's `[Kk]|x` does not match the Kelvin sign;
-pinned upstream RE2's alternation factoring widens the pair to include it.
+Predefined classes `\d`, `\s`, and `\w` and word boundaries `\b` and `\B` are
+ASCII by default (`\s` is `[\t\n\f\r ]`, excluding `\x0B`). In UTF-8 mode,
+`(?i)` adds the Kelvin sign `K` and long s `ſ` to `\w`. Word boundaries stay
+ASCII even then. POSIX mode requires `setPerlClasses(true)` for the classes
+and `setWordBoundary(true)` for the boundaries.
+
+Unicode property groups and simple case folding read Regulator's pinned
+Unicode 18.0 database, so results are identical on every JVM. See
+[Unicode data policy](../../integrations/UNICODE.md). Both default and
+extended property escapes require Perl mode.
+
+- **Default properties.** `\pL`, `\p{Name}`, `\p{^Name}`, `\PL`, and `\P{Name}`
+  match a `General_Category` value, a major-class union such as `L`, a script by
+  its long name such as `Greek`, or `Any`, using an exact, case-sensitive match.
+  Unassigned code points are in no category except `Any`, so `\p{C}` is `Cc`,
+  `Cf`, `Co`, and `Cs`.
+- **Extended properties (`setExtendedUnicodeProperties(true)`).** Resolves `\p`
+  and `\P` as the Rust language does over the same Unicode 18.0 database: the
+  properties, loose matching, and `name=value`, `name:value`, and `name!=value`
+  forms in [Unicode properties](RUST_REGEXP.md#unicode-properties). RE2 keeps
+  its `\p{Cs}` group (omitted by Rust) and `\p{^...}` negation. Every default
+  name keeps its group except `C`, which gains unassigned code points (`^\pC$`
+  matches U+0378 only with this option).
+- **Case folding.** UTF-8 mode uses Unicode 18.0 simple case folding (`(?i)k`
+  matches the Kelvin sign; `(?i)i` matches neither dotted capital `İ` nor
+  dotless small `ı`).
 
 ## Compilation options
 
-`Re2.Options.defaults()` selects UTF-8, Perl-like RE2 syntax, case-sensitive
-leftmost-first matching, and the default memory budget.
+Presets: `Re2.Options.defaults()` (UTF-8, Perl-like syntax, leftmost-first),
+`Re2.Options.posix()` (UTF-8, POSIX syntax, leftmost-longest), and
+`Re2.Options.latin1()` (Perl-like syntax over Latin-1 bytes). For thread safety
+and option snapshotting, see
+[Compiled patterns](../REGULATOR_API.md#compiled-patterns).
 
-`Re2.Options.posix()` selects POSIX syntax and leftmost-longest matching.
-`Re2.Options.latin1()` selects Perl-like syntax over Latin-1 bytes.
+| Method | Default | Effect |
+|---|---|---|
+| `setEncoding(Encoding)` | `UTF8` | `UTF8` or `LATIN1` byte interpretation |
+| `setPosixSyntax(boolean)` | `false` | Selects RE2's POSIX syntax (`true` in `posix()`) |
+| `setLongestMatch(boolean)` | `false` | Selects leftmost-longest matching (`true` in `posix()`) |
+| `setLiteral(boolean)` | `false` | Treats metacharacters literally, preserving case and newline options |
+| `setNeverNewline(boolean)` | `false` | Excludes `\n` from literals, classes and dot. `\C` still matches it |
+| `setDotMatchesNewline(boolean)` | `false` | Lets `.` match `\n` (`(?s)`) |
+| `setNeverCapture(boolean)` | `false` | Treats all groups as non-capturing, named groups included |
+| `setCaseSensitive(boolean)` | `true` | Controls case-sensitive matching (`false` enables case folding) |
+| `setPerlClasses(boolean)` | `false` | Enables `\d`, `\s`, `\w` in POSIX mode |
+| `setWordBoundary(boolean)` | `false` | Enables `\b`, `\B` in POSIX mode |
+| `setOneLine(boolean)` | `false` | Makes `^` and `$` match only text start/end in POSIX mode |
+| `setExtendedUnicodeProperties(boolean)` | `false` | Outside POSIX mode, enables extended Unicode 18.0 `\p`/`\P` properties |
+| `setAnyByteEscape(boolean)` | `true` | Outside POSIX mode, controls whether `\C` is accepted (`false` rejects with `BAD_ESCAPE`) |
+| `setUtf8EmptyMatchBoundaries(boolean)` | `false` | Requires UTF-8 empty matches to fall on character boundaries |
+| `setEmptyMatchAfterMatch(boolean)` | `true` | Controls whether repeated searches return an empty match where the previous match ended |
+| `setMaxMemory(long)` | 24 MiB | Sets the positive [memory budget](../MEMORY_USAGE.md#the-memory-budget) in bytes |
+| `setByteFrequencies(ByteFrequencies)` | `uniform()` | Sets the [byte distribution](../REGULATOR_API.md#byte-frequencies) for literal probe selection |
+| `setGenerateBytecode(boolean)` | `false` | Enables [generated bytecode](../REGULATOR_API.md#generated-bytecode) ([binding](../REGULATOR_API.md#binding-a-compiled-pattern)); Latin-1 and longest-match patterns are ineligible |
 
-The chainable options can also control the memory budget, syntax mode, encoding,
-literal parsing, newline behavior, captures, case sensitivity, Perl classes,
-word boundaries, one-line mode, and leftmost-longest matching.
-
-`setNeverCapture` makes every group non-capturing, named groups included,
-where upstream RE2's parser keeps named groups capturing.
-
-`setExtendedUnicodeProperties(true)` resolves `\p` and `\P` names as the Rust
-language does; see [Supported constructs](#supported-constructs).
-
-`setAnyByteEscape(false)` rejects RE2's `\C` any-byte escape in both UTF-8
-and Latin-1 modes; in UTF-8 mode, that keeps non-empty matches from consuming
-raw bytes inside multi-byte UTF-8 characters.
-
-`setUtf8EmptyMatchBoundaries(true)` makes a UTF-8 search skip an empty match,
-such as `\B`, that splits a valid multi-byte character, or fail it when the
-search is anchored. The characters are those of the whole Slice for a one-shot
-search and of the region for a matcher. The search filters the match it
-selected, so a skipped empty alternative can shadow a `\C` alternative at the
-same offset; pair the option with `setAnyByteEscape(false)` so no match on
-valid UTF-8 input can split a character of the search context. A matcher's
-region edges count as boundaries, so a caller who needs whole-Slice boundaries
-must not start or end a region inside a character. A search that finds an
-empty match splitting a character searches again one byte later, so one search
-of a pattern that can match empty can take time quadratic in its input.
-`FilteredRe2` honors the option when it verifies candidates. A UTF-8 `Re2Set`
-in `FIND` mode reports no spans to filter, so with this option its `add`
-rejects a pattern whose structure allows an empty match.
-
-`setEmptyMatchAfterMatch(false)` makes `RegexpMatcher.find()` and the pattern's
-`count()` and `forEachMatch()` skip an empty match at the end offset of the
-previous match, as `replaceAll()` and upstream RE2's `GlobalReplace` do. On
-malformed UTF-8, each still steps past an empty match as it does without the
-option. By default they keep the JDK's rule and return that empty match.
-`Re2Set` ignores this option.
-
-`setByteFrequencies` chooses which literal byte an unanchored search scans for;
-it affects speed, not results. It also ranks the folded byte pairs and folded
-runs that case-insensitive prefix scans probe, and decides whether a find scans
-for a folded run behind a leading assertion's literal in place of that literal,
-using English text frequencies under the default. See
-[Byte frequencies](../REGULATOR_API.md#byte-frequencies).
-
-`setGenerateBytecode` compiles an eligible pattern's scan plan
-into its own class; it also affects speed, not results. Latin-1 and
-longest-match patterns have no scan plan, so the option leaves them unchanged.
-See [Generated bytecode](../REGULATOR_API.md#generated-bytecode). Compilation
-copies the pattern and snapshots the option values.
-
-`Re2.parse(pattern, options)` applies the same syntax options to check a
-pattern and read its capture metadata without compiling it; see
-[pattern validation and capture metadata](../REGULATOR_API.md#pattern-validation-and-capture-metadata).
+See [Shared regex options](../REGULATOR_API.md#shared-regex-options) for the
+three engine options. Byte frequencies and generated bytecode can change
+performance without changing match results.
 
 ## Unsupported features
 
-RE2 intentionally excludes constructs such as backreferences, lookaround,
-atomic groups, possessive quantifiers, recursive patterns, conditionals, and
-embedded code. `\G`, `\Z`, and `\R` are also not part of the RE2 language.
+In default Perl mode, `Re2` rejects these patterns with `RegexpParseException`:
 
-See the [RE2 syntax reference](https://github.com/google/re2/wiki/Syntax) for a
-complete syntax table. See
-[Unsupported Regular-Expression Features](UNSUPPORTED_FEATURES.md) for why
-these features are absent today and how future support would be evaluated.
+- `BAD_ESCAPE` — backreferences (`\1`–`\7` alone, `\8`, `\9`, `\k<name>`),
+  `\G`, `\Z`, `\R`, `\X`, and `\C` with `setAnyByteEscape(false)`
+- `BAD_PERL_OP` — lookaround (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`),
+  atomic groups `(?>...)`, conditionals, recursive calls `(?R)`, embedded
+  code `(?{...})` and unknown flags such as `(?c)`, `(?d)`, `(?u)`
+- `BAD_REPEAT_OP` — possessive quantifiers (`*+`, `++`, `?+`, `{n,m}+`) in Perl
+  mode
+- `REPEAT_SIZE` — repetition counts above 1,000, or nested counts expanding past
+  1,000
+- `BAD_UTF8` — invalid UTF-8 in a UTF-8-mode pattern
+
+Exceeding the memory budget throws `RegexpCompileMemoryLimitException`. There is
+no fallback to another language. See
+[Unsupported regular-expression features](UNSUPPORTED_FEATURES.md) for the
+cross-language error matrix and policy.
+
+## Differences from upstream RE2
+
+Regulator departs from pinned upstream RE2 (commit
+`972a15cedd008d846f1a39b2e88ce48d7f166cbd`) in these documented cases:
+
+1. **Unicode 18.0 vs. 15.1.** Upstream RE2's generated tables use Unicode 15.1.
+   Scripts, characters, and simple case folds added after 15.1 (such as Garay,
+   Jurchen, Proto_Cuneiform, Seal, and U+1DF95 folding to `ß`, so
+   `(?i)[\x00-\x{FFFD}]` also matches U+1DF95) match only in Regulator, and
+   reclassified code points (such as U+0295 from `Ll` to `Lo` and U+1171E from
+   `Mn` to `Mc`) follow Unicode 18.0.
+2. **Explicit letter pairs in alternations.** Regulator keeps `[Kk]` as its two
+   letters inside an alternation: `[Kk]|x` does not match the Kelvin sign,
+   whereas pinned upstream RE2's alternation factoring widens the pair to its
+   full case-fold orbit.
+3. **`setNeverCapture(true)` on named groups.** Regulator makes named groups
+   non-capturing too (`(?P<name>a)(b)` has zero capturing groups); upstream's
+   parser keeps named groups capturing.
+4. **Opt-in Regulator extensions.** `setExtendedUnicodeProperties(true)`,
+   `setAnyByteEscape(false)`, `setUtf8EmptyMatchBoundaries(true)`, and
+   `setEmptyMatchAfterMatch(false)` are Regulator additions.
+5. **Matcher and count empty-match rule.** Upstream RE2 has no matcher or
+   `count` API. Its only all-match loop is `GlobalReplace`. Regulator's
+   `RegexpMatcher.find()`, `count()`, and `forEachMatch()` permit one empty
+   match where the previous match ended by default (the JDK rule), while
+   `replaceAll()` follows `GlobalReplace`. Use `setEmptyMatchAfterMatch(false)`
+   to match that empty-match rule in iteration.
+6. **Memory budget and `Re2Set` guarantee.** Regulator defaults to a 24 MiB
+   [memory budget](../MEMORY_USAGE.md#the-memory-budget) (upstream defaults to
+   8 MiB `max_mem`). `Re2Set.Builder.build()` rejects sets without room for
+   everything a DFA cache reset must restore. Once a set builds, its searches
+   never fail for lack of memory.
+7. **`FilteredRe2` atoms.** Extracted atoms can be longer than upstream
+   `FilteredRE2`'s and are numbered differently; see
+   [Prefilter Atoms](../../../REGULATOR_DECISIONS.md#prefilter-atoms).
