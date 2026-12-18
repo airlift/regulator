@@ -7,15 +7,21 @@ hyphen-separated description shorter than 30 characters.
 
 Commit subjects are capitalized imperative phrases, at most 50 characters,
 without a trailing period. Separate an optional body with a blank line and
-wrap it at 72 characters. Explain the reason for the change rather than
-repeating the diff. Do not include AI tools as co-authors.
+wrap it at 72 characters. Explain why the change is needed. Do not
+include AI tools as co-authors.
+
+The [PR check](../.github/scripts/check-commit-descriptions.py) allows
+some slack. It checks the bodies of non-merge commits and rejects ordinary
+text over 79 characters per line. It exempts fenced code, quoted lines
+starting with `>`, and recognized trailers. Lines with URLs or unbreakable
+tokens over 79 characters pass if the remaining words fit.
 
 ## Commit structure and verification
 
 Keep each commit a coherent change that builds and passes its tests. Include
 the tests for a feature or repair in the same commit. Separate an independent
-refactor when that makes review easier; do not split code from its correctness
-evidence just to make smaller commits.
+refactor when that makes review easier. Keep code and its correctness
+evidence together.
 
 Fold repairs into the earliest owning commit where the corrected form is
 coherent. After rewriting, check the affected intermediate commits and verify

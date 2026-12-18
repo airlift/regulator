@@ -1,73 +1,47 @@
 # RE2 porting workflow
 
-Use this workflow when changing Regulator's RE2 implementation. The
-[test map](TEST_MAP.md) records upstream coverage, and the
-[maintenance guide](../MAINTAINING_REGULATOR.md) defines the required checks.
+Pinned RE2 defines RE2 syntax and matching and is the default for the
+shared engines. Do not infer RE2 behavior from Java's `Pattern`. Porting
+RE2's C++ API to Java may change the shape of a call. Preserve which bytes
+match, capture boundaries, parse behavior, and resource fallbacks.
+
+For other frontends, check the [language authority](../../REGULATOR_DECISIONS.md#language-authorities)
+and documented exceptions. For example, the current JDK's code defines the
+supported Java subset.
 
 ## Before changing code
 
-1. Read the corresponding source at pinned upstream commit
-   `972a15cedd008d846f1a39b2e88ce48d7f166cbd`.
-2. Read [`REGULATOR_DECISIONS.md`](../../REGULATOR_DECISIONS.md) and
-   [`MAINTAINING_REGULATOR.md`](../MAINTAINING_REGULATOR.md).
-3. Identify the public behavior and every engine or encoding affected.
-4. Add an upstream-grounded failing test before fixing a correctness defect.
+1. Find the corresponding file [below](#source-mapping) and read it at the
+   [pinned revision](../README.md#upstream-source). Check the
+   [decisions](../../REGULATOR_DECISIONS.md) for intentional differences.
+2. Identify the public operation, engines, encodings, and other languages
+   the change reaches. Follow the [correctness gate](../MAINTAINING_REGULATOR.md#correctness-gate)
+   and write a failing test that exercises the affected path.
+3. Keep production changes in `io.airlift.regulator` unless integration
+   requires otherwise. Keep parser, compiler, and runtime details internal
+   unless the API needs them. Follow the [coding standards](../coding-standards.md),
+   do not retain C++ port artifacts merely to resemble upstream, and preserve
+   stack safety and allocation behavior for non-capturing calls.
 
-Do not infer behavior from Java's `Pattern`; pinned RE2 is the semantic source of
-truth. Java API adaptations may change the shape of a call, but not matching,
-capture, parse, or fallback behavior.
+## Choosing a test
 
-## Verification loop
+- For a known pattern and input, extend the cases run through `Tester`.
+  The [test map](TEST_MAP.md#differential-coverage) lists the engines,
+  match modes, and windows it compares. Also check many-match searches,
+  malformed bytes, NUL, and unmatched or excess capture slots as applicable.
+- For native expectations, use the [RE2 golden generator](../../tools/re2-golden/README.md).
+  Encode arbitrary bytes as hex. Commit stable inputs and JSONL expectations.
+  The native helper is optional and runs outside Maven and CI.
+- For random patterns, use `TestingDifferentialFuzzer`. It compares compile
+  variants, checks a live oracle when enabled, and shrinks disagreements
+  for replay. See [fuzz tests](../testing.md#fuzz-tests).
 
-Run the narrowest relevant tests while developing, then run the complete RE2
-selector before committing:
-
-```bash
-# One class
-./mvnw "-Dtest=TestUpstreamParseDump" test
-
-# All RE2 tests
-./mvnw "-Dtest=**/regulator/**/Test*" test
-
-# Repository release gate
-./mvnw clean install
-```
-
-Correctness tests must assert outcomes, state transitions, or selected execution
-paths. Wall-clock thresholds are not correctness tests.
-
-## Pinned native oracle
-
-`tools/re2-golden/` builds a small native helper from exact RE2 and Abseil
-revisions fetched into `target/`. It is optional and is not run in CI.
-
-```bash
-cd tools/re2-golden
-./build.sh
-```
-
-Use hexadecimal inputs for arbitrary pattern and text bytes. Commit stable input
-cases and generated JSONL expectations, not the fetched source or build output.
-See `tools/re2-golden/README.md` for modes and fixture formats.
-
-## Differential coverage
-
-When behavior can vary by execution path, compare as many of these as apply:
-
-- UTF-8 and Latin-1 parsing
-- first, longest, full, and many-match execution
-- anchored and unanchored searches
-- full and non-zero context windows
-- malformed UTF-8 and NUL bytes
-- unmatched and excess capture slots
-- public `Re2`, DFA, NFA, BitState, OnePass, and testing Backtrack
-
-`io.airlift.regulator.Tester` is the shared differential harness for RE2's
-engines: it runs chosen patterns and inputs through each engine and compares
-them. Extend it instead of creating a standalone diagnostic program.
-`TestingDifferentialFuzzer` serves the language fuzzers instead: it generates
-random patterns and inputs, compares a language's compile variants with one
-another and with its oracle, and shrinks each disagreement to a replay line.
+Run focused tests first, then the [full suite](../testing.md) before
+committing. Use deterministic assertions for results, state changes, and
+routes. Apply the [performance gate](../MAINTAINING_REGULATOR.md#performance-gate)
+separately. Keep build output, fetched sources, profiles, and exploratory
+results out of the change. Follow the [documentation rules](../README.md#documentation-rules)
+for decisions and evidence.
 
 ## Source mapping
 
@@ -86,20 +60,3 @@ another and with its oracle, and shrinks each disagreement to a replay line.
 | `Re2Set.java` | `re2/set.cc`, `re2/set.h` |
 | `FilteredRe2.java`, `FilteredPatterns.java`, `Prefilter.java` | `re2/filtered_re2.cc`, `re2/prefilter.cc` |
 | test-scope `Backtrack.java` | `re2/testing/backtrack.cc` |
-
-## Scope and review
-
-- Keep production changes within `io.airlift.regulator` unless integration
-  explicitly requires otherwise.
-- Follow project naming and comment guidance; do not retain port artifacts merely
-  to resemble C++ source.
-- Preserve stack safety and non-capturing allocation behavior while cleaning code.
-- Treat parser/compiler/runtime internals as implementation details unless the
-  public Java API requires them.
-- Keep generated output, fetched dependencies, raw profiles, and campaign scratch
-  out of the initial PR. Retain reproducible inputs and concise conclusions.
-- Record a decision only for a current intentional deviation. Superseded designs
-  remain available in Git history.
-
-Performance changes require direct path tests and later benchmark qualification,
-but performance measurements are a separate campaign from correctness auditing.
