@@ -95,7 +95,7 @@ final class WindowLiteralSearch
     // the measured rows that win: tom-river and holmes-cochar-watson in Rust bytes mode, Unicode
     // on or off, and RE2. Back-to-back failing occurrences, as in synthetic/window-dense-fail,
     // peak at about 1.3 per byte passed and fall back after two or three occurrences. "Window
-    // Literal Search" in REGULATOR_DECISIONS.md records the counts.
+    // Literal Search" in REGULATOR_DECISIONS.md explains the work limit.
     static final int ANCHORED_WORK_ALLOWANCE_BYTES = 64;
     // The work one anchored try costs beyond the bytes it reads. On window-dense-fail, per text
     // byte, the tries read 6.27 bytes and made 0.395 tries, and the search took 8.4 times the

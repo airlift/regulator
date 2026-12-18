@@ -2954,1657 +2954,964 @@ adaptive state; that is left to a separate decision.
 
 ### Minimum Inner Literal Search Window
 
-A line-by-line search calls the matcher once per line, and most lines are
-short. A matcher's or full-Slice find whose search window is shorter than the
-inner literal search's minimum runs the ordinary engine, except that a gated
-one-byte search first rejects windows without a gate-passing hit. A whole-text
-count of a shorter text does not run the search either, except for a literal
-set as below. A matcher's find or a full-Slice boolean find first takes the
-[short-window required bytes reject](#short-window-required-bytes-reject) where
-the pattern keeps required bytes, which a ranged find and `findInto` do not;
-`.{0,2}(Tom|Sawyer|Huckleberry|Finn)` keeps none, and a count never checks
-them. The search owns each window from its minimum. A one-of set of two or
-three distinct bytes checks only the windows below both that minimum and 256
-bytes, except where only the class-run proof admits the search: an otherwise
-eligible pattern also checks windows of 256 bytes or more for the bytes, as
-[long windows](#required-literal-absence-on-long-windows) describes. A single
-required byte and a literal of two or more bytes keep their check of every
-window below 256 bytes, the byte with a scan as cheap as the search's
-single-byte scan: a check that changed with line length cost 4–6% on naturally
-mixed line lengths, 1.06x the time without required bytes on r9g and 1.04–1.06x
-on r8i for lh3lh3 lines under 128 bytes, although each length range alone tied.
-Where the pattern qualifies under
-`CompiledPattern.runsInnerLiteralSearchFirst`, a gated one-byte search, which
-checks every window, replaces the check of its own byte: it runs first in the
-ordinary engine's full-Slice boolean find, and the pattern keeps no single
-required byte for it. A check that passes never decides the line and costs
-about 100 instructions per line, so with it lh3lh3's date lines of 64 to 127
-bytes, which hold `/`, took 1.08–1.12x their time without the check, while the
-search's scan decides the line itself. The search falls back where its first
-gate-passing hit lies within 64 bytes of the line's start, too close to repay
-its reverse search and anchored confirmation; where a later hit lies in text a
-confirmation read; where its bounded reverse search would read back past the
-previous candidate; and where a DFA fails, as on a byte it cannot decode or
-past its memory. A fallback runs the ordinary engine's forward DFA and, where
-that DFA fails, its submatch engines, without searching again, or, while
-boolean searches skip a DFA that
-[thrashed](#count-fallback-after-repeated-bails), answers from the position
-automaton without the DFA. Entering the ordinary engine there instead, which
-ran the search a second time, took 1.08–1.11x the time without the search first
-on lh3lh3's email lines of 64 to 127 bytes, whose first gate-passing hit mostly
-lies near the start; running those steps directly takes 0.97–0.99x.
+For `[a-zA-Z]+ing`, search for `ing`, run the prefix DFA backwards
+to the leftmost possible start and confirm the whole pattern there. This
+adapts the Rust regex crate's reverse inner search. Use exact ASCII literals
+up to 64 bytes, excluding a one-byte literal that is a letter, digit or
+whitespace. A set has two to eight members of 3 to 64 bytes. Like the crate's
+Teddy prefilter, the set filter needs three bytes per member. Build it with
+English byte frequencies and groups of one bit, as in the [start literal
+filter](#start-literal-filter). Verify hits against the set. The length limit
+bounds repeated reads at overlapping hits.
 
-A matcher's find of such a pattern enters the ordinary engine with no
-required-bytes check; ranged find, `findInto`, and count never checked. Where
-the required bytes differ from the inner literal, as `\w+:[a-z]+@` searches for
-`:` but requires `@`, the pattern keeps them and never runs the search first,
-and a window too long for the check runs the search when it holds the literal
-but none of the bytes, as it did before such a pattern kept one-of bytes.
-A literal kind's minimum is where its scan measured faster than the DFA. The
-minimums were measured in A/B rounds on r9g and r8i Spot hosts, rebar on one
-host of each and JMH average time on one or two, in chunks of English text cut
-to each window length.
+Look past the first element of the concatenation. Skip folded literals,
+sets without a usable filter and unproved pairs. The first exact literal
+or usable set decides, even if its length, common-byte exclusion or proof
+rules it out. Omit the search if the reverse prefix DFA cannot initialize.
 
-- A [class pair](#inner-literal-class-pairs) and a one-byte literal search from
-  64 bytes. With a 1024-byte minimum, finds of `\s[a-z]+[?!.]["']` in windows of
-  64 to 1023 bytes took 2.0 to 3.0x the pair scan's time on r9g and 1.4 to 2.4x
-  on r8i, and lh3lh3's date lines of 64 to 127 bytes, searched for `/`, took
-  1.37x on r9g and 1.43x on r8i, its email lines, for `@`, 1.15x and 1.30x.
-- A single literal of two or more bytes searches from 96 bytes. Its
-  word-at-a-time scan took 5 to 15% longer than the DFA in 63- to 65-byte
-  windows for `ing` in `[a-zA-Z]+ing`, about the same at 96 to 100 bytes, and 5
-  to 13% less at 127. A 128-byte minimum left `\w+\s+Holmes` up to 7% slower
-  than the search in 112- and 127-byte windows on r9g.
-- A literal set searches from 256 bytes, where its scan takes the scalar filter
-  below the vector byte-set scan's cutoff,
-  `Dfa.MIN_SMALL_BYTE_SET_VECTOR_SEARCH_BYTES`, 1024 bytes. The crossover
-  depends on the set: in 300- to 1023-byte windows the DFA took up to 1.18x the
-  search's time for `[a-z](?:ing|ment)` on r9g, and between 0.90x and 1.07x on
-  r8i, while the search of `\s[a-z]{0,12}(?:ing|ment)\s` took 1.2 to 1.8x the
-  DFA's time at every length below the cutoff. Finds through both searches
-  took 1.5 to 2.7x the DFA's time in 64- and 128-byte windows. A count of such
-  a set searches from 64 bytes, as before these minimums: one count search
-  continues across many matches, so its scan pays off sooner, while each find
-  starts a fresh search. Counts of `[a-z](?:ing|ment)` on 64- and 128-byte
-  texts took 1.09 to 1.22x the search's time on the DFA on r9g, and 0.90 to
-  0.95x on r8i.
-- A literal set behind a class run that only the [class-run
-  proof](#inner-literal-class-run-prefix) admits searches from the vector
-  cutoff. Below it, finds of `.{0,2}(Tom|Sawyer|Huckleberry|Finn)` through the
-  search took 1.8 to 2.4x the DFA's time in windows of 300 to 1023 bytes on r9g
-  and 2.5 to 2.7x on r8i. Without the class-run proof the pattern ran on the DFA
-  at every length, so the higher minimum keeps it there below the cutoff. A
-  single literal or class pair behind such a run keeps its kind's minimum:
-  `[a-zA-Z]+ing` and `\w+[?!.]["']` ran in 0.19 to 0.32x the DFA's time from 300
-  bytes.
+The crate's proofs allow a single literal with a byte the prefix cannot
+consume, a fixed byte length for the prefix or a required class at either
+end of the prefix disjoint from the rest and from all literal bytes.
+Ignore empty elements at the ends. Regulator also proves cases with
+class pairs and class runs. Randomized tests compare the resulting
+searches with the ordinary engine.
 
-Short windows were once checked for the literal, a window without it having no
-match. On short lines that cost more than it saved: a matcher's find loop
-probed the start of each window for the literal ahead of its cursors, and a
-window whose start lacked it then ran the inner literal search, which scanned
-those bytes again, where a literal set's filter costs more than the DFA cursor
-on a short line. With `.{0,2}(Tom|Sawyer|Huckleberry|Finn)` admitted to the
-search, a grep-style find per line of `sherlock.txt` (45 bytes on average) took
-1.7x the base's 97 ns a line on r9g and 2.4x its 90 ns on r8i, with rebar on
-one Spot host of each; `[a-zA-Z]+ing` took 7% longer, and a 58-byte count-spans
-row of `[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ.*` 15 ns longer. A gated one-byte
-search keeps that check in a find window below 64 bytes, so a window whose hits
-all fail the gates has no match without the forward DFA: 41,614 of lh3lh3's
-43,452 date lines under 64 bytes that hold `/` are rejected that way.
+The scan must save enough DFA steps to pay for setup. Each find starts
+afresh, while one count can cover many matches. Below these minimums in
+bytes, use the ordinary engine. A gated one-byte find can reject even a
+shorter window if no hit passes its gates.
 
-A find loop probes a window of at least the minimum, or any window for a gated
-one-byte search, before its cursors, reading at most 63 bytes plus the longest
-literal's length, plus one byte for the gate after a hit. A literal hit that passes the byte gates and starts within 64
-bytes of the window start keeps the cursors, as the ordinary engine falls back
-there: the search could skip no more than those bytes, which cannot repay its
-reverse search and anchored confirmation. Any other window takes the inner
-literal search. A wider probe, which read up to 255 bytes plus the literal and
-failed a window it read whole without finding the literal, cost 7 to 9% on long
-find loops, since the search scanned again what the probe had read. It bought
-little: where a pattern keeps its literal of two or more bytes as required
-bytes, they already reject a window shorter than 256 bytes that lacks it.
+| Search | Find window | Whole-text count |
+| --- | ---: | ---: |
+| One byte or [class pair](#inner-literal-class-pairs) | 64 | 64 |
+| One longer literal | 96 | 96 |
+| Set needing the [class-run proof](#inner-literal-class-run-prefix) | 1,024 | 1,024 |
+| Other set | 256 | 64 |
 
-A single literal's scan over at least 1024 bytes, where vector support
-is available, uses the prefix scans' kernels and cutoff: the vector byte-set
-scan for a one-byte literal and the fused pair scan for a longer one. A shorter
-scan, including the find loop's probe, uses the word-at-a-time scan. A
-case-insensitive literal is not an inner literal; a pattern searches another
-exact literal, if any.
+With vector support from 1,024 bytes, a single byte uses the vector
+byte-set scan and a longer literal the fused pair scan. Otherwise both
+use word scans. The set filter is scalar below that cutoff.
 
-The earlier check of short windows was accepted with costs measured before RE2,
-Java, and Rust shared the fixed-width matchers, 3 hosts a side. The Rust
-`reallyreallyhard0-32` row checked a 32-byte window per call and took 1.067x the
-base's time native and 1.062x safe on r9g, and 1.095x and 1.107x on r8i; it
-stayed ahead of the Rust crate, at 0.70x of its time on r9g and 0.77x on r8i.
-Everyday email reused contains took 1.049x on r8i native, because every email
-holds `@` and the check never ruled one out; r9g and r8i safe tied. Holmes,
-`around-holmes-english` in Rust, took 1.216x native and 1.126x safe on r8i, a
-row that already lost to the crate. These rows have not been measured since
-short windows stopped running the search.
+**Avoiding repeated work.** When a matcher can use a cursor, it first probes
+eligible windows. It reads at most 63 bytes plus the longest literal and a
+possible following gate byte. If the first hit that passes the [byte
+gates](#inner-literal-byte-gates) starts less than 64 bytes from the window
+start, keep the cursors. The search itself falls back on the same near hit.
+Also fall back when a later hit lies in text a confirmation already read, the
+reverse search would read back past the previous candidate's literal end or a
+DFA fails after retry. After fallback a count resumes the search at the first
+match end whose next candidate is not near, even on a tail below the
+whole-text minimum.
 
-For that check, a separate scan for short windows cost more on short lines.
-Email reused contains took 1.9 ns more than the base on r9g native and 4.0 ns
-more on r8i native, against 0.4 ns and 1.9 ns with the shared scan, and
-lh3lh3's short date lines gave back 6 to 7 points on r9g safe. Holmes tied the
-base on Graviton, 1.012x native, only because of how C2 then compiled the shared
-scan: the same check on an earlier base ran it 1.66x slower. A later change to
-the shared scans or their callers must therefore measure Holmes on r9g again.
+A full-Slice boolean find on the ordinary route can run a gated one-byte
+search first, after rejecting inputs below 4 KiB that are shorter than the
+shortest match.
+Require a pattern that cannot match empty, no anchor or required prefix,
+DFA-supported assertions, no whole-input capture or word-run matcher and
+no other retained required bytes. Drop the redundant check for the same
+byte, including on matcher finds.
+`\w+:[a-z]+@` can search for `:` but keep `@`, so it checks that byte first
+where the [window limits](#short-window-required-bytes-reject) allow. It never
+runs the inner search first. On windows of at least 256 bytes it can still run
+that search with `:` present and `@` absent.
 
-Since long inner literal searches moved to the fused pair scan, Holmes runs
-through that scan. Inlined, C2 copied the scan's vector loop into the callers it
-compiled, and which copy each language ran followed its profiles and compile
-order: on r9g, `\b\w+\s+Holmes\s+\w+\b` over the whole text took 33 us in some
-languages and 59 us in others, where the copy sat inside the ordinary engine's
-large match compile and spilled registers on every iteration. The scan now runs
-out of line, as [Literal Prefix Vector Scan](#literal-prefix-vector-scan)
-records. Measured with JDK 25 on a form of that loop that compared and ANDed
-on every platform, the row took 31 us on r9g in all four languages and in every
-fork, and on r8i, which keeps that form, 0.70x the inlined scan's time. On
-r9g's XOR form, the row takes 17.6 us in all four languages. A form that kept
-the earlier loop and moved its scalar tail into the method only to keep it out
-of line ran at 42 us on r9g.
+After a search-first fallback, go directly to the forward DFA, the submatch
+engines on failure or the position automaton on a [boolean
+skip](#count-fallback-after-repeated-bails).
+
+**Costs and alternatives.** In 2.1 development on r8i, the DFA took
+0.90 to 0.95x the search's time counting `[a-z](?:ing|ment)` on 64-
+and 128-byte texts. The search won on r9g. On 300- to 1,023-byte windows,
+finds can lose on r8i for that pattern and on both hosts for
+`\s[a-z]{0,12}(?:ing|ment)\s`.
+
+- A 1 KiB minimum slows `\s[a-z]+[?!.]["']` and lh3lh3 date and email
+  on r9g and r8i.
+- The word scan loses on 63- to 65-byte `[a-zA-Z]+ing` windows on both hosts.
+- Waiting to 128 bytes loses on `\w+\s+Holmes` at 112 and 127 bytes on r9g.
+- Both `ing|ment` sets lose on 64- and 128-byte finds on both hosts.
+- Earlier scans of `.{0,2}(Tom|Sawyer|Huckleberry|Finn)` lose below 1 KiB
+  on both hosts, including grep on `sherlock.txt`.
+- Checking for the literal below the minimum slowed `[a-zA-Z]+ing` and the
+  58-byte `[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ.*` count-spans row on r9g and r8i.
+- Probing 255 bytes repeats work on long find loops.
+- Varying the single-byte check by length slows mixed short lh3lh3 lines
+  on both hosts.
+- Rechecking `/` slows lh3lh3 date lines of 64 to 127 bytes.
+- Reentering the search after fallback slows lh3lh3 email lines of 64 to
+  127 bytes.
+
+Checking below the minimum also slowed Rust `reallyreallyhard0-32` on both
+hosts, Everyday email reused contains on r8i native and Rust
+`around-holmes-english` on r8i, already behind the crate. These costs are
+unconfirmed for current routes. A separate scan for that check hurt native
+email on both hosts and lh3lh3 date on r9g safe.
+
+Keep the [fused scan out of line](#literal-prefix-vector-scan). Inlining it
+cost time on r9g and r8i. On r9g, C2 copied the loop into callers and some
+copies spilled registers. Across languages `\b\w+\s+Holmes\s+\w+\b` ran up to
+1.8x apart. Keeping the older loop and moving only the scalar tail into the
+method was slower on r9g. Changes to shared scans or their callers require
+another Holmes measurement on r9g.
 
 ### Inner Literal Class Pairs
 
-The Rust crate's reverse inner strategy searches only for a literal or a set of
-literals. The inner literal search also takes two adjacent elements that each
-consume exactly one ASCII byte from at most three, at least one of them matching
-more than one byte, when English text rarely holds the pair. The product of the
-two sides' English text byte probabilities, whatever frequencies the pattern was
-compiled with, must be under 0.002: assuming independent bytes, the pair is
-estimated below once in 500 bytes. Each hit may pay a reverse search and an
-anchored confirmation, so a commoner pair could stop the scan about as often as
-the start-byte scan it replaces. In `["'][^"']{0,30}[?!.]["']` the pair is
-`[?!.]["']`, searched as the set of its six two-byte members with a counted
-vector loop that tests each side against its bytes, in the mask form
-[Candidate Masks on SVE](#candidate-masks-on-sve) selects.
+In `["'][^"']{0,30}[?!.]["']`, search for the six pairs in `[?!.]["']`.
+Following Hyperscan's double shufti, test each side against one to three
+exact ASCII bytes, with at least two choices on one side. Use a scalar
+loop or, from 1,024 bytes with vectors, a counted loop with the selected
+[candidate masks](#candidate-masks-on-sve). The product of the two sides'
+English byte probabilities must be below 0.002 regardless of the caller's
+frequencies. A more common pair could stop as often as the start-byte scan it
+replaces. Each stop can cost a reverse search and an anchored confirmation.
 
-None of the crate's proofs admits such a pattern. The
-[class-run proof](#inner-literal-class-run-prefix) admits a pair behind a run of
-one class, as in `\w+[?!.]["']`, and for any other prefix the pair has its own:
-the prefix's first element that does not match only the empty string consumes
-exactly one ASCII byte, no later prefix element can consume a member's last
-byte, and no member holds one of those bytes before its end. An earlier match
-that spanned a later candidate would then need its prefix to consume that
-candidate's last byte, which only the one-byte opener could, and the opener lies
-before the candidate. A pair no proof admits is skipped, so a later literal can
-still decide. This is a performance-only deviation: in a find, and in a count
-that takes the full confirmation, the reverse prefix DFA and the anchored
-forward DFA still decide every candidate, a count that
-[ends at the literal](#inner-literal-counts-to-the-literal-end) asks the
-reverse DFA alone, and randomized tests compare the results with the ordinary
-engine.
+Try the ordinary inner literal proofs and the
+[class-run proof](#inner-literal-class-run-prefix).
+A pair has one more proof. After leading empty elements, the prefix starts
+with one ASCII byte. Only that opener may consume a final byte of any pair,
+and no first byte of a pair is a final byte. An earlier match using a
+later hit would have to cover the first hit's last byte after its opener,
+either in the prefix or at the start of the next pair. Both are impossible.
+Skip an unproved pair so a later literal can qualify. The DFAs still decide
+each candidate, with the reverse DFA alone sufficient for some
+[counts](#inner-literal-counts-to-the-literal-end).
 
-Measured 3 hosts a side with compare and AND on both platforms,
-`quotes-bounded` takes 0.54x the time of the start-byte scan on r8i and 0.74x on
-r9g, and `sherlock/quotes` 0.71x and 0.98x.
+In 2.1 development on r8i with compare and AND, `quotes-bounded` took
+0.54x the time of the start-byte scan.
 
 ### Inner Literal Byte Gates
 
-The inner literal search skips a hit before either DFA runs when a byte beside
-it, or up to four before it, cannot be one of a match. The byte before the hit must be one that can end
-the prefix: one the reverse prefix program can consume first. Taking them from
-the program gates any prefix that cannot match the empty string, such as the
-digits that end the day and month of
-`([0-9][0-9]?)/([0-9][0-9]?)/([0-9][0-9]([0-9][0-9])?)`, or Rust's Unicode
-`\w`, which ends a character of more than one byte with a continuation byte.
-The same walk of the program gives the bytes up to three further back, as
-Hyperscan's Rose lookaround checks several offsets around a literal: two bytes
-before the `Holmes` of `\w+\s+Holmes` is whitespace or a word byte. The walk is
-sound because it reads the byte program the reverse DFA runs, so encoding,
-malformed UTF-8, and case folding are already in its bytes, and because it only
-widens a set: it unions every thread's bytes at each offset, reads assertions,
-captures, and no-ops as matching the empty string, and stops before the first
-offset a thread can reach a match before, since a shorter match leaves that
-byte free. Each set it keeps is on a byte every match consumes, so a hit too
-near the window start for that byte is skipped too.
+Reject a hit before either DFA runs when a neighboring byte rules it out.
+Hyperscan's Rose checks several offsets this way. The Rust crate's
+prefilter can similarly search for `ing\s` to skip `kingdom`.
 
-The byte after a literal, or a set whose members share one length, must lie in
-the element after it when that element is a single ASCII byte class, alone or
-repeated at least once; elements that match only the empty string, such as
-`\b`, are looked past. The `\s` after `ing` in `\s[a-zA-Z]{0,12}ing\s` rules
-out the `ing` of `kingdom`, as the crate's prefilter does by searching `ing\s`.
-A `\b` or `\B` among the elements looked past, right after a literal whose last
-bytes are all word bytes or all not, says whether the next character is a word
-character. Every language's boundary reads an ASCII character as a word
-character exactly when it is `[0-9A-Za-z_]`, whatever its Unicode or Java
-options, so the gate narrows the class after it to those ASCII bytes, or, with
-no class there, is the gate itself. A byte past ASCII may begin, or continue, a
-character of either kind, so it passes, and so does the window's end, where
-the boundary reads the context; the class gate, on a byte the match consumes,
-still fails both. Rust's start, end, and half boundaries give no gate. For
-rebar's `leipzig/word-ending-nn`, `\b\w+nn\b`, whose gate before `nn` is
-dropped since it holds `n`, the gate after it rejects every hit followed by an
-ASCII word byte.
+- **Before the hit.** Walk the reverse prefix program for up to four bytes.
+  Union all threads' bytes at each offset, treating assertions, captures
+  and no-ops as empty. Stop before an offset any match could leave free.
+  This preserves encoding, malformed-input and folding rules. Every match
+  consumes each gated byte, so reject hits too near the window start to have
+  that byte. A date needs a digit before `/`, while a Unicode word may end in
+  a continuation byte.
+- **After equal-length hits.** Look past empty elements for a required
+  single ASCII byte or class, including a positive repeat. If all final
+  bytes agree on ASCII word membership (`[0-9A-Za-z_]`), a plain `\b`
+  or `\B` can narrow the class or supply the gate. Rust start, end and
+  half boundaries supply none. A boundary alone allows high bytes and
+  the window end because the context decides. A consumed class allows
+  neither.
+- Drop an adjacent gate admitting any corresponding literal edge byte.
+  It rarely helps inside runs such as words ending in `shing`. For
+  `\b\w+nn\b` this drops the check before `nn` but keeps the one after.
+  Keep deeper gates regardless of edge bytes and test them last. Adjacent
+  masks are fields, and the optional deeper array must fit the retained
+  budget.
 
-A skipped hit is no candidate. It leaves the bound on how far back the next
-reverse search may read where it was, since no reverse search ran; raising it,
-as a DFA rejection does, would make the second `ing` of `singing` fall back to
-the ordinary engine. Nor does it make the search fall back: the gates are
-checked before the rule that a first candidate near the search start falls
-back, and before the one that a candidate inside text a confirmation read
-does. The near-start check a find loop or count makes skips the same hits, so
-it agrees with the search. Checked after the near-start rule, a slash after
-a letter near the start of a short line sent the line to the ordinary engine
-although no date could end there.
+Skipped hits neither advance the reverse limit nor trigger the near-start
+or reread fallbacks. This keeps the second `ing` of `singing` eligible.
+The near-start probe skips the same hits without counting them. In the search
+itself, fall back after at least 64 rejections averaging fewer than eight
+bytes apart from the search start. The prefix before the triggering hit is
+then under eight bytes per rejection. Verification and lookahead may read
+beyond it. On `folly/awyer-inn-busted`, repeated `awyerinn` then `Sawyer\n`,
+one ordinary `[A-Z]` scan replaces repeated restarts. Without a start scan,
+`\b\w+nn\b` steps the DFA instead. A count can encounter another dense run
+after resuming. No other gated search in the measured rebar rows triggered
+this fallback.
 
-A dense run of skipped hits does make the search fall back: once it has
-skipped at least 64 hits, averaging fewer than 8 bytes apart since the search
-start. Dense rejected hits repeatedly restart the scan and test the gates, so
-the search uses this density heuristic to hand the window to the ordinary
-engine. For `awyer-inn-busted` the ordinary engine's start-byte scan for
-`[A-Z]` passes the run; a pattern without such a scan, such as `\b\w+nn\b`,
-steps the DFA over it instead. The prefix before the triggering hit is shorter
-than 8 bytes per rejected hit; literal verification and scanner lookahead can
-read beyond it. A count's ordinary
-engine hands back to the search at the first match end whose next candidate
-is not near; that near-start check does not count skipped hits, so a later
-dense run makes the search fall back again. Rebar's `folly/awyer-inn-busted`,
-`([A-Z]awyer|[A-Z]inn)[0-9\s]` over `awyerinn` repeated 10,000 times and then
-`Sawyer\n`, has a hit about every 4 bytes, each without the capital before
-it. Its count walked all 20,000 of them; it now falls back at the 64th, and
-the ordinary count's one range scan for `[A-Z]` reaches the match.
+In 2.1 development on r9g, adding deeper and boundary gates reduced
+`leipzig/word-ending-nn` count time to 0.368x the time with adjacent
+byte gates alone.
 
-Counted over every rebar row with a gated search, in RE2's Latin-1 and UTF-8
-modes, Java, Rust with and without Unicode, and Trino, by each row's model and
-by a count of the whole text, no other search falls back by this rule. Once 64
-hits were skipped, lh3lh3 `date`, counted as one text, averaged at least 10.1
-bytes between them, and its grep lines, some of them runs of slashes, skip at
-most 58 hits each; `mariomka/email`, `lh3lh3/email`, `word-ending-nn`, and
-the reverse inner email row averaged at least 105 bytes; and no search of the
-other rows, among them the Holmes and `ing` rows and
-`tom-sawyer-huckle-fin-prefix-long`, skipped 16 hits.
-
-A gate that holds the literal's own byte at that edge, of either case for a
-case-insensitive letter, is dropped. It borders runs of its own bytes, as
-`[a-z]` does before `shing` inside a word, so it passes nearly every hit and
-only adds its test. The gates further back are not dropped this way, and are
-checked only once the byte before the hit passes. The gates on the bytes next
-to a hit are held as words in the search itself, within the instance size the
-search's budget charges, which the gates further back and the flag for a gate
-that word boundaries alone set grow from 120 to 128 bytes; those further back
-take one long array the search's retained size counts, left out when it would
-not fit.
-
-A pattern without a gate keeps the search loop without the check, and a gated
-pattern runs a copy of the loop with it. With the check in one shared loop,
-patterns without a gate measured up to about 4% slower, on lh3lh3 uri
-(Graviton) and lh3lh3 email (Intel) before their prefixes were gated. The gated
-copy finds the first hit before it enters the loop, so a window without one,
-such as a long line without the literal or the tail a count has left, returns
-without paying for the loop's entry. When every line of a grep still ran the
-search, entering the loop for each one made lh3lh3 email 3–7% slower on Graviton
-and 5–7% on Intel than with no gate; lines shorter than the
-[minimum](#minimum-inner-literal-search-window) now skip the search, except that
-a gated one-byte search, as email's `@` is on the ordinary engine's route, first
-rejects those without a gate-passing hit. Measured 3 hosts a side, the one-byte
-gates take `ing-suffix-limited-space` to 0.78x on r8i and 0.83x on r9g,
-`ing-whitespace` to 0.78x and 0.77x, `before-after-holmes` to 0.71x and 0.76x,
-and `mariomka/email` to 0.91x and 0.90x. Measured with rebar 2 hosts a side on
-each platform, the gates further back and the `\b` gates take `word-ending-nn`
-counts to 0.368x on r9g and 0.342x on r8i, `tom-sawyer-huckle-fin-prefix-long`
-to 0.546x and 0.430x, and the Holmes rows, `before-holmes`,
-`before-after-holmes`, `reverse-suffix/holmes`, and `reverse-inner/holmes`, to
-0.91x–0.96x.
+- Checking gates after the near-start test sent short lines with a slash after
+  a letter to the engine even though no date could end there.
+- A shared loop slowed ungated lh3lh3 `uri` on Graviton and email on Intel.
+- Entering the gated loop even without a hit slowed lh3lh3 email on both.
+  Keep separate loops and find the first hit before entering the gated one.
 
 ### Inner Literal Counts To The Literal End
 
-A count needs each match's end, where the next search starts, but not its
-start. Where every match provably ends at its literal's end, the inner literal
-count confirms a hit with one earliest-match run of the reverse prefix DFA,
-which stops at the first start it reaches, and takes the literal's end as the
-match end. It skips the reverse search's run back to the leftmost start and the
-forward DFA. Find keeps its confirmation; the matcher also needs the start.
+A count needs the end to resume. Like Hyperscan's Rose `CHECK_PREFIX`,
+it can accept a hit as soon as the reverse prefix DFA finds **any** start.
+Use earliest mode on the cached longest-match DFA. Finds still recover
+the leftmost start and confirm forward.
 
-Let the count search from `b`, the previous match end. Let `M` be the match the
-ordinary engine finds, leftmost-first from `b`, with start `s*` and literal at
-`x*`. Let `L` be a hit that passes the byte gates, from which the reverse search
-finds some start `s >= b`, and whose next byte settles any following `\b`, where
-every earlier hit was rejected. The count takes `L`'s end as `M`'s end, which
-needs three things.
+All members must have equal length. After the literal allow only
+assertion-free empty elements and plain `\b` after ASCII word endings.
+For that boundary require a following ASCII non-word byte. At the window
+end or on any other byte use full confirmation.
 
-- **Every match ends at its literal's end.** All members have the same byte
-  length, and the elements after the literal are none, ones that match only the
-  empty string without an assertion, or `\b`, after a literal whose last bytes
-  are all ASCII word bytes. A `\b` holds when the byte after the hit is an ASCII
-  byte outside `[0-9A-Za-z_]`, which every language reads as a character that is
-  not a word character, and the count checks that byte, taking the full
-  confirmation for any other byte or the window's end. So a prefix match `[s,
-  L)` makes `[s, end of L)` a match, and `s* <= s`.
-- **`x* >= L`.** `M`'s literal is a hit with a start at or after `b`, which
-  passes every gate, since the gates hold for every match. Each earlier hit
-  failed a gate or had no start at or after `b`, or its forward confirmation,
-  run when the byte after it did not settle the `\b`, found no match there.
-- **`x* <= L`.** `M`'s prefix spans `[s*, x*)` with `s* <= s <= L`, so with
-  `x* > L` it would cover the start of the hit at `L`. Each proof below rules
-  that out. The count then ends at `L`'s end, as the ordinary count does, so it
-  never counts two overlapping matches: in `a Holmes Holmes`, the second
-  `Holmes` has no word starting at or after the first match's end.
+Let `L` be the first qualifying hit with a prefix starting at `s` since
+the last match end. The ordinary leftmost-first match starts at `s* <= s`.
+Its literal cannot precede `L` because each earlier hit failed a gate,
+reverse search or full confirmation. One of five proofs rules out a later
+literal, so both matches end together and the next count cannot overlap.
 
-Five proofs give `x* <= L`. Others admit a search, but not this. Each compares
-the prefix with the literal's exact bytes.
+1. The prefix cannot consume every distinct byte of a single literal.
+   Covering the hit would require all of them, even for an overlap, since
+   one period contains every distinct byte.
+2. A fixed byte length `k` puts the literal at `s* + k <= s + k = L`.
+3. A required final class is disjoint from the rest of the prefix and
+   all literal bytes. Require ASCII just before `L` or confirm fully.
+   A later hit would put the final run after `L` and force the rest of the
+   prefix to consume the byte at `L - 1`, a member of the final class. A
+   separator at the start alone fails this proof. `\s+\w+Holmes` spans `
+   xHolmesHolmes`.
+4. Under the [class-pair proof](#inner-literal-class-pairs), the prefix's
+   one-byte opener must precede the hit's last byte. No later prefix
+   element or pair's first byte can consume it.
+5. For a [class run](#inner-literal-class-run-prefix), require one literal,
+   a trailing `\b` and only word bytes among the class's ASCII members.
+   A later hit would put the following non-word byte in the run, at the
+   start of the same literal or inside an overlap whose period maps it
+   into the run. All three contradict word membership. Without `\b`,
+   `\w+ab` spans `xababab` despite the hit ending at `xab`.
 
-- A single literal the prefix cannot consume every byte of, the crate's first
-  proof: a prefix that covers the hit at `L` either holds the whole occurrence
-  or ends inside it at an overlapping occurrence, whose period then holds every
-  distinct byte of the literal.
-- A prefix of fixed byte length `k`: `x* = s* + k <= s + k = L`.
-- A required class `C` at the prefix's end, disjoint from the rest of the
-  prefix and from the literal's bytes, when the byte before the hit is ASCII,
-  which the count checks. `C` cannot hold the hit's first byte, an ASCII byte
-  that every compiled class reads as a character of its own, so `M`'s run of
-  `C` would start after `L`, and the rest of `M`'s prefix would cover `L - 1`.
-  But every prefix match ending at `L` ends with a character of `C`, and the
-  ASCII byte at `L - 1` is that whole character, which the rest of the prefix
-  cannot match. The separator at the prefix's start, which the crate's third
-  proof also accepts, gives no such bound: from the start of
-  ` xHolmesHolmes`, `\s+\w+Holmes` matches the whole text, past the first hit.
-- The [class-pair proof](#inner-literal-class-pairs): with `s* <= s`, the
-  prefix's one-byte opener lies before the hit's last byte, which only that
-  opener could consume.
-- The [class-run proof](#inner-literal-class-run-prefix) for a single literal
-  followed by `\b`, when every ASCII byte of the run's class is a word byte.
-  `M`'s run covers `[L, x*)`, which holds the hit's ASCII bytes, every ASCII
-  byte `M`'s run consumes is a word byte, and the byte after the hit is ASCII
-  but not a word byte. With `x*` past the hit's end the run covers that byte; at
-  the hit's end the literal starts with it, but the hit starts with a word byte;
-  inside the hit, `M`'s literal holds that byte at an offset the overlap's
-  period maps into `[L, x*)`. Without the `\b` the run proof gives no bound:
-  from the start of `xababab`, `\w+ab` matches the whole text, where the first
-  hit with a start ends after `xab`.
+Keep the near-start and reread rules. After a rejected candidate, limit
+the reverse read to the distance from its literal end, with a one-byte
+minimum. Fall back if still live at the limit. A failed combined search
+retries reverse and anchored searches separately.
 
-The earliest-match run is the reverse DFA's existing earliest mode, on the same
-cached longest-match DFA, so it adds no state. It keeps the search's bounds and
-fallbacks: it reads back no further than the previous candidate's literal end
-and falls back when still alive there, a DFA failure retries the two searches
-one at a time, and the near-start and reread rules run before it.
-
-Measured with rebar 2 hosts a side on each platform, over the byte gates alone,
-the route takes `literal-suffix-nosom` counts to 0.629x on r9g and 0.591x on
-r8i, `quotes-bounded` to 0.901x and 0.885x, `shing` to 0.918x and 0.935x, and
-`word-ending-nn` to 0.958x and 0.978x. `count-spans` rows that take the route
-lose at most 1.7% on r9g and 2.8% on r8i, within noise.
+In 2.1 development on r9g, `literal-suffix-nosom` counts took 0.629x
+the time with byte gates alone. Small `count-spans` losses on r9g and
+r8i were within noise.
 
 ### Inner Literal Class-Run Prefix
 
-The Rust regex crate's three proofs reject a variable-length prefix that can
-consume the literal, such as `\b\w+` in `\b\w+nn\b` or `.{0,2}` in
-`.{0,2}(Tom|Sawyer|Huckleberry|Finn)`, so such patterns ran the DFA over every
-byte. The inner literal search also admits a prefix of leading assertions and
-then one class repeated `{lo,hi}` times. Let an earlier match start at `s0`, its
-prefix ending at its own occurrence `g`, and let the prefix also match from `e`
-to an occurrence `h` that the scan finds first, with `s0 < e <= h < g`. The
-occurrence starts with an ASCII byte, which every compiled class reads as a
-character of its own, so `[s0, h)` is a shorter run of the class, and the
-assertions are judged at `s0` as for the earlier match. The prefix matches
-`[s0, h)`, so the reverse search from the first hit finds the leftmost start. An
-assertion after the run, or a second class, could fail on the shorter span. A
-pattern of the dot-star literal matcher's shape, as `.*coolfunctionname.*` is in
-RE2, Trino, Java, and Rust's string API, is left to that matcher: no other proof
-admits its prefix of dots, so it takes no inner literal search. A pattern that
-only this proof gives a search keeps its
-[long-window required literal check](#required-literal-absence-on-long-windows)
-as it has it without one.
+The Rust crate's three proofs can miss `\b\w+nn\b` because the run itself
+can consume `nn`. Hyperscan's Rose recognizes pure repeats for existence,
+and .NET's `LiteralAfterLoop` in `RegexPrefixAnalyzer` handles an
+unbounded leading loop disjoint from the literal. Regulator also accepts
+bounded runs and runs that can consume the literal.
 
-A run whose minimum is two or more also needs `[s0, h)` to hold more characters
-than `[e, h)`, which holds only when each character of the class is one byte:
-lenient UTF-8 decoding may read malformed bytes from `e` as more characters
-than from `s0`. So `.{2,4}(Tom|Sawyer)` takes the search in RE2 Latin-1 and
-Rust's bytes API with Unicode off, but not in UTF-8. A repeated body must match
-a contiguous range of lengths, so a body whose minimum is two or more is
-declined: `(?:[a-z]{2})+` matches two or four letters but not three, and from
-the first hit in `xyzfoozzbar`, `(?:[a-z]{2})+(?:foo|bar)` would report `yzfoo`
-where the engine matches all of it. A
-[class pair](#inner-literal-class-pairs) asks the same proofs. Hyperscan's Rose
-singles out the same prefix shape, a pure repeat, but only to decide whether a
-match exists; .NET's `LiteralAfterLoop` (`RegexPrefixAnalyzer`) searches from
-the first hit behind a leading class loop, but only an unbounded one that
-cannot consume the literal. As for class pairs, the DFAs still decide every
-candidate of a find or a fully confirmed count, the reverse DFA alone those of a
-count that [ends at the literal](#inner-literal-counts-to-the-literal-end), and
-randomized tests compare the results with the ordinary engine.
+Allow leading empty elements including assertions, then one repeated
+class with a contiguous range of lengths. Suppose an earlier match starts
+at `s0` and reaches a later literal at `g`, while a prefix from `e` reaches
+the first hit at `h`, with `s0 < e <= h < g`. The ASCII byte at `h` starts
+a character, so `[s0, h)` is a shorter run with the same assertions at
+`s0`. The reverse search can therefore recover the earlier start.
 
-Measured with rebar on one r9g and one r8i Spot host, `leipzig/word-ending-nn`
-took 0.11x the base's time on r9g and 0.12x on r8i,
-`tom-sawyer-huckle-fin-prefix-short` 0.078x and 0.056x, and `leipzig/ing` about
-0.5x on both.
+- A trailing assertion or second class could fail on that shorter run.
+- For a minimum of two or more require one-byte characters. Lenient
+  decoding can count more characters from `e` than from `s0` on malformed
+  input. `.{2,4}(Tom|Sawyer)` qualifies in RE2 Latin-1 and Rust bytes
+  without Unicode, but fails this proof in UTF-8.
+- Reject a repeated body needing two or more characters. Lengths can have
+  gaps. On `xyzfoozzbar`, `(?:[a-z]{2})+(?:foo|bar)` matches everything,
+  while a search from the first hit could return `yzfoo`.
+
+The proof covers pairs too. Preserve the
+[long-window check](#required-literal-absence-on-long-windows)
+when only this proof enables a search. Leave dot-star literal shapes such
+as `.*coolfunctionname.*` to their matcher. In 2.1 development on r9g,
+`leipzig/word-ending-nn` took 0.11x the time without the class-run proof.
 
 ### Window Literal Search
 
-rebar's `imported/leipzig/tom-river`, `Tom.{10,25}river|river.{10,25}Tom`, has
-no literal prefix, and the inner literal search has no proof for an alternation,
-so every language ran the forward DFA over the whole text. Each alternative
-holds `river` after at most 103 bytes, 28 where a dot is one byte, so a search
-for `river` bounds where a match can start. The window literal search covers
-such patterns: alternations whose alternatives each hold one exact ASCII literal
-after a prefix of bounded width, and concatenations such as `(?:xy|z){0,2}xyz`
-whose bounded prefix the inner literal search cannot prove.
+In `Tom.{10,25}river|river.{10,25}Tom`, every match reaches `river`
+within 103 bytes, or 28 with one-byte dots. This bounds possible starts
+even when no inner literal proof applies. Perl 5.005's floating substring,
+Oniguruma and Joni try bounded starts in order. The aho-corasick crate's
+rare-byte prefilter and Hyperscan's transient Rose prefixes also bound the
+lookback. Hyperscan's advantage on `imported/leipzig/tom-river` motivated
+this search.
 
-The window is counted in bytes of the compiled program, not characters, so it
-holds for malformed UTF-8 too: a UTF-8 dot is four bytes, a class the UTF-8
-length of its largest rune, and the analysis leaves full case folding unbounded.
-The search takes every occurrence, overlapping ones included, and tries the
-untried starts in the window before each occurrence, earliest first, running the
-whole pattern on a forward DFA anchored there, unbounded by the occurrence. The
-first start that matches is the leftmost, and its match may end past the
-occurrence that found it. A find that reports a span runs each try on the
-first-match DFA to the end of its leftmost-first match, or to where the DFA
-dies; a boolean find runs it on the longest-match DFA, stops at the first
-accepting state, and is capped, as the guard below describes. Excess
-anchored work, a failed DFA, or a first occurrence near the search start fall
-back to the ordinary engine, as the inner literal search does; count reaches the
-search the same way, and a find window or count text shorter than 96 bytes skips
-it, as for an inner literal search of one literal. A case-insensitive literal
-would need a folded kernel and is left out, and a pattern whose matches all
-begin with a literal behind an assertion keeps the candidate cursor. While
-boolean searches skip a DFA that thrashed, under
-[Count Fallback After Repeated Bails](#count-fallback-after-repeated-bails), a
-boolean find leaves the find to that skip without trying the window, and the
-resets of window tries do not feed the skip's judgement.
+After inner search declines, consider up to 16 distinct exact ASCII
+literals of 3 to 64 bytes. Every branch must require the same literal
+within 255 bytes. Choose the least likely in independent English bytes,
+breaking ties by smaller window. Count compiled bytes even on malformed
+UTF-8. A UTF-8 dot allows four, a class its widest member and full-fold
+literals no finite bound. Keep the candidate cursor when every match starts
+with a literal behind an assertion. Both literal searches require an
+unanchored leftmost-first program that can match and has no required prefix,
+exact-literal route, scan plan, word-run plan, prefix acceleration or
+DFA-unsupported assertions.
 
-The work guard counts each byte an anchored try reads and 16 bytes per try, and
-falls back once that passes half the bytes from the search start to the
-occurrence, plus 64. A first guard that let the tries read eight times the bytes
-passed never tripped on `synthetic/window-dense-fail`, lines of back-to-back
-`river` with no `Tom`, where, per text byte, the tries read 6.27 bytes and made
-0.395 tries, and the search took 8.4 times main's time on r9g and 10.9 times on
-r8i. With one DFA step per byte read, those figures put a try at about 5 bytes
-on r9g and 12 on r8i, so 16 covers both. In Rust bytes mode with Unicode off the
-counted work less the allowance peaks at 0.014 of the bytes passed for
-`imported/leipzig/tom-river` (2,449 tries reading 32,934 bytes over 16 MB) and
-0.087 for `imported/sherlock/holmes-cochar-watson`, and with Unicode on or in
-RE2 at 0.028 and 0.094, at least 5.3 times under the guard's half. Without the
-allowance, a near first occurrence's tries put `holmes-cochar-watson` at 0.29.
-On `window-dense-fail` the work peaks at about 1.3 per byte passed, and each of
-the 96 searches falls back about 30 bytes into the dense lines, after two or
-three occurrences; the DFA counts the rest. The 12.6 per byte passed measured
-there was the rate the eightfold guard allowed. On
-`synthetic/window-guard-trip`, whose 250-character tail makes each failed try
-read about 255 bytes, the search falls back once, 243 bytes past its search
-start, where the eightfold guard took 283, and the row, a count, takes 0.65x
-main's time on r9g.
+Reserve room in the [reverse share](#memory-budgets-and-dfa-caching) for the
+full reverse program and DFA, estimated from the forward program and minimum
+longest-match DFA plus one eighth. Both searches must fit the remainder. The
+inner search's reverse prefix program can take at most half the reverse share.
 
-The guard keeps the work linear in the text. It is checked after each try, so
-a try of a search that reports a span reads its whole span before the guard
-sees it, as the inner literal search's confirmations do. A boolean find, which
-reports no captures, needs only whether a match exists, so its tries take the
-earliest-match mode of the ordinary engine's boolean DFA: each runs the
-longest-match DFA anchored at its start and stops at the first accepting state.
-Each also ends its text one byte past the work the guard still allows, with
-assertions still seeing the whole input, so a try that reaches that end without
-accepting trips the guard there. A consequence of that bound: a failing try
-trips the guard as it would have after reading on, and a try whose first accept
-lies past the end falls back where it would have returned the match. Either way
-the answer is the ordinary engine's, and the work is at most the guard's plus
-one ordinary pass from the search start. Without the stop and the bound, one
-try could read the rest of the input where the ordinary engine reads a few
-bytes: after a match the answer does not need, for `(?:x|zz){0,4}xyz.*QR|xyz`,
-or before failing, for the `Tom` start of
-`(?s)(?:Tom|Huck).{0,5}river.*XYZ|river.{0,5}(?:Tom|Huck)` on `Tom river Tom`
-and a long tail. A span find still reads such a span, as the ordinary engine's
-leftmost-first search does. `(?s)Tom.{10,25}river.*zq|river.{10,25}Tom.*zq`,
-built so that a failing boolean find's first try read the whole input, took
-2.0x main's time on r9g before the bound and takes 1.00x with it, at 64 KiB and
-at 1 MiB. The bound has a cost of its own on a shape built to trip it: the
-`Tom|Huck` pattern above, on 400 dashes, `Tom river Tom`, and a tail of `a`,
-takes 3.1x main's time on r9g, a fixed 580 ns more per find, the same at 64 KiB
-and at 1 MiB. Its `Tom` try stays alive through `.*`, reads to the guard's
-budget, about 250 bytes for the 404 bytes before the occurrence, and falls
-back, and the ordinary engine then reads the 417 bytes main reads. Before the
-bound that try read the rest of the input; now the extra work is at most the
-guard's budget and one ordinary pass, set by the bytes before the occurrence
-rather than by the input's length. The inner literal search's boolean finds
-still settle the whole span.
+Search from 96 bytes. Visit overlapping occurrences, trying untried starts
+through each hit in increasing order. Skip impossible first bytes when
+known. The first success wins and may end beyond the hit. Fall back if
+the first window skips fewer than 64 bytes, a DFA fails or work exceeds
+half the distance to the occurrence plus 64. Charge bytes read plus 16
+per failed try for setup and restarting the scan. The allowance covers
+early hits such as those in `imported/sherlock/holmes-cochar-watson`.
 
-The search is left out where the first-match DFA scans a start literal filter of
-one or two literals with 64-byte vectors, as on r8i, the capability the
-[start literal filter](#start-literal-filter) already uses to take such a filter
-for rare start bytes. There that scan stops only near a match, and the search
-took 1.18x to 1.22x main's time for `tom-river`, whose `{Tom, riv}` filter every
-vector width takes, and 1.29x to 1.38x for `holmes-cochar-watson`, whose rare
-start bytes take `{Hol, Wat}` only at 64 lanes. On r9g's 16-byte vectors it took
-0.68x for `tom-river`, which keeps the same filter there, and 0.87x to 0.88x for
-`holmes-cochar-watson`. 32-byte vectors were not measured and keep the search,
-and a filter of three or more literals keeps it at every width. The check counts
-the filter's scanner slots, which pad one literal to two, so a filter of one
-literal yields at 64 lanes too; that step-aside is unmeasured.
+- Span finds and counts run the anchored first-match DFA to completion.
+  One try can exceed the limit before the guard acts.
+- Boolean finds stop the anchored longest-match DFA at first acceptance.
+  Cap each try one byte past its remaining allowance, preserving assertion
+  context. Even a later success can thus fall back. Work stays linear,
+  including one ordinary pass. Inner literal finds still settle the span.
+  Yield to an open [boolean skip](#count-fallback-after-repeated-bails)
+  without consuming it. Window tries do not judge resets.
+
+In 2.1 development on r9g, a boolean find of
+`(?s)(?:Tom|Huck).{0,5}river.*XYZ|river.{0,5}(?:Tom|Huck)` on 400
+dashes, `Tom river Tom` and a long `a` tail cost a fixed 580 ns more per
+find than ordinary search. The first try spends its allowance before
+falling back, independent of tail length.
+
+- An eightfold byte limit missed `synthetic/window-dense-fail` on r9g and
+  r8i and delayed fallback on `synthetic/window-guard-trip`.
+- Uncapped tries can read a whole tail on the `Tom|Huck` case, on
+  `(?:x|zz){0,4}xyz.*QR|xyz` after acceptance and on the failing
+  `(?s)Tom.{10,25}river.*zq|river.{10,25}Tom.*zq` on r9g.
+- Window search loses to two-literal start filters on r8i for `tom-river` and
+  `holmes-cochar-watson`. Yield at 64 or more vector lanes to a first-match
+  filter with two scanner slots, including one padded literal. Keep the search
+  at 16 lanes, where it sped up both rows on r9g, at 32 lanes and for larger
+  filters. The padded case and 32 lanes are unmeasured.
 
 ### Short-Window Required Bytes Reject
 
-A line-by-line search whose pattern needs a rare literal or byte, such as
-ruff's `# noqa` comment pattern or an alternation of URIs and email addresses,
-ran the inner literal search or the forward DFA over every line, although only
-the few lines that hold that literal or byte can match. Each compiled pattern
-therefore keeps at most one fact about the bytes every match holds, and a search
-window shorter than 256 bytes that lacks them reports no match before any engine
-runs. For a one-of set of two or three distinct bytes beside an inner literal
-search, the window must also be shorter than that search's
-[minimum](#minimum-inner-literal-search-window). Where the pattern qualifies, a
-gated one-byte search that checks every window replaces a single required byte
-of its own, as that section records, so lh3lh3's date and email patterns keep no
-fact.
+Ruff's `# [Nn][Oo][Qq][Aa]` needs a hash, a space and four letters in
+either case. Reject a window shorter than 256 bytes before engine setup
+if it lacks the pattern's required literal or every member of its
+required byte set. A hit can cost a second scan. The check draws on PCRE,
+Perl, Go regexp, ClickHouse and the Rust regex crate, including Rust's
+joining of literals. See the
+[catalog](docs/reference/OPTIMIZATION_CATALOG.md#required-byte-and-match-length-rejects).
 
-The fact takes one of two shapes:
+**Selection.** Examine the normalized suffix after any required prefix,
+looking through captures. Prefer the first qualifying element over even
+a rarer joined run.
 
-- A literal of at least two bytes that every match consumes. It starts at the
-  first element of the normalized top-level concatenation, groups looked
-  through as for the inner literal search, where one begins, or at a pattern
-  that is a single literal: an ASCII literal element, or a run of ASCII
-  literal and case-pair elements whose exact bytes before its first
-  case-insensitive letter number at least two.
-  Case-insensitive letters compare through a mask. A literal that starts with a
-  case-insensitive letter, as in `\s+(?i:noqa)`, is not used; whether its
-  masked scan repays itself is unmeasured.
-  Without such an element, the literal may span elements: the exact ASCII
-  suffix every match of one element ends with, the bytes of the elements after
-  it that each match one exact string, and the exact prefix every match of the
-  next element starts with. Assertions consume nothing, so they join the bytes
-  on either side, and a case-insensitive letter ends a run. A group, a
-  concatenation, and a repetition of at least one give their parts' prefixes
-  and suffixes; an optional or alternated element gives none. Each run of at
-  least two bytes is cut to its first 64 bytes, and of those the run least
-  likely in English text, taking its bytes as independent, is kept.
-  Simplification copies a counted capture into the top-level concatenation, so
-  `(.*?,){13}z` has the one-byte elements `,` and `z` but every match ends with
-  `,z`; a counted group that does not capture stays whole, and in `(?:\d+,){2}y`
-  its suffix `,` joins `y`. An element literal still takes precedence, even over
-  a rarer run.
-- Otherwise, up to three ASCII bytes of which every match holds one, such as
-  `/` and `@` for
-  `[a-z]+://\S+|[^ @]+@[^ @]+`. An alternation takes the union of its branches'
-  bytes, and a concatenation the bytes of its element that is rarest in English
-  text. A case-insensitive letter gives no byte: one byte cannot cover both
-  cases, and some letters, such as `k` with the Kelvin sign, also match a
-  non-ASCII form. A prefix scan does not count as a reject: it runs inside the
-  DFA, after the find and engine setup the check saves. So
-  `(?:ASIA|AKIA|AROA|AIDA)[A-Z0-7]{16}`, whose prefix scan looks for `A`,
-  keeps `A`.
+1. Take an exact ASCII literal of at least two bytes or a run of ASCII
+   literals and case pairs with at least two exact leading bytes. Mask
+   folded letters. Skip literals starting with a folded letter, as in
+   `\s+(?i:noqa)`. The benefit of masking them is unmeasured.
+2. Otherwise join an exact suffix, intervening exact elements and an
+   exact prefix. Assertions consume nothing. Groups, concatenations and
+   positive repetitions can supply ends, optional elements and choices
+   cannot. Stop at folded letters. This gives `,z` for `(.*?,){13}z`
+   and `,y` for `(?:\d+,){2}y`. Compare the first 64 bytes of runs at
+   least two bytes long and keep the least likely in independent English
+   bytes.
+3. Otherwise take up to three ASCII bytes of which every match contains at
+   least one, such as `/` or `@` in `[a-z]+://\S+|[^ @]+@[^ @]+`. Union
+   alternatives and choose the rarest possibility in a concatenation. A folded
+   letter supplies none. Even two cases may miss a Kelvin sign for `k`.
 
-A pattern with a single-byte table, such as `,`, keeps neither. Its group-zero
-matchers find on the table once fewer than 64 bytes are left, and a check ahead
-of the table would scan such a window twice. Windows of 64 to 255 bytes, and
-matchers that keep capture groups, which never use the table, go without the
-check. With the check, a matcher iterating `,` over 16- to 64-byte rows took 10 to 12%
-longer on r9g and 12 to 19% longer on r8i (`BenchmarkPatternDispatch`, two Spot
-hosts each, JDK 25).
+An in-DFA prefix scan still costs setup, so `(?:ASIA|AKIA|AROA|AIDA)[A-Z0-7]{16}`
+can keep `A`. If the whole pattern needs at least 256 bytes,
+including any stripped prefix, keep only an exact literal for a
+[long-window check](#required-literal-absence-on-long-windows).
+Beside an inner search, two or three distinct bytes also stop at [its
+minimum](#minimum-inner-literal-search-window). Single bytes and longer
+literals keep the 256-byte cutoff unless the gated search replaces its own
+byte. Single-byte table patterns keep no check even for
+captures or windows of 64 to 255 bytes. Double scanning `,` slowed
+`BenchmarkPatternDispatch` iteration on r9g and r8i.
 
-The literal scan tests the literal's first and last bytes on each 8-byte word,
-the last word overlapping the one before it, and verifies each candidate whole;
-fewer than 8 candidate starts are compared byte by byte. When the first byte's
-English-text probability is under 0.5%, the last byte's word is loaded only for
-a word that holds the first byte. A common first byte keeps both tests on every
-word: the same gate on the `c` of `coding` mispredicted and cost 14 to 15% on
-that row.
-The one-of-bytes scan loads each word once and tests it against all three bytes.
-A single required byte takes the same scan as the inner literal search's
-single-byte scan instead: two words a step, one zero-byte test per word, and a
-last word that overlaps the one before it.
+**Search.** Following Muła, test first and last bytes eight starts at a
+time, overlapping the final word, then verify whole candidates. Compare
+directly below eight starts. Load the last word conditionally only below
+0.5% first-byte probability. Gating a common `c` mispredicts on
+`wild/ruff/unnecessary-coding-comment` (`coding`). Test a set against one
+word per load, a single byte against two words per step.
 
-Windows of 256 bytes or more skip the check. Most lines of a line search are
-shorter, and there the scan costs less than the find and engine setup it saves.
-A window that holds the bytes is scanned twice, once by the check and once by
-the engine, and on a long window the second scan is no longer small beside the
-setup. An exact literal, or one-of bytes, of a pattern with no other literal
-route checks long windows too. A route that starts where a match starts, or a
-scan plan, keeps a pattern from that check. The check is described in
-[Required Literal Absence On Long Windows](#required-literal-absence-on-long-windows).
-A pattern whose every match spans at least 256 bytes, counting a required
-prefix, needs no fact for short windows, since none can hold such a match. Where
-the long-window check is chosen, the pattern keeps its literal for that check
-alone, and otherwise it keeps no fact. The matcher's general find and the
-engine shape's full-Slice `find` reject a window shorter than a match on its
-length first. For a one-of set of two or three distinct bytes beside an inner
-literal search, the short-window check covers only windows shorter than that
-search's [minimum](#minimum-inner-literal-search-window), where it is lower than
-256 bytes: from there the search scans each window for its literal before any
-engine runs unless the find skips the DFA, and the one-of scan would repeat or
-replace that scan. Where only the class-run proof admits that search, the set
-also takes the [long-window check](#required-literal-absence-on-long-windows).
-A single required byte keeps every window below 256 bytes,
-since its scan costs as little as the search's single-byte scan and a check that
-changed with line length cost more on naturally mixed line lengths, as that
-section records. Where the pattern qualifies, a gated one-byte search for the
-single required byte replaces its check: that search runs first in a full-Slice
-boolean find and scans for the byte itself.
+- General matcher find checks the remaining region after length rejection.
+  For general capture finds with required bytes, Trino can reject before
+  allocating the matcher and groups. An early result accessor forces
+  construction. Other patterns such as `(.)` and `^(a)$` build at once.
+- Ordinary full-Slice boolean find checks after cheaper anchored first-byte
+  and length rejects. Checking inside the engine costs more on
+  `lh3lh3-reb/uri-or-email` on r8i.
+- Unanchored scan-plan find, including Trino contains, checks before the
+  first attempt unless literal-led. The plan itself checks only after a
+  failed attempt. Generated code uses its copy of the plan's scan for the
+  plan's required literal, skipping the check without one.
+- Ranged one-shot finds, `findInto`, counts, literal kernels and
+  start-anchored plans bypass this short check.
 
-Three hooks run the check, each before any engine setup: the matcher's general
-find route, on the rest of its region right after the minimum-length check; the
-engine shape's full-Slice `find`, after the one-load reject of a start-anchored
-program's impossible first byte, which costs less; and the full-Slice `find` of
-an unanchored scan plan not led by a literal, which Trino's `contains` also
-runs. That plan checks its own literal only after its first failed attempt, so
-each short line without it paid the plan call, a candidate scan, an attempt, and
-the literal scan; a plan led by a literal needs no check, since its candidate
-scan is the search for that literal. A generated class checks the plan's
-required literal there instead, through its copy of the plan's scan, as
-generated code calls copies of scan helpers; a plan without one skips the check.
-Shapes whose full-Slice `find` takes another route of its own, such as literal
-kernels and start-anchored scan plans, do not check there. A hook inside the
-ordinary engine would still pay the find and engine prologue: on r8i the
-uri-or-email row took 0.445 of the base's time with the early hooks and 0.551
-with the check in the engine. Trino builds a matcher for each row, so where the
-pattern keeps required bytes and its capture find takes the general route, a
-Trino capture matcher and Trino's capture extractions run the length and
-short-window required-bytes checks before building the engine matcher: a row
-they reject allocates no engine matcher or group storage. Other patterns, such
-as `(.)` and `^(a)$`, build it at once, and so does a match-result accessor
-called before a find.
+Reserve the check last from forward DFA space, after routes, final-line
+OnePass tables and the position automaton. Preserve both DFAs' ability to
+initialize, including start-byte tables. Recheck after giving Trino's
+ordered literals priority. A literal's long-window search adds to the charge.
+A one-of scan does not. If necessary keep only an eligible short check or omit
+both.
 
-An earlier check of short windows, recorded under [Minimum Inner Literal Search
-Window](#minimum-inner-literal-search-window), found that a separate
-short-window literal scan cost more on short lines than sharing the inner
-literal search's own. Windows shorter than the search's minimum no longer run
-that search, except that a gated one-byte search still checks them for a
-gate-passing hit, so any other find window shorter than both 256 bytes and that
-minimum gets no literal check but this one, where the pattern keeps it. A
-literal set behind a class run, whose minimum is 1 KiB, gets no inner literal
-search in windows of 256 to 1023 bytes, only the long-window check where it
-keeps one. It rejects a window before the engine starts, and a window
-that holds the literal still runs the engine, which scans for it again. That
-second scan is the cost to watch, on the rows that decision names: Holmes
-`around-holmes-english` on r9g, Rust `reallyreallyhard0-32`, and Everyday email
-reused contains on r8i. lh3lh3 date, which it also names, keeps no fact now
-that its gated one-byte search runs first.
+**Trade-offs.** The check sped up `curated/04-ruff-noqa/real` in all four
+languages on r9g and r8i. In 2.1 development on r8i, RE2
+`rsc/reallyreallyhard0-32` took 1.12 times as long with the check. The 47-byte
+row contains its literal and slowed in all four languages on r9g and r8i.
+Small adverse readings also include Rust `wild/ruff/space-around-operator` on
+both hosts without a fact and Trino `lh3lh3-reb/uri` on r8i without the
+scan-plan check. Neither establishes a check cost.
 
-The fact only saves work, so its memory gives way. It is reserved after
-compilation's routes, after the OnePass tables of a program with a final-line
-end anchor (see
-[Text-Dependent Assertions In OnePass](#text-dependent-assertions-in-onepass)),
-and after the position automaton, which is charged to the forward program itself
-(see
-[Bit-Parallel Position Automaton After DFA Failure](#bit-parallel-position-automaton-after-dfa-failure)),
-from the program that holds the forward DFA allowance. It is kept only if every
-first-match and longest-match DFA that could initialize before the charge,
-start-byte tables included, still can. Trino's ordered-literal matcher, which
-its frontend reserves later, takes its memory first, with the fact's memory
-handed back, and the fact stays only where the same rule holds after both
-charges. The charge follows the
-[rule for optional plans and facts](#memory-budgets-and-dfa-caching): when the
-allowance cannot cover the fact, the pattern compiles without the check, with
-the same results.
-
-Measured against the base without the check (bulk rows, time as a fraction of
-the base's, r9g / r8i, two hosts each):
-
-| Row | RE2 | Java | Trino | Rust |
-|---|---|---|---|---|
-| `curated/04-ruff-noqa/real` | 0.57 / 0.56 | 0.56 / 0.57 | 0.68 / 0.68 | 0.55 / 0.55 |
-| `curated/04-ruff-noqa/tweaked` | 0.45 / 0.43 | 0.45 / 0.41 | 0.64 / 0.54 | 0.44 / 0.43 |
-| `wild/ruff/noqa` | 0.55 / 0.55 | | | 0.56 / 0.54 |
-| `wild/ruff/unnecessary-coding-comment` | 0.65 / 0.59 | | | 0.64 / 0.64 |
-| `lh3lh3-reb/uri-or-email` | 0.34 / 0.43 | 0.35 / 0.42 | 0.38 / 0.47 | 0.36 / 0.45 |
-| `lh3lh3-reb/uri` | 0.61 / 0.68 | 1.00 / 1.00 | 1.00 / 1.01 | 0.61 / 0.63 |
-| `wild/ruff/space-around-operator`, no fact | 0.99 / 0.98 | | | 1.01 / 1.02 |
-| `rsc/reallyreallyhard0-32` | 1.12 / 1.12 | 1.10 / 1.12 | 1.07 / 1.11 | 1.10 / 1.12 |
-
-The Java and Trino `uri` cells predate the scan-plan hook: in those languages
-the pattern takes an unanchored scan plan led by a class run, whose full-Slice
-`find` did not check then. RE2's and Rust's compiles of this row, Latin-1 and
-byte mode since it leaves Unicode off, build no scan plan.
-
-`reallyreallyhard0-32` is a 47-byte row that holds the literal, so it pays the
-double scan. `around-holmes-english` counts one match in 613,357 bytes of text:
-the full-text find skips the check, and only the find after the match runs it,
-over the 35-byte tail, which it rejects before the engine. On the base before
-long inner literal searches moved to the fused pair scan, the row went from 70
-to 117 µs on r9g in Java, and in Trino on one of two hosts, and was flat or
-faster on r8i: the matcher's larger find could stop HotSpot from inlining the
-inner literal search and its word-at-a-time loop into it, the mode RE2 and Rust
-already ran in at 117 µs. That mode is gone: where vector support is available,
-a search that long now takes the pair scan, which runs out of line in every
-language, as
-[Minimum Inner Literal Search Window](#minimum-inner-literal-search-window)
-records.
-The row has not been remeasured with this check since.
+On `around-holmes-english` only the find after the match checks the 35-byte
+tail. Larger find code hurt inlining on r9g in Java and on one Trino host.
+That cost is unverified with the out-of-line vector scan. As with the
+[rejected short-window check](#minimum-inner-literal-search-window), a window
+containing the required bytes can be scanned twice.
 
 ### Required Literal Absence On Long Windows
 
-rebar's `leipzig/bounded-strings-ending-z`, `(.*?,){13}z` over 16 MB of
-English news, has no match. Every language ran one forward DFA pass over the
-whole text, while Hyperscan, whose reverse vermicelli scan proves the literal
-`,z` absent, answered about 21 times faster. A window that lacks a literal every
-match consumes holds no match, so a pattern whose
-[required bytes](#short-window-required-bytes-reject) are an exact literal also
-checks a window of 256 bytes or more for it before any engine runs, and reports
-no match when it is absent. So does a pattern whose required bytes are one of up
-to three bytes, such as the `/` or `@` of `[a-z]+://\S+|[^ @]+@[^ @]+`: a window
-without any of them holds no match. Its search is the vector byte-set scan from
-1 KiB, and a word search for the first matching byte below that or without
-vectors.
+On `leipzig/bounded-strings-ending-z`, one search for `,z` can reject
+16 MB without running `(.*?,){13}z`. Adapt PCRE2's required code unit
+and Hyperscan's reverse vermicelli idea to windows of at least 256 bytes.
+Search for an exact required literal or any of up to three required
+bytes. The latter uses vector byte-set search from 1 KiB when available,
+otherwise a word scan. Every match lies inside the window even when assertions
+read outside it, so its required bytes do too. This preserves captures and
+both match priorities.
 
-The check is left to patterns where it can pay. The literal must be exact: the
-search compares exact bytes, so a case-insensitive literal is out. The pattern
-must have no other route that already searches for a literal at least as fast.
-So it has no required prefix, exact literal, literal kernel or literal search,
-scan plan, class counter, literal set or alternation, span, byte-run, or
-word-run matcher, or whole-input capture plan, and no inner literal search but
-one that only the [class-run proof](#inner-literal-class-run-prefix) admits.
-Such a pattern decides as it would without that search, so the proof neither
-adds the check nor takes it away. Nor does the [window literal
-search](#window-literal-search): BitState's capture of groups and a find that
-skips the DFA never run it, and without the check `((?:xy|z){0,2})xyz` ran
-BitState over 8 KiB without `xyz` that the check rejects with one scan. On the
-window search's own route the check scans the stretch before the next
-occurrence once more, which costs no more than the check and the DFA without
-the search. Every other search runs on every window the check would cover: only
-a literal set behind a class run has a [minimum
-window](#minimum-inner-literal-search-window) over 256 bytes. Taking the check
-away let a 16 KiB chunk without the literal enter the engine and run the
-search's scan, up to 1.19 times as long for `(\w+)foobar(\d)` on r8i, and
-adding it beside the search for the `,` of `\w+,\bz`, whose required literal is
-`,z`, scanned a 16 KiB chunk that ends in `,z` twice, 1.19 to 1.29 times as
-long. Where an inner literal search stands in for the check, the routes that
-skip it, BitState's capture of groups and a search that skips the DFA, scan the
-window for its literal when that is one exact literal. Its forward program has
-no prefix scan, transparent start literal, or
-[start literal filter](#start-literal-filter) that its first-match DFA can run
-and that groups of one bit also give. As with the [fixed-width yield
-rule](#fixed-width-rare-class-candidates), the check was measured against
-filters of one-bit groups, so a filter that only wider groups give, such as
-that of the `a` to `g` of `[a-g]{3}://\S+|[a-g]{3}@[^ @]+`, leaves the check in
-place: it runs first, and the DFA keeps the wider filter inside the windows
-that pass. A program whose assertions the DFA cannot run, or whose first-match
-DFA does not fit its budget, never scans for its filter, so the filter does not
-count there. A search that skips the DFA in a pattern whose filter counts, such
-as a longest-match search whose DFA alone does not fit or a find after a count
-has given up on the DFA, reads the window as it did before. Neither program is
-anchored at either end: a start-anchored search fails at the first byte that
-cannot continue, and an end-anchored one runs the reverse DFA from the end, so
-either can stop long before a scan of the whole window would. A pattern whose
-reverse program
-[lowers its final-line end](#trino-text-dependent-assertions-and-full-case-folding)
-keeps its required literal. When the final-line reverse search is available and
-the window ends its context, the literal check is deferred until the reverse
-search fails, since that search rejects the window from its end; every other
-window, such as a Java Unix-lines range that ends early, is still checked. A
-pattern with a single-byte table keeps no required bytes at all.
+**Eligibility.** Require a pattern with the general find plan, neither end
+anchored and no required prefix, exact literal, literal kernel, scan plan,
+compact or matcher class counter, literal set or alternation, fixed-width,
+byte-run, word-run or whole-input capture plan. Anchored searches can stop
+much earlier.
+Exclude patterns starting with a literal behind an assertion and ordinary
+prefix scans. For an added folded prefix run, judge the one-bit start filter
+it hides. Exclude a pattern with a [start literal
+filter](#start-literal-filter) that groups of one bit also give if its
+first-match DFA supports the assertions and can initialize. A wider-only
+filter such as that for `[a-g]{3}://\S+|[a-g]{3}@[^ @]+` still runs after a
+successful check.
 
-The long-window scan for a second literal beside another literal route, and its
-handoff to the inner literal search, were removed: the scan rejected no
-published row and slowed name-whitespace by 11–18% and both-slashes by 27–30%,
-and the handoff's wins were on unpublished rows only.
+An inner search displaces the check unless only the class-run proof enables
+it. In that case, removing the check slowed `(\w+)foobar(\d)` on 16 KiB chunks
+without `foobar` on r8i.
 
-Compilation decides this once, and the literal's search takes its memory in
-the required bytes' charge; the one-of bytes' search keeps nothing beyond the
-bytes and adds nothing to it. That charge may not fit at compile time, or once
-a frontend route such as Trino's ordered-literal matcher is charged ahead of
-it. If the full charge does not fit, the pattern keeps only the short-window
-check, when its matches can fit a short window and that smaller charge fits,
-and otherwise keeps no check.
+When a search skips the DFA, it can still reject on an absent single inner
+literal if the window meets the search's minimum. Direct BitState capture
+checks the same literal on its own windows, which are at least 4 KiB and
+already above that minimum. Keep the check alongside a window search because
+those paths skip that search, as on `((?:xy|z){0,2})xyz`. The price is
+rescanning to the first occurrence.
 
-Five hooks run the check before any engine setup:
+- A second literal alongside another route slowed `name-whitespace` and
+  `both-slashes` and doubled scans on 16 KiB `\w+,\bz` chunks ending in `,z`.
+- Passing that hit to inner search helped only unpublished cases.
 
-- The matcher's general find, after the short-window check, on the rest of the
-  region. The matcher remembers the occurrence its last scan found, and a find
-  that has not passed it reuses it, so a find loop scans once per match. Only a
-  found occurrence is reused: it only lets the engine run, so it stays right
-  even if the caller changes the input between finds, while a scan that found
-  nothing is not kept, and a matcher rereads its input on every find, as the
-  engine does. After eight scans in a row find the literal or one-of bytes
-  within 256 bytes of their start, the matcher stops scanning until the next
-  reset: on a region that dense, the engine reads those bytes anyway and each
-  scan pays its vector setup for nothing. That is its cost: once a dense stretch
-  stops the scans, a later stretch without them runs the engine rather than
-  being rejected by a scan.
-- The engine shape's full-Slice `find`, in place of the short-window check.
-- Count, before the DFA count, which the class-counter and anchored counts do
-  not reach.
-- The shared entry of the one-shot unanchored searches: `find` and `findInto`
-  with a range, `findInto`, and `findResult`; RE2's `replaceFirst` and
-  `extract`; and each retry of a Rust search after an empty match that splits a
-  character.
-- RE2's `replaceAll`, before each of its searches, on the rest of the text,
-  with the matcher's back-off within one call.
+**Where to check**
 
-A matcher's searches and `replaceAll`'s searches take another entry after their
-own check, so no search scans twice.
+- General matcher find scans the remaining region after the short check. Reuse
+  an occurrence until passed. It can only permit another search, so changed
+  input is safe. Never cache absence. After eight consecutive scans finding a
+  hit less than 256 bytes away, stop scanning until reset. This saves setup on
+  dense text but misses later empty stretches.
+- Ordinary full-Slice find checks in place of the short scan.
+- Count checks before DFA counting, outside class and anchored shortcuts.
+- One-shot unanchored searches share a check, including ranges, `findInto`,
+  `findResult`, RE2 `replaceFirst` and `extract` and Rust retries after
+  empty matches splitting characters.
+- RE2 `replaceAll` checks the remaining text before each search. Like matcher
+  find it skips the shared check and applies the same back-off within one
+  call.
 
-A match lies inside the rest of the region, whatever context a Rust search or
-a Java region after a CR reads, so a literal every match consumes lies inside
-it too. The check is therefore sound for every language, region, and context
-mode, for leftmost-first and longest-match searches alike, and it leaves
-captures alone: with no match there is nothing to capture. A window that holds
-the literal is scanned only up to its first occurrence, which the engine must
-read before it reports a match or proves there is none, so the check adds one
-more pass over the bytes before that occurrence.
+With a cached
+[final-line reverse DFA](#trino-text-dependent-assertions-and-full-case-folding),
+defer the check at context end until DFA failure. A reverse no-match
+already decides. Check earlier-ending ranges normally.
 
-Measured against the base without the check, in time as a fraction of the
-base's, r9g / r8i. Bulk rows are JMH average time on two hosts a side.
-Constructed rows run each line of about 300 or 1,100 bytes through a full-Slice
-find, RE2 and Rust in the rebar runner and Java and Trino in JMH:
+**Costs.** In 2.1 development on r9g, Java
+`leipzig/bounded-strings-ending-z` took 0.02 times as long with the
+check. A late hit adds a pass up to that hit. The following comparisons
+include small differences that may be noise.
 
-| Row | RE2 | Java | Trino | Rust |
-|---|---|---|---|---|
-| `leipzig/bounded-strings-ending-z` | 0.04 / 0.04 | 0.02 / 0.03 | 0.04 / 0.04 | 0.04 / 0.04 |
-| `rsc/reallyhard0-1k`, literal at the end | 1.02 / 1.03 | 1.03 / 1.02 | 1.03 / 1.02 | 1.02 / 1.03 |
-| `rsc/reallyhard0-1mb`, literal at the end | 1.00 / 1.02 | 1.02 / 1.02 | 1.01 / 1.02 | 1.02 / 1.02 |
-| `opt/reverse-suffix/no-quadratic` | 1.02 / 1.13 | 1.02 / 1.14 | 1.04 / 1.17 | 1.02 / 1.13 |
-| `sherlock/ing-suffix`, find loop | 0.95 / 1.01 | 0.97 / 0.99 | 0.99 / 1.01 | 0.96 / 1.01 |
-| 300-byte lines without `,z` | 0.24 / 0.19 | 0.07 / 0.08 | 0.11 / 0.07 | 0.24 / 0.22 |
-| 300-byte lines ending in a match | 1.09 / 1.09 | 1.06 / 1.10 | 1.08 / 1.11 | 1.10 / 1.09 |
-| 300-byte lines with `,z` but no match | 1.04 / 1.02 | 1.04 / 1.03 | 1.02 / 1.04 | 1.03 / 1.03 |
-| 1,100-byte lines ending in a match | 1.03 / 1.64 | 1.01 / 1.03 | 1.04 / 1.04 | 1.04 / 1.64 |
-| `leipzig` lines, under 256 bytes | 0.93 / 1.01 | 0.80 / 0.92 | 0.76 / 0.92 | 0.93 / 0.99 |
-
-The target row now finishes in about 0.5 ms, ahead of Hyperscan's 0.73 ms on r9g
-and level with its 0.53 ms on r8i. `leipzig/ing`, `leipzig/word-ending-nn`,
-`10-bounded-repeat/context` and dense find loops stay within 3%: each pattern
-either holds its required literal in every match, so a scan stops by the next
-match, or takes another literal route. None of the check-set rows, chosen before
-the A/B to catch side effects on other techniques, moves. The short `leipzig`
-lines gain because the joined literal `,z` replaces the single-byte fact `z`.
-
-The costs are the scan ahead of the first occurrence. A window that holds the
-literal only at its end pays up to 4% from 1,024 bytes up, where the vector
-scan starts, and 6–11% on 300-byte lines, below that minimum; the r8i 1.64
-below has its own cause. A 300-byte line without the literal is rejected 4–14
-times faster, and the 16 MB target text 25–50 times. The floor stays at 256
-bytes, since a required literal that is rare enough to be worth checking is
-missing from most windows. On r8i the 512-bit scan costs about 10–13 ns to
-start, which shows on the 8,000-byte `no-quadratic` rows, whose engine rejects
-them in 80–100 ns, still more than a hundred times faster than the crate.
-
-The rebar runner's r8i 1,100-byte row (1.64) is slower JIT-generated code for
-the paired DFA loop, not the check: in fresh runner launches the candidate ran
-in the slow mode in all 25 and the base in none. That code keeps both of the
-loop's cold exits, the miss path and the self-loop run, and the register
-allocator then holds the row reference in a vector register, so each two-byte
-step runs about 30% more instructions, with stack spills. Whether the warm-up
-profile prunes an exit depends on when the compile happens, which the check
-moves; the base already pays the same slow mode on 2,000-byte lines in 17 of 22
-launches (6.7 ms against 4.4 ms). Under either flag that changes the compiled
-code, 64-byte object alignment or a preserved frame pointer, both builds run
-fast. JMH measures the 1,100-byte row at 1.03–1.04.
+- All four languages slowed on r9g and r8i for `rsc/reallyhard0-1k` and
+  `opt/reverse-suffix/no-quadratic`. The latter exposes 512-bit setup
+  on r8i. `rsc/reallyhard0-1mb` also slowed except for RE2 on r9g.
+- On r8i, `sherlock/ing-suffix` find loops slowed slightly in RE2, Rust
+  and Trino, and short `leipzig` lines in RE2.
+- All four lost on both hosts on 300-byte lines ending in a match or
+  containing `,z` without a match and 1,100-byte lines ending in a match.
+  The larger RE2 and Rust rebar loss on r8i reflects C2 compiling both
+  cold exits of the paired DFA loop and spilling the row reference.
+  Check timing can change which exits survive warm-up. This slow mode
+  also occurs without the check on 2,000-byte lines.
 
 ### Large Literal Alternations
 
-A capture-free alternation of more than 64 case-sensitive, non-empty literals,
-such as a dictionary of words, searches a leftmost-first Aho-Corasick automaton
-ported from the `aho-corasick` crate's noncontiguous NFA, the route the `regex`
-crate takes for such patterns. The DFA routes did not scale to them: rebar's
-`dictionary/search/english-10`, 43,029 words, failed the reverse DFA's
-admission check, so finds past the candidate-start cursor's budget fell to the
-NFA, which re-added a root alternation of about 4,000 branches at every byte.
+For more than 64 nonempty case-sensitive literals without captures,
+Regulator uses a leftmost-first Aho-Corasick automaton ported from the
+aho-corasick crate's noncontiguous NFA. The Rust regex crate also uses
+this strategy without a regex program. Without this route the reverse DFA for
+`dictionary/search/english-10` can fail admission, leaving the NFA to expand
+thousands of root branches per byte once the candidate cursor gives up.
 
-Trino compiles no program for such a pattern; every operation runs the
-automaton, as every operation of an eligible alternation of 64 or fewer runs the
-trie. RE2, Java, and Rust search the automaton for a group-zero
-`RegexpMatcher.find()`, within the matcher's region; `matches`, `lookingAt`,
-anchored, and capture operations keep the program wherever it fits the budget,
-as described below. Full-Slice boolean `find` keeps the forward DFA wherever it
-initializes beside the automaton: on text where most bytes lead a literal, the
-automaton's walk took several steps per byte, its root lookup, edge scan, and
-failure steps, to the DFA's one, and, before the dense rows below, measured
-1.94x to 2.47x slower on r9g and 3.16x to 3.72x on r8i. Full-Slice count runs on
-the automaton wherever it has its skip table, described below, even where the
-first-match DFA initializes, since the dense rows and the skip made the
-automaton's count the faster one, as the measurement below records; the
-first-match DFA is then never built for a count. Inputs too short for the skip
-count on the automaton too, which that measurement did not cover. An automaton
-without the skip table, as for a set with a literal shorter than 4 bytes, counts
-on the first-match DFA wherever it initializes. Where the DFA cannot initialize,
-the automaton answers in its place. A boolean `find` runs the longest-match DFA
-and a count the first-match DFA, which needs less memory, so between the two
-DFAs' least budgets such a set finds on the automaton and counts on the DFA, and
-`english-10` under a 96 MiB budget, which keeps its skip table, finds and counts
-on the automaton. A DFA count that gives up returns no count, and the matcher
-counts on the automaton. Trino checks the automaton against the forward-DFA
-budget before compiling a program, while the other languages charge it to that
-budget beside the program wherever the program fits. The compile applies the
-same rule in every language, but a Trino pattern never reaches it with an
-automaton that fits: the program's DFA budget is smaller than the forward budget
-Trino checked.
+**Extraction.** Preserve priority through factored prefixes, empty
+suffixes such as `absentmindedness(?:|'s)` and classes of at most 16
+code points. A choice must end its concatenation. Expanding `[ab][cd]`
+would multiply choices. Omit final alternatives equaling or extending an
+earlier literal but count them toward 64. RE2 longest match and elements
+flagged for folding stay off this route. A class already folded by the
+parser, such as Rust's `[Kk\u{212A}]`, is an ordinary class.
 
-RE2, Java, and Rust keep the program wherever it fits the budget, so
-`english-10` still retains about 14.7 MB under a 96 MiB budget: the program and
-its reverse expression beside the 2.7 MB automaton. Only where the program does
-not fit does such a pattern compile without one. The compile that the budget
-rejected is discarded, and two checks against the forward share follow: the
-temporary trie of every literal that spells the full-match list below must fit
-it, and then the automaton must fit it together with that list. Where both pass,
-the pattern keeps only the automaton and the list, and every operation runs the
-automaton, as in Trino, with no reverse expression; otherwise the compile fails
-as it would without this route. `english-10`, whose program needs about 23.9 MiB,
-compiles this way below that, from 3.11 MiB, a budget the temporary trie sets,
-and retains about 2.8 MB; Trino compiles it from 2.63 MiB.
-Dropping the program wherever the longest-match DFA cannot initialize, as for
-`english-10` under a 96 MiB budget, was measured and rejected: with every
-operation on the automaton, full-Slice count took 1.86x to 2.34x the time on r9g
-and 2.46x to 3.33x on r8i, find on short rows 7% to 12% more on r9g and 3.5% to
-5% more on r8i, and compile 8% to 15% more. Memory is saved only at a budget
-that would otherwise reject the pattern. Measured again after the dense rows
-and skip table below, `english-10` full-Slice count on the automaton alone took
-0.40x to 0.60x the program's time on both platforms, so the count half of that
-measurement was reversed: a set with its skip table counts on the automaton
-beside the program, as described above. The find half still holds: at a 32 MiB
-budget, which before the packed-instruction charge left `english-10` only the
-automaton, search took 4% to 6% more than at a 96 MiB budget on r9g and
-per-line find 4% more on r8i.
+Bound nesting at 256, expanded literal bytes at 2^22 and extraction
+work at 2^24 to avoid quadratic copying. Switch to spelling one literal
+at a time if lists exceed eight times the set's memory allowance or
+duplicate lookups exceed eight extra slots per lookup plus 1,024 in
+total. This can admit a fitting set despite expensive temporary lists.
+The trie for 64 or fewer alternatives shares this work bound. Exceeding it
+keeps the program. Each level holds at most 64 literals of at most 64 bytes,
+so its lists need no byte charge.
 
-Without a program, a search anchored at its start walks the automaton's goto
-transitions from the root and keeps the deepest state that holds its own
-literal: every state below a literal's state belongs to an earlier literal, so
-the deepest match has priority. A full match also needs the literals the
-automaton omits: in `sam|samwise`, leftmost-first search never reports
-`samwise`, but RE2, Java, and Rust all full-match it. The pattern keeps a
-sorted array of every literal that extends another literal of the set, spelled
-from a transient trie that does not stop at match states, and a full match is
-either a literal the goto walk ends on or a member of that array. `english-10`
-has 14,562 such literals, about 0.25 MB.
+**Routes.** Trino takes a fitting set from the forward share before
+compiling a program and uses it for every operation, as for its small
+trie. RE2, Java and Rust keep a fitting program, charging the set beside
+it to forward DFA space.
 
-At the root, with the Vector API and at least 64 bytes left, the automaton skips
-the bytes that lead no literal with a vector scan for its leading bytes; walking
-the root's row over every byte lost on 1024-byte rows. The scan uses the forward
-DFA's kernel selection, two or three bytes or a contiguous range of 4 to 64, and
-otherwise its nibble tables, which take 4 to 64 bytes with at most 8 high
-nibbles. It is not the DFA's start-byte skip, which prefers its start literal
-filter for up to 16 common start bytes or its start class filter for a few
-narrow classes, covers a single start byte with its prefix scan, and
-vector-scans only with at least 1024 bytes left. The skip is exact, since a byte
-that leads no literal leaves the automaton at the root and records nothing. It starts only at a second root miss in a row, and stops for the rest of the
-search once 4 skips in a row each moved fewer than 16 bytes, as on prose, where
-a skip crosses only the punctuation and space between words. The DFA's count
-self-loop scan takes the same limit, but there it may re-arm its scan instead
-of stopping. The skip, with its tables where it needs
-them, is built only where the automaton still fits the memory it may retain with
-it; otherwise the search reads the bytes the root skip would have crossed, or
-steps by windows in a set with a skip table, so no pattern that compiled without
-the skip fails to compile. Where the pattern keeps its program, a skip that
-would cost either forward DFA its initialization is dropped too, since the skip
-changes no result, so a set the DFA cannot hold searches without it. A set
-without a program has no forward DFA and builds the skip where it fits beside
-the full-match list.
+| Operation with program and set | Route |
+| --- | --- |
+| Group-zero matcher find | Automaton within the region |
+| Full-Slice boolean find | Longest-match DFA if it can initialize, otherwise set |
+| Count | Set if it has a window shift table or the first-match DFA cannot fit, else DFA |
+| Other operations, including anchored and full matches | Program |
 
-At a state without a dense row, the walk rejects a byte above the state's last edge
-first, so its scan over the sorted edges needs no bound test. Against the
-bounded scan, `english-15` search took 0.62x to 0.66x the time on r9g and 0.85x
-to 0.86x on r8i. `english-10` is accepted at +4.6% on r9g and +3.6% on r8i, from
-the sentinel edge scan on its dense sets, on top of about 1.03x to 1.11x on r9g
-after the root skip, and the gd sparse Trino contains row at +1.5% on r9g.
+The first-match DFA can fit when the longest-match DFA cannot. A failed
+DFA count can restart on the set through the matcher. The window shift table
+choice covers even inputs too short to skip, an unmeasured case. In
+2.2 development on r9g and r8i, `english-10` full-Slice count on the
+automaton alone took 0.40x to 0.60x the program's time.
 
-The states up to depth 3, which take most of a search's transitions on the
-measured dictionaries, also keep dense rows over byte classes, as the
-aho-corasick crate's noncontiguous NFA does for its shallowest states, but each
-row holds the state's complete transition with failure links resolved, so a
-search reads one entry where it would scan edges and follow failure links.
-`english-10` retains 2.64 MB with them against 1.84 MB without, 801 KB more, for
-searches in 0.41x to 0.49x the time on r9g and 0.46x to 0.47x on r8i, and
-`english-15` in 0.43x to 0.54x. The row entries take at most 1 MiB and are built
-at the deepest depth whose rows fit the memory the automaton may retain. Where
-the pattern keeps its program, the rows and any skip table yield only where
-removing them lets a forward DFA initialize: unlike the root skip, a set that a
-DFA cannot initialize beside either way keeps them, as `english-10` does under
-a 96 MiB budget, where the longest-match DFA initializes beside neither.
-Every large set also carries the rows' fields, 24 bytes with compressed
-pointers, whether or not it builds rows, which can move a budget edge by that
-much. Java's gd `set-dense-english` reusedContains row is accepted at 1.101x on
-r8i, a bimodal row, and Trino's synthetic gd `set-sparse-numeric` reusedContains
-row at 1.033x on r9g and 1.082x on r8i.
+If forward compilation exceeds the budget, first fit a temporary trie
+of **all** literals into the forward share, then fit the set beside a
+sorted list of literals extending others. Otherwise compilation still
+fails. Keep no reverse expression. Anchored search walks goto edges and
+takes the deepest state with its own match. A descendant can survive only
+for a higher-priority literal. Full match also consults the list because
+`sam|samwise` never reports `samwise` in a search but matches it in full.
 
-Where every literal has at least 4 bytes, a search of 64 bytes or more skips
-ahead as in Wu and Manber's multi-pattern search: a 1 KiB to 64 KiB table maps
-the hash of each window's last two or three bytes to the distance within which
-no literal starts, and a zero distance walks the trie from the window start. The
-windows are as long as the shortest literal, at most 16 bytes. The table is
-built only where it fits the memory the automaton may retain, and not where more
-than a quarter of its hashes have distance zero, which only a set of thousands
-of windows reaches. It takes that memory before the dense rows, since it retains
-at most 64 KiB against the rows' 1 MiB and saves more: `english-10` retains a
-64 KiB table, 2.71 MB in all, for searches in 0.21x to 0.22x the time without
-dense rows or a skip table, where the rows alone give 0.41x to 0.49x, and in
-0.30x the regex crate's time. The walk allowance is checked after each failed
-trie walk, against 4,096 trie edges plus two per byte passed, so one walk can
-take the total past it before the automaton takes the rest, and a run of near
-misses stays linear. Shorter searches run the automaton, which won on the
-benchmark's short rows. On text no literal starts in, such as digits searched
-for a word list, a window step crosses at most `window - block + 1` bytes, 5 for
-gd's 7-byte windows, where the root skip's one vector scan crosses the run: with
-windows alone, gd's Trino `set-sparse-numeric` took 18x to 31x the time without
-dense rows or a skip table, and 1 KB `LITERAL_SET` rows 7.5x to 10.7x. No
-compile-time test separates such text from prose, since gd's
-`set-dense-english`, which skipping ahead speeds up, uses the same set. So a set
-with the root skip scans to the next leading byte from a window start whose byte
-and the next lead no literal, and, until the root skip's short-scan limit ends
-its scans, leaves the last 64 bytes of the search to the automaton, where the
-root skip stops too. Once the limit ends them, the search steps windows to the
-last full window with a new walk allowance, so it can skip into those last
-bytes, and a later allowance handoff starts the automaton's short-scan count
-afresh. This is kept: by then the text is dense in leading bytes, where window
-steps win.
+**Search tables.** Add these in order where space permits.
 
-The literal set is what the parsers' factoring leaves of a dictionary: literal
-strings, empty alternatives as in `absentmindedness(?:|'s)`, and classes of at
-most 16 code points merged from single-character alternatives, in the
-alternation's priority order. A choice of several literals must end its
-concatenation, as the factoring always places it, so every literal extends a
-prefix written once in the pattern and the automaton stays bounded by the
-pattern's size. A choice before more text, such as `(?:a|b)c` or `[ab][cd]`,
-would expand to every combination, so it keeps the program. Extraction also
-stops past a fixed amount of work, which a long run of separately flagged
-literals or deeply nested choices would otherwise make quadratic in the pattern.
-The expansion also stops once what it builds passes 8 times the forward share,
-since building literal lists costs a few times the set they make; past it, the
-set is built literal by literal, so it is admitted exactly when the finished set
-fits. Where a choice ends the pattern, the expansion skips each literal that
-equals or extends an earlier one, which a leftmost-first search never reports,
-but still counts it toward the route's 64-literal threshold. The set also goes
-to the literal-by-literal build when colliding hashes make that check's lookups
-step past more than 8 slots per lookup in all, plus a small allowance. The
-trie's extraction has the same work bound, so a pattern past it with 64 or fewer
-alternatives keeps the program too, but no memory bound: it stops at the first
-literal longer than the 64 bytes the trie takes, so it holds at most 64 such
-literals per nesting level. Deliberate limits: RE2's longest-match mode keeps
-the program, because the automaton reports leftmost-first matches, and literals
-or classes carrying a case-folding flag keep the program. A class the parser has
-already case-folded, such as Rust's `[Kk\u{212A}]` for `(?i)k`, is an ordinary
-class.
+1. With shortest literal at least four bytes, use Wu and Manber's hashed
+   window shift table on searches of at least 64 bytes. The window is the shortest
+   length capped at 16. Hash its last two bytes, three from length six.
+   Reject a 1 to 64 KiB table with more than a quarter zero entries.
+   Zero means walk the trie. After each failed walk, hand the rest to
+   the automaton past 4,096 edges plus two per byte advanced. One walk
+   can overshoot, but near misses stay linear.
+2. Fit complete byte-class rows through the deepest affordable level up to
+   three, with at most 1 MiB of entries. Resolve failure links in advance.
+   On sparse rows, reject bytes above the last edge, then use that edge
+   as a sentinel in Knuth's ordered search.
+3. With vectors and at least 64 bytes left, skip to a leading byte on a
+   second root miss. Use the DFA's two- or three-byte scan, a contiguous
+   range of 4 to 64 or nibble tables for 4 to 64 bytes with at most eight
+   high nibbles. Stop after four consecutive skips shorter than 16 bytes.
+   When neither the byte at a window start nor the next byte starts a literal,
+   the window search uses this scan to reach the next leading byte. It hands
+   the short tail to the automaton. At the short-skip limit it instead resumes
+   plain windows with a fresh walk allowance through the last full window. A
+   later automaton handoff resets the short-skip count.
+
+With a program, drop root skipping unless both forward DFAs can initialize
+beside the set stripped of search tables. Drop the dense rows and window shift
+table together if that restores a DFA's ability to initialize. Otherwise dense
+rows and the window shift table can stay even when a DFA cannot fit. Table
+fields cost 24 bytes with compressed pointers even without rows and can move a
+budget boundary.
+
+**Costs and alternatives**
+
+- Dropping a fitting program when the longest-match DFA cannot start
+  saves memory but slows `english-10` compilation and short finds on
+  r9g and r8i, search on r9g and per-line find on r8i.
+- Walking sparse edges and failure links for boolean find loses on dense
+  leading bytes on r9g and r8i. Without dense rows and skips, counting
+  `english-10` on the set also lost on both.
+- Walking every root byte loses on 1,024-byte rows. Root skipping costs
+  time on `english-10` on r9g.
+- Sentinel scans hurt `english-10` on both hosts and Trino gd sparse
+  contains on r9g.
+- Dense rows cost memory and slowed Java gd `set-dense-english`
+  `reusedContains` on r8i (bimodal) and Trino synthetic gd
+  `set-sparse-numeric` `reusedContains` on both.
+- The window shift table alone loses on Trino gd `set-sparse-numeric` and 1 KB
+  `LITERAL_SET` rows. The same dictionary benefits on `set-dense-english`, so
+  compilation alone cannot choose.
 
 ### Boolean Partial-Match Specializations
 
-Full-Slice boolean `find`, `lookingAt`, and `matches` calls may use
-compile-time plans for exact literal, nullable-start, contains, equality,
-prefix, and suffix expressions. Compilation selects a pattern's full-Slice
-routes once, and the pattern's class fixes them. Each language class is the
-engine shape. Its package-private shape classes (exact literal, literal kernel,
-literal alternation, literal set, fixed width, class run, byte table, and scan
-plan) override `find`. They override the count, `matches`, and `lookingAt` where
-their routes differ from the engine's. The literal-set class, outside Trino, is
-the literal-alternation shape of a pattern that compiled no program, a class of
-its own because it routes `matchInternal` to the set and so leaves the
-program-bearing class untouched. Each override makes one call to a final
-route method of `CompiledPattern`, so a call site that sees one class can
-inline one route. The class selects the routes; within them, the scan-plan
-shape holds three immutable per-instance facts: whether `find` keeps its literal
-kernel, whether a start-anchored plan counts with one attempt, and whether
-short boolean calls run on the ordinary engine. The literal-kernel routes each
-switch on their own plan kind, so the kind one operation runs stays out of
-another's branch profile. Only a pattern that cannot match empty takes a shape
-other than the engine. RE2 has a second engine-shape class,
-`EmptyMatchFilterRe2`, for a pattern that can match empty and whose options ask
-for the filters of [RE2 Empty-Match Options](#re2-empty-match-options). With
-compressed references, the `Re2` layout is 120
-bytes, including references to the shared single-byte table, the
-[matcher counter](#bounded-character-class-counting), and the
-[required bytes](#short-window-required-bytes-reject), plus the base pattern's
-per-pattern ordinary-engine flags, the last of which, whether full-Slice find
-runs a [gated one-byte search first](#minimum-inner-literal-search-window), took
-it from 104 to 112, and the shortest and longest span that can hold a match,
-which took it to 120. The scan-plan shape's three facts fit in the base
-pattern's padding, so its layout is 120 bytes too. A pattern with a scan plan
-takes the scan-plan shape. Its full-Slice `find` keeps the literal contains,
-prefix, equality, and final-line equality kernels, and its `matches` and
-`lookingAt` keep their literal kernels, which answer without reading past the
-literal. Its other boolean calls run the plan, apart from the short-input and
-count routes that leave it for the ordinary engine. Scan-plan boolean calls
-also stop once a match is certain, as described in the
-[scan-plan guide](docs/benchmarks/SCAN_PLAN.md#integration).
+A full-Slice `find` may only need to answer whether a literal occurs.
+`lookingAt` may need a prefix comparison and `matches` an equality
+test. Compile each route once when normalized analysis proves the same
+answer. RE2 and the Rust crate likewise avoid capture work for existence
+checks. See
+[boolean-call shortcuts](docs/reference/OPTIMIZATION_CATALOG.md#boolean-call-shortcuts)
+for the Thompson, Cox, PikeVM and .NET precedents.
 
-These plans apply only when normalized expression analysis proves equivalent
-existence semantics. APIs that accept a range, return boundaries or captures, or
-produce a `MatchResult` retain the ordinary DFA, OnePass, BitState, and NFA
-cascade when no scan plan applies, except on a Trino fixed-width pattern that
-compiled no program, whose every operation runs the [fixed-width
-matcher](#fixed-width-rare-class-candidates), on a [large literal
-set](#large-literal-alternations) that compiled no program, whose every
-operation runs the automaton, on a capture-free exact literal in RE2, Java,
-and Rust, whose unanchored one-shot searches use its exact-literal span
-search, on a fixed-width pattern in RE2, Java, and Rust, whose unanchored
-one-shot searches run the fixed-width matcher below, and on a `.*literal.*`
-pattern in RE2, Java, and Rust, whose unanchored searches run the dot-star
-literal matcher below. A
-group-zero matcher of a one-byte pattern finds on the single-byte table in every
-language, Trino's included, while fewer than 64 bytes are left; a longer search
-runs the group-zero forward cursor, whose vector byte scan the table replaced,
-because the table, which reads every byte, lost on 1024-byte rows. A pattern
-with a scan plan takes no table, so its matchers keep the plan. Unsupported
-shapes, position-dependent assertions, and other unproven forms retain the
-ordinary path. Compilation builds the single-byte table; direct boolean calls
-allocate no matching storage.
+**Dispatch.** Like the Rust crate, select a strategy at compile time.
+The language class supplies the ordinary engine, including nullable-start
+finds. RE2 also has `EmptyMatchFilterRe2` for
+[filtered empty matches](#re2-empty-match-options). Nonempty shapes can
+override find, count, lookingAt and matches where needed. Exact literals,
+literal kernels, alternations, sets without programs, fixed widths, class
+runs, byte tables and scan plans each have their own class. A program-free
+set overrides internal matching too. Trino subtypes call span matchers
+directly because compiled-pattern dispatch costs extra on Graviton.
 
-When the general engine would otherwise answer, full-Slice boolean `find` and
-count in RE2, Java, and Rust use the literal-alternation and fixed-width span
-matchers Trino uses. Trino's subtypes call these matchers directly because
-routing through the compiled pattern's dispatch measured about 9% more per
-call on Graviton; a fixed-width pattern whose search can bail takes no subtype
-and runs through the compiled pattern, which holds the program it bails to. A
-group-zero `RegexpMatcher.find()` of a fixed-width pattern, or of
-a [large literal alternation](#large-literal-alternations), searches the same
-matcher in every language, while Trino's span subtypes iterate theirs directly.
-The unanchored one-shot searches of a fixed-width pattern in RE2, Java, and
-Rust, such as `findInto`, search it too. These calls paid the general engine's
-setup for the same span; on short everyday rows such as ISO dates, that was a
-literal scan whose hit was thrown away and one or two DFA entries. A search
-that bails runs again on the general engine from its start.
-A literal alternation's matcher searches by itself only while fewer than 64
-bytes are left, and a longer search takes the program's search, whose
-start-byte scan the matcher replaced: the DFA's candidate cursor, which the
-matcher creates on its first long search, where the literals differ in length,
-and the group-zero forward cursor where they share one. On 1 KiB rows of
-`ERROR|WARN|FATAL`, a matcher's finds without that hand-off took 2.0x the time
-on r9g and 4.4–4.6x on r8i, while 16 to 64 byte rows measured flat. The search
-reports the leftmost-first span lying entirely in the matcher's region, as the
-general engine does: a region end that cuts `abc` of `abc|x|ab` leaves `ab`.
-Compilation resolves the matcher; a pattern with a single-byte table or a class
-counter finds on that instead.
-
-A nonempty exact literal answers a group-zero `RegexpMatcher.find()` within the
-matcher's region in every language, Trino's included, and, without capturing
-groups, its unanchored one-shot searches in RE2, Java, and Rust, with the span
-search Trino's exact-literal operations use: the literal's prefix scan, or
-`Slice.indexOf` when fewer than 64 bytes remain in the Slice after the search
-start and the probe is the literal's first byte. The general engine ran a
-forward DFA for these searches, with the start at the end less the literal's
-length; on the 2.1 release run, `findInto` of `literal` took 3.6 to 4.1 times
-the Rust crate's time on r8i, whose find answers from its substring prefilter.
-The first occurrence from the search's start ends before any later one, so one
-that ends past the region's end leaves no match. The prefix scan reads only the
-region, so a loop of short range finds over a long text reads each byte a
-bounded number of times; `Slice.indexOf` may read fewer than 64 bytes past it. A
-one-byte literal's matcher keeps the single-byte table, and a one-shot search of
-a literal with a capture keeps the engine, which reports the capture. The
-exact-literal classes override the `matchInto` overload without workspace
-parameters, through which every one-shot search passes: C2 inlines no callee
-whose signature names a class not yet loaded, and a process that runs only exact
-literals may never load the engines' workspaces.
-
-The count of a `.*literal.*` pattern whose dots match any character but their
-stops, a line feed and at most seven others, a group-zero `RegexpMatcher.find()`
-of it within the matcher's region, and its unanchored one-shot searches run the
-dot-star literal matcher in RE2, Java, and Rust, as Trino's dot-star subtype
-does for its span operations: the literal's first occurrence, found with the
-pattern's contains search, or with `Slice.indexOf` in a window under 64 bytes
-as [Trino Regexp Literal Searches](#trino-regexp-literal-searches) describes,
-widened over the characters the dots match on each side. The one-shot searches
-are `find` of a range, `findInto`, `findResult`, and RE2's `replaceFirst` and
-`extract`, which the literal-kernel classes answer from their one-shot
-`matchInto`, above the engine hook, and RE2's `replaceAll`, whose loop reaches
-the matcher through the engine hook. An anchored call keeps the
-ordinary engine: a match from the call's start cannot cross the first line feed,
-past which the matcher would search on for the literal. An unanchored call makes
-no long-window check, which for such a pattern would never shorten the search:
-its find plan is the contains plan, only a pattern that finds on the general
-engine checks long windows for a required literal, and the
-matcher scans for the literal itself and stops at the region's end. The matcher
-calls the contains search itself, and `matchInto` calls the matcher. C2 limits
-inline depth below the method it compiles, and forwarding frames spend that
-depth. A caller that inlines the public entry spends part of it above the
-entry, and past the limit the search's word reads ran out of line, at 3.6 times
-the instructions per word.
-
-The walk that fixes the match start begins at the region start and, once it
-meets the first line feed, jumps to after the last one before the literal, found
-by a backward scan: no character the dots read holds a line feed, so the walk
-would restart at each one, and only a malformed byte after the last can move the
-start further. A count needs only each match's end, so it walks only the dots
-after each literal, and resumes there. Both walks step over ASCII other than a
-line feed without the width table, and a run with at least 64 bytes left with
-the vector scan the DFA count uses to leave a `[^\n]` loop.
-
-The dots read characters as the compiled byte ranges of their class do, which
-depend only on the pattern's encoding and the class's stops, so compilation
-picks a table of character widths and the walk has no language branch. For
-`[^\n]` in UTF-8 the class holds all of U+0080 through U+10FFFF, whose byte
-ranges accept overlong three- and four-byte forms, encoded surrogates, and
-values above U+10FFFF, and reject bare continuation bytes, C0, C1, F5–FF, and
-cut-short sequences; RE2's Latin-1 option and Rust's bytes API with `(?-u)` read
-each byte as a character. The analysis names a dot's stops, the characters its
-class leaves out, so the matcher takes any dot that stops at a line feed and at
-most seven others, no more than two of them ASCII. Java's default dot also stops
-at `\r`, U+0085, U+2028, and U+2029, and Rust's CRLF dot at `\r`. Dots of
-exactly `[^\n]`, as in RE2, Trino, Rust, and Java's `(?d)`, keep the walk
-described above; other dots take a variant of it, whose ASCII runs and backward
-jump look for every ASCII stop, at most three, and which reads a non-ASCII
-character as the class's byte ranges do: a UTF-8 class that leaves out a
-non-ASCII character accepts exactly the encodings of its members, so Java's
-default dot rejects the overlong forms and values above U+10FFFF that `[^\n]`
-accepts. Rust's Unicode dot in bytes mode is a class of characters in a pattern
-that reads bytes, so the analysis takes no matcher for it.
-
-The matcher reserves its own size from the forward-DFA budget after the
-contains search and, in every language, [yields to the forward
-DFAs](#memory-budgets-and-dfa-caching). Release 2.0's Trino dot-star subtype
-reserved nothing and was always built. So at the budgets where it would cost a
-DFA, Trino now runs `.*literal.*` on that DFA rather than the matcher. Trino's
-dot-star spans previously ended at any byte sequence that is not well-formed
-UTF-8; they now read malformed input as Trino's ordinary engine does, as every
-Trino route does.
-
-Full-Slice boolean `find` of literals in order with any bytes between them, such
-as RE2's `a\C*b\C*c`, `a(?s:.*)b(?s:.*)c` under RE2's Latin-1 option, or
-`(?s-u)a.*b.*c` in Rust's bytes API, searches for each literal in turn after the
-previous one's match with the ordered-literal matcher of Trino's contains, in
-place of the general engine. The matcher reads nothing between the literals, so
-it takes only gaps that match every byte sequence. A UTF-8 `(?s:.)` gap keeps
-the general engine in every language: the general engines of RE2, Java, and Rust
-all reject malformed UTF-8 in it, so `(?s:a.*b)` matches none of `61 ff 62`,
-`61 80 62`, `61 c0 80 62`, and `61 e2 82 62`, and Java, whose contract leaves
-malformed input unspecified, keeps its engine's answer as its scan plans do. The
-plan does not check a gap's bytes. A leading or trailing gap can match empty, so
-it does not decide whether a match exists. The matcher's memory comes from the
-forward DFA budget, as Trino's ordered-literal subtype's does, so a pattern with
-a tagged alternation program, or without room for the matcher, keeps the
-engine. Release 2.0 had no such plan outside Trino, and the
-matcher [yields to the forward DFAs](#memory-budgets-and-dfa-caching). Trino's
-contains keeps its own ordered-literal subtype, which checks each `(?s:.)` gap
-against the characters the engine's dot accepts and asks the engine when one
-fails, as the [Trino Compatibility Adapter](#trino-compatibility-adapter)
-describes; no Trino pattern takes the plan, since Trino reads only UTF-8 and has
-no dot that matches any byte.
-
-Full-Slice boolean `find` of a class run, a literal, and a class run, such as
-lh3lh3's email `([^ @]+)@([^ @]+)`, once decided from the byte on each side of
-each hit of the literal, with a matcher of its own, a density sample for a
-frequent one-byte literal, and a share of the forward DFA budget. Without it,
-lh3lh3 email finds take 1.04 to 1.06 of their time on Graviton and 1.00 to 1.05
-on Intel, so it was removed. Such a pattern runs the ordinary engine, which
-runs the gated inner literal search first where the pattern qualifies.
-
-The literal-alternation matcher's root-table route restarts its trie at every
-input byte, and a filter stop compares the literals that begin with its byte,
-so it takes only alternatives of at most 64 bytes; a longer literal keeps the
-general engine, whose DFA scans each byte once. The longest literal among the
-measured rows is 35 bytes, in rebar's Russian Sherlock names. When its literals
-admit a [start literal filter](#start-literal-filter), inputs of at least 64
-bytes may skip to the positions the filter accepts, unless the filter's stops
-are dense.
-
-The fixed-width matcher checks every occurrence of its candidate's first bytes,
-such as the `s` of `[a-z]shing`, which English text holds far more often than
-`shing`. Every language, Trino included, therefore keeps the DFA's inner literal
-search when its literal, or every literal of its set or class pair, has two or
-more bytes, and keeps no fixed-width matcher beside it. A second fixed-width
-matcher once answered that pattern's counts and matcher finds shorter than 64
-bytes; without it every row read 0.94 to 1.05 of its time, so it was removed.
-The literal kind's [minimum](#minimum-inner-literal-search-window) applies,
-and shorter searches run the ordinary engine. A Trino pattern on its
-fixed-width subtype keeps no program, and the search needs one, so a pattern
-whose `maxMemory` leaves no room for the program and its search keeps the
-matcher on the route without a program and compiles wherever the matcher fits.
-
-Nonempty exact-literal counting directly reuses `Prog.prefixAccel`, the existing
-whole-literal prefix scanner, and advances by the matched literal length.
-Empty-pattern advancement is unchanged. The new core single-byte boolean/count
-route applies only to inputs of at most 64 bytes; larger inputs retain the DFA
-and its ordinary failure fallback. Full-Slice boolean `find` of a capture-free
-one-byte member run (`x+`) tests bytes with the single-byte table under the same
-64-byte limit, and `find` of a compact class run stops at the first run reaching
-its minimum. Anchored `matches` and `lookingAt` of a compact class run fail at
-once when no run begins at the start; otherwise they run the same search, which
-goes on to scan the non-members after the start only when the run there is
-shorter than the minimum. Trino's existing byte count and explicit matcher
-routes share the same table without changing their input-size policy.
-Capture-retaining iteration remains generic. The table's retained size is
-reserved before a DFA can snapshot its memory budget. If it does not fit, the
-pattern keeps its generic execution route. Trino delegates to this table instead
-of retaining a second one.
-
-Targeted Java 25 measurements on C9g, C8g, and C8i retain this bounded sharing.
-Unconditional scalar literal and byte-table counting were rejected because
-they bypassed the DFA's accelerated scans on long sparse inputs. The 64-byte
-limit is conservative, not a claim of a universal scanner crossover. Direct
-prefix-scanner reuse improves dense literal counting about fivefold on all
-three CPUs while preserving sparse scanning on Graviton. The retained C8i
-sparse-literal trade-off is 1519 to 1685 ns over 32 KiB, about +166 ns,
-+10.9%, or +0.0051 ns/byte, with effectively zero allocation. Both versions
-use the same scanner; surrounding count-loop code and compilation differ.
-Instruction-level attribution has not been established.
-
-The focused C8i native whitespace-contains control changes from 27.49 to
-36.29 ns, +8.80 ns or 32%, with effectively zero allocation. Safe mode adds
-0.44 ns, and neither Graviton CPU regresses. At that time this pattern selected
-the general DFA route and bypassed the new byte scanner; a one-byte member run
-now takes the byte scanner on inputs of at most 64 bytes. Dispatch code size and
-compiled layout change, making JIT/inlining sensitivity plausible without
-establishing a specific instruction-level cause. Generic iteration stays
-within one percent on all three CPUs, and key/value contains adds at most
-0.97 ns. The small-operation losses and the eight-byte object growth are
-accepted for the larger measured literal/delimiter gains, not treated as noise
-or hidden in an aggregate. These are targeted qualification results, not a
-complete release benchmark refresh.
-
-Each ordinary call dispatches on its pattern's class rather than on a strategy
-byte. A call site that sees more than two pattern classes, counting each
-generated class, makes a virtual call. Future changes must keep each route's
-fixed cost independent of input size, allocation-free, and within the
+A single class at a call site lets C2 inline one final route. More than two,
+counting generated classes, can force virtual dispatch. Keep fixed dispatch
+costs independent of input length, free of matching storage and within the
 protected-path gate on Intel and Graviton.
+Separate switches keep each literal operation's branch profile local.
+The scan-plan flags fit in the ordinary pattern's padding in the measured
+120-byte `Re2` layout with compressed references.
 
-Every case-sensitive `Prog.prefixAccel` scan of a prefix of two or more bytes
-(the fused vector and SWAR pair scans, the first-byte scan with its last-byte
-check, and the moved-probe scan) charges its failed candidates to the
-contains search's comparison budget and continues with KMP once they pass it. A
-prefix with long partial matches, such as `a`×500 `b` `a`×500 in a run of `a`,
-then costs time linear in the input instead of the input times the prefix. The
-KMP shifts are built when the prefix is configured and charged to the program's
-DFA allowance, and a compile whose shift table does not fit what remains fails;
-a prefix under 64 bytes whose first byte does not recur shares the contains
-search's read-only table and is charged nothing.
-Case-insensitive prefixes stop at nine bytes and keep their scan.
-Because `Slice.indexOf` puts no limit on the bytes its failed candidates
-compare, every language's contains of a literal of two or more bytes uses the
-contains search when it fits the forward-DFA allowance, on a window of at least
-64 bytes. A shorter window keeps `Slice.indexOf`, whatever the literal's length:
-in a window of `n` bytes its failed candidates compare at most (n + 1)² / 4
-bytes, and a window under 64 bytes cannot hold a literal longer than the
-comparison budget. Where release 2.0 built the search, in Trino and for a
-literal of more than 64 bytes elsewhere, it reserves its memory whenever it
-fits, as it did; any other search [yields to the forward
-DFAs](#memory-budgets-and-dfa-caching). Scan-plan leading and
-required literals, capped at 256 bytes, still check every candidate; bounding
-them is a separate change.
+- Scan-plan find keeps contains, prefix, equality and final-line equality
+  kernels. Patterns without a scan plan also have suffix and final-line
+  suffix. `matches` and `lookingAt` keep their own literal tests.
+- Otherwise use the [plan](docs/benchmarks/SCAN_PLAN.md#integration)
+  and stop when success is certain. A start-anchored plan can count in
+  one attempt. Eligible anchored boolean calls through 48 bytes can use
+  the ordinary engine if its DFA supports the assertions. Unanchored
+  plans can hand dense or excessive work to the engine.
+- Ranges, boundaries and captures need their own proof. Without a
+  specialized route they keep the DFA, OnePass, BitState and NFA paths.
+  Matchers returning only group zero must stay within the region. For
+  `abc|x|ab` a region cutting off `c` can still match `ab`.
+
+**Exact literals.** For a nonempty exact literal, full-Slice find and
+count use `Prog.prefixAccel`. Count advances by the whole literal.
+Empty matches keep their language's advancement. A group-zero matcher
+and capture-free unanchored one-shot searches use the same span search
+as Trino. Use `Slice.indexOf` only when the probe is the first byte and
+fewer than 64 bytes remain in the **Slice**. It can read beyond the
+region by less than 64 bytes. If the first hit ends past the region,
+no later hit fits. Otherwise the prefix scan reads only the region.
+One-shot calls with captures keep the engine. Override `matchInto`
+without workspace parameters because unloaded signature classes can
+prevent inlining. The DFA route for `findInto` of `literal` lost to the
+Rust crate's substring prefilter on r8i.
+
+Bound the work of long partial matches such as 500 `a`s, `b` and 500
+more `a`s in a run of `a`. Following CPython, Go and memchr, charge
+failed comparisons including the mismatch. Past progress plus 64 bytes,
+continue at the next start with Knuth, Morris and Pratt's algorithm.
+This keeps contains and exact prefix scans linear, including the vector
+and word pair scans, first-and-last checks and moved probes. The scans
+build on RE2, Muła and memchr.
+
+- Prefix shifts must fit the program's DFA allowance or compilation fails.
+  Below 64 bytes a nonrecurring first byte permits a shared read-only
+  table at no charge. Folded prefixes keep their nine-byte cap.
+- For contains with at least two literal bytes, use the retained search
+  from 64 input bytes. Shorter windows keep `Slice.indexOf`, bounded by
+  `(n + 1)² / 4` failed comparison bytes for length `n`. Reserve whenever
+  it fits for Trino or literals longer than 64 bytes. Other reservations
+  preserve forward DFA initialization. Without the kernel use substring
+  search. Scan-plan literals have a separate 256-byte cap and can check
+  every candidate.
+
+**Byte tables and runs.** Reserve a shared table before DFA initialization
+if it fits and there is no scan plan. The core table route handles find
+and count through 64 bytes inclusive. Find also tests a capture-free run
+such as `x+` there. Longer finds use the program. Run counts and longer
+table counts can use the [class counter](#bounded-character-class-counting)
+before DFA counting. Trino can count directly on the table at any length.
+A group-zero matcher uses the table with **fewer** than 64 bytes left
+and can use the forward cursor from 64 bytes. Capturing iteration and Rust
+searches of partial regions that keep input context bypass the table.
+Compact class find stops at the minimum. Anchored calls fail immediately if
+the first byte is outside the class. Otherwise they run the same search, which
+can scan farther after a short first run. Accept only a span starting at the
+first byte and reaching any required end.
+
+**Alternations and fixed widths.** When a general find would otherwise
+run, share Trino's span matchers for find and count. Single-byte tables
+and class counters take precedence for group-zero iteration.
+
+- Following Perl and Rust's priority tries and Hyperscan's masked folded
+  checks, bound small alternations to 64 literals of at most 64 bytes
+  each. Restarting at each byte or comparing candidates at filter stops
+  would otherwise cost too much. From 64 bytes a
+  [start literal filter](#start-literal-filter) can skip sparse stops.
+  Dense starts can return find and count to the DFA when available.
+- With a program, group-zero iteration uses the small matcher below 64
+  bytes. Longer windows can use a lazy candidate cursor for differing
+  lengths or a forward cursor for equal lengths. Staying on the small
+  matcher slowed 1 KiB `ERROR|WARN|FATAL` rows on r9g and r8i.
+  [Large sets](#large-literal-alternations) keep their own search.
+- [Fixed widths](#fixed-width-rare-class-candidates) also serve group-zero
+  iteration and unanchored one-shot calls, avoiding engine setup on ISO
+  dates. A find that bails restarts at its original start. Trino's
+  program-free matchers answer every operation.
+
+**Dot-star spans.** Following GNU grep's widening of a literal to its
+line and motivated by Joni, widen the first literal hit of an unanchored,
+greedy, capture-free `.*literal.*` over both adjacent runs. Use a nonempty
+exact literal of whole characters and matching dot rules on both sides.
+Use the contains search where available from 64 bytes, otherwise
+`Slice.indexOf` within the window. No long-window reject is needed.
+Reserve after contains, yielding to forward DFAs even in Trino.
+
+This serves counts, group-zero iteration and unanchored range finds,
+`findInto`, `findResult` and RE2 `replaceFirst` and `extract`. Keep
+`matchInto` and the contains call direct to preserve inline depth for
+word reads. RE2 `replaceAll` reaches the matcher through the engine.
+Anchored calls keep the engine because searching beyond a stop could
+return a later start.
+
+- Compile the encoding and stops into width tables. Require line feed
+  among at most eight stops, at most three ASCII. After the first ASCII
+  stop, scan back from the literal to the last one and resume after it.
+  Malformed input and non-ASCII stops can move the start farther. Count
+  walks only the trailing run and resumes at its end. For `[^\n]`, scan
+  ASCII inline first, then use vectors with at least 64 bytes remaining.
+- Latin-1 and Rust byte dots without Unicode consume bytes. In UTF-8,
+  `[^\n]` accepts C2–F4 leads with the appropriate continuation bytes,
+  including overlong three- and four-byte forms, encoded surrogates
+  and values above U+10FFFF. Reject bare continuations, C0, C1, F5–FF
+  and broken or truncated sequences. This applies to Trino too.
+- Rust CRLF dot also stops at `\r`. Java's default adds `\r`, U+0085,
+  U+2028 and U+2029 to line feed. With non-ASCII exclusions require
+  exact member encodings. Java `(?d)` keeps the line-feed rule. A Rust
+  Unicode dot in a byte program cannot use this matcher.
+
+**Ordered literals.** Adapt Trino LIKE's ordered search for unanchored
+full-Slice boolean find. Search each exact literal after the previous
+one. Outer gaps may match empty. Interior gaps must accept every byte
+sequence because the search skips them unread. RE2 `a\C*b\C*c`,
+Latin-1 `a(?s:.*)b(?s:.*)c` and Rust bytes `(?s-u)a.*b.*c` qualify.
+Keep the engine with tagged alternation or insufficient forward space,
+preserving DFA initialization.
+
+UTF-8 `(?s:a.*b)` must keep the engine's rejection of `61 ff 62`,
+`61 80 62`, `61 c0 80 62` and `61 e2 82 62` in RE2, Rust and Java,
+even though Java leaves malformed input unspecified. Trino's separate
+[contains route](#trino-compatibility-adapter) checks dot-all gaps and
+defers to the engine on an invalid gap.
+
+**Costs and alternatives**
+
+- A plan checking both neighbors of `@` and sampling density for
+  `([^ @]+)@([^ @]+)` cost space and was removed; use the gated inner
+  search where eligible. Without it, in 2.2 development on Graviton,
+  lh3lh3 email finds took 1.04 to 1.06 of their time with the neighbor
+  plan, and Intel ranged from flat to slower.
+- Unconditional scalar literal and table counts lose on long sparse
+  inputs. Table iteration loses on 1,024-byte rows.
+- Prefix reuse speeds up dense literal counts but costs time on C8i sparse
+  literal count over 32 KiB.
+  C8i whitespace contains also slowed, especially native, on a DFA
+  route. JIT layout is a possible cause, unproven for either loss.
+  Small key/value contains costs across C9g, C8g and C8i and eight bytes
+  of object growth are accepted alongside the literal and delimiter gains.
 
 ### Match-Every-Byte Shortcut
 
-The full-match shortcut is enabled only for patterns that accept every possible
-byte sequence: `\C*` in UTF-8 mode and dot-all `.*` in Latin-1 mode. UTF-8 dot-all
-`.*` is deliberately excluded because malformed UTF-8 must still be rejected.
+A full match needing at most group zero can accept the remaining range
+directly when the compiled expression is a star over any byte (`\C*`)
+or any Latin-1 character (dot-all `.*`). OnePass also takes this shortcut for
+boolean calls. UTF-8 dot-all must still reject malformed sequences its
+character ranges cannot consume.
 
 ### Fixed-Width Rare Class Candidates
 
-A bounded repeat of classes such as `[a-q][^u-z]{80}[x\xE0-\xFF]` grows the
-lazy DFA's subset states until it gives up and the search runs the NFA. The
-fixed-width matcher therefore takes capture-free patterns of a fixed count of
-2 to 256 characters, other than exact literals, classes above ASCII included.
-Latin-1 and Rust byte patterns read a byte at a time. A UTF-8 position with
-members above ASCII reads one character as the compiled class's byte ranges
-read it, malformed input included. In UTF-8 every character a position accepts
-begins with a byte that is not a continuation byte, so a later match has its
-candidate character later too, and the first verified candidate is the
-leftmost match; in byte mode every position is one byte.
+For `[a-q][^u-z]{80}[x\xE0-\xFF]` the lazy DFA can exhaust its cache.
+Search for one position's possible first bytes and verify the others
+around each hit. This follows Oniguruma and Joni's weighted map search,
+.NET's fixed-distance sets and Hyperscan's lookaround, motivated by the
+Rust crate's everyday spans.
 
-The matcher verifies the other positions around each candidate, the character
-of one chosen position. An ASCII singleton pattern, at most 64 bytes of ASCII
-bytes and classes with a position of one member, takes that position's byte
-whatever its rate. Any other pattern takes the position whose first bytes
-English text holds least, only when that is under once in 100 bytes, preferring
-a position whose first bytes are all ASCII and rating bytes above ASCII at the
-rarest ASCII byte's rate. It finds a candidate of one first byte as a one-byte
-literal search does, with the vector byte-set scan in a search of at least 1,024
-candidate positions where vector support is available and `Slice.indexOf`'s
-word-at-a-time scan otherwise, and one of several with the DFA's small byte-set
-vector scans, sampling their productivity as the DFA's start-byte scan does. A
-search chooses the one-byte scan once, where it begins, and a long one runs a
-loop of its own: a length test on each candidate search, or the array the vector
-scan reads held live across a short one, made short rows up to 3.6% slower on
-Graviton and 8.5% on x86-64. The accepted shape takes Trino `isoDate`
-`reusedCount` from 21.4 to 22.1 ns on x86-64, 1.035 of its earlier time, and
-ties on Graviton.
-The following timing ratios are from B16's four-host-per-platform A/B
-against `47eaddfd9`. Ranges span language/operation cell geomeans of
-same-host ratios.
-A position checks an ASCII byte against two words of its own, its members
-below 64 and that word XOR its members from 64 to 127, both loaded by the
-position alone, so the loads can run while the byte is read. The byte's bit 6
-selects the low word or reconstructs the high word without a branch. A branch
-on it, as 2.0 took, mispredicted on prose, which mixes letters with spaces and
-punctuation, and made the
-82-position `[a-q][^u-z]{80}x` and `[a-q][^u-z]{80}[x\xE0-\xFF]` rows
-1.08-1.25x their earlier time on Graviton and up to 1.48x on x86-64, while the
-short date, UUID, and phone rows ran in 0.80-0.90 of it. Without the branch,
-the wide rows run in 0.96-1.05 of their earlier time on Graviton and 0.98-1.02
-on x86-64, and the short rows in 0.90-0.97 and 0.84-1.00. Only a Latin-1 or
-Rust byte pattern with a class above ASCII also holds two words a position for
-the bytes above ASCII, which only such a byte reads. One array addressed by the
-position and the byte together made each load wait for the byte and take a
-range check: C2 compiled 16 aarch64 instructions for each verified position
-of `isoDate`, where it compiles 12 without the branch and 9 with it, for
-the position's own words, and 10 in 2.0.
-A search for a candidate of one byte that never bails, in a pattern whose
-every position reads one byte, as in the everyday `isoDate`, `uuid`, and
-`trinoPhone` patterns, runs a loop of its own below the vector scan's cutoff:
-`Slice.indexOf` and the check, with no scan choice, failure count, or
-resampling. In the loop the other searches share, those values stayed live
-across `Slice.indexOf` and each check, and C2 spilled them: the path from an
-`indexOf` hit of Trino `uuid` back to the next search loaded or stored the
-stack 48 times, against 2 in 2.0 and in the loop of its own, and its 8-byte
-`indexOf` loop reloaded a value on every step. A count runs that search again
-from the end of each match, which C2 compiles apart and calls once for each
-match and once more to end the count, as 2.0's count did: a count kept in the
-search's loop stayed live across `Slice.indexOf`, and a Trino `uuid` count
-stored 14 values to the stack each time it searched for a candidate. With the
-masks addressed by the byte as well, the shared loop made the reused rows of
-these patterns 1.16-1.18x their 2.0 time in every language, on both platforms.
-Preferring the ASCII digit of `[0-9][^\n]{10}[а-я]` over its Cyrillic letter
-keeps that pattern as fast as the engine on Russian text; scanning the letter
-took 1.3-2.1x the time.
+Use 2 to 256 fixed positions without captures, folded literals, lazy
+repeats or assertions. Exclude all-literal patterns and mixtures of
+non-ASCII raw bytes with multibyte character positions. Latin-1 and
+non-Unicode Rust byte positions consume one byte. UTF-8 classes follow
+their compiled byte ranges even on malformed input. A UTF-8 character never
+starts on a continuation byte, so later starts have later candidate
+characters and the first verified candidate gives the leftmost span.
 
-A pattern the matcher takes yields to the engine where the engine has its own
-scan: when the program skips to a literal prefix, when a forward DFA would
-search a start literal filter that groups of one bit also give, or, for a
-candidate with bytes above ASCII, when the class-run counter takes the pattern.
-Without the first two, `(?i)Шерлок Холмс` on Russian text took 89-234x the
-engine's time, since its filter's three bytes stop far less often than every
-Cyrillic lead byte; without the third, `[а-я]{5}` on Russian took 2.9-3.1x and
-`[一-龥]{3}` on Chinese 1.32-1.34x the counter's time. Trino compiles its program
-to decide the order, as every language does, and keeps none only on its
-fixed-width subtype, for a pattern whose search never bails; every operation of
-a pattern that keeps none runs the matcher.
+- For all-ASCII patterns up to 64 positions with a singleton, choose
+  the first singleton regardless of frequency. Otherwise require less
+  than 1% estimated English probability, preferring all-ASCII candidates
+  and then the rarest. Price high bytes like the rarest ASCII byte.
+- A retained inner literal search with shortest member at least two
+  bytes wins over fixed width, including pairs. For `[a-z]shing`,
+  `s` alone stops too often. Keep the ordinary search below the inner
+  minimum. Omitting a second matcher for counts and matcher finds under
+  64 bytes can cost time, but neither choice won consistently.
+- Only the rarity-based choice yields to a literal prefix scan or a
+  [one-bit start literal filter](#start-literal-filter). An ordinary
+  start-byte scan or class filter does not displace it. If it can bail,
+  it also yields to an eligible matcher class counter. Trino builds
+  a program to check precedence for rare candidates and predicted
+  multi-byte inner searches. A matcher that can bail needs the program.
+  Otherwise Trino can use a direct subtype, even if the program cannot
+  fit but the matcher fits the forward share.
 
-A candidate with bytes above ASCII can be dense in text of another script, so a
-search, one find or one whole count, that has failed on at least 64 candidates
-at more than one per 32 bytes hands the rest to the engine. A count keeps its
-matches and counts on from the last match end; a find restarts on the engine
-from its start. The bail holds for that search only, as upstream RE2's DFA
-falls back per search, so a dense stretch does not cost later searches the
-scan. Natural Russian text reaches it: without the bail, `[а-я]{3}[.,]` took
-2.5-2.8x the time, `[а-я]{2}[.,!?]` 1.9-2.1x, `[А-Я][а-я]{3}` 1.3-1.5x, and
-`[а-я]{4} [а-я]{4}` 2.9-3.1x, in every language on both platforms; with it,
-all four measure flat against the engine. English text keeps the scan: its
-candidates fail about once per KiB. ASCII candidates do not bail, since English
-frequencies rate them.
+**Scanning.** For a single candidate byte choose vectors once with at
+least 1,024 possible positions and vector support. Otherwise use
+`Slice.indexOf`. For multiple bytes sample density to choose a
+table or vector byte-set scan. Counts can resample a scalar choice.
+Omit the DFA's separate productivity check. Keep a separate short loop
+for one-byte positions with one candidate byte and no bail. Count calls
+it from each match end.
 
-Against the engine, on 2 r9g and 2 r8i Spot hosts (JMH average time, JDK
-25.0.4+7), the `[a-q][^u-z]{80}[x\xE0-\xFF]` targets count 740-1,390x
-faster on English text, `[a-q][^u-z]{80}x`, which the DFA kept, 5-34% faster,
-`[0-9]{4}` 19-34x, `[A-Z][0-9]{5}` 34-42x, `[一-龥]{2}[，。]` on Chinese
-2.7x, and `[0-9]{4}` on short rows 3.7-4.6x. Deciding Trino's order on its
-program makes its single-use contains of an ISO date 11-15% slower to compile
-and run once.
+Load each position's mask for bytes 0–63 and its XOR with the mask for bytes
+64–127 independently of the byte. Bit 6 selects the result without branching.
+Only byte patterns with members above ASCII need two extra words per position.
+
+Following memchr and aho-corasick, give up for this find or whole count
+when a candidate set containing high bytes has at least 64 failures at
+more than one per 32 bytes scanned. As in RE2's DFA, a bail affects only this
+search. ASCII candidates never bail. Restart find on the engine. Count keeps
+completed matches and resumes at the last match end. If the ordinary count of
+the rest bails, the whole count bails.
+
+Against the engine, the matcher sped up counts of
+`[a-q][^u-z]{80}[x\xE0-\xFF]` on English text on r9g and r8i.
+
+**Costs and alternatives**
+
+- In 2.1 development on x86-64, the separate vector route raised Trino
+  `isoDate` `reusedCount` from 21.4 to 22.1 ns. Graviton tied. Building
+  the program also slows single-use Trino ISO date contains on r9g and r8i.
+- Rechecking length or retaining vector state slows short rows on
+  Graviton and x86-64.
+- Branching on bit 6 helps dates, UUIDs and phones but hurts prose on
+  `[a-q][^u-z]{80}x` and `[a-q][^u-z]{80}[x\xE0-\xFF]` on both.
+  Even branchless results include small losses on both wide rows.
+- Byte-indexed masks and a shared loop slow reused `isoDate`, `uuid`
+  and `trinoPhone` in all languages on Graviton and x86-64.
+- Keeping the count inside the search adds spills on Trino `uuid`.
+- Choosing the Cyrillic letter over the digit in `[0-9][^\n]{10}[а-я]`
+  loses on Russian text on Graviton and x86-64.
+- Ignoring program scans slows `(?i)Шерлок Холмс` on Russian text.
+- Ignoring counters slows `[а-я]{5}` on Russian and `[一-龥]{3}` on Chinese
+  on Graviton and x86-64.
+- Without the bail, Russian `[а-я]{3}[.,]`, `[а-я]{2}[.,!?]`,
+  `[А-Я][а-я]{3}` and `[а-я]{4} [а-я]{4}` lose in all four languages
+  on Graviton and x86-64.
 
 ### Bounded Character-Class Counting
 
-Counting a complete, unanchored, non-nullable greedy repetition of one character
-class scans the input once instead of running a complete matcher for every
-result. Each maximal matching run is partitioned according to the repetition's
-finite minimum and maximum, preserving ordinary leftmost-first match counts.
+Count a greedy nonempty repetition of one class by splitting each maximal
+run at the repeat maximum and counting a remainder only if it reaches
+the minimum. An unbounded repeat gives one match per qualifying run.
+This preserves leftmost-first counts without restarting the engine at
+each match. The JDK scans greedy runs directly. Lamport's word tests,
+Hyperscan's shufti and .NET's `IndexOfAny` inform the scans. Rust crate
+comparisons and rebar's `unicode/codepoints` motivated the counter.
 
-A Unicode class's exact membership bitset ends at its last member or at U+07FF,
-whichever is later, up to 136 KiB for a class with members in the last planes;
-an ASCII-only class in any language, a Latin-1 class, or a Rust class with
-Unicode mode disabled uses 32 bytes. A class whose last range runs to U+10FFFF
-keeps that range as a tail instead: every code point from the range's start is
-a member, and the bitset ends at the range before the tail or at U+07FF,
-whichever is later, and also marks the tail's members it reaches. A class of
-every non-ASCII character, such as a negated ASCII class or a dot that matches
-newline, has a tail from U+0080, so it keeps 256 bytes through U+07FF and holds
-everything past them. A membership test checks a flag for a tail before
-comparing the code point with the tail's start: comparing alone made a miss 5%
-slower on a short Unicode-class row, rebar's unicode/codepoints letters-lower
-family. The general counter is built lazily by a single writer and retained by
-the compiled pattern; a class repeat, or a single class that count takes as a
-single member, instead reuses its matcher counter, described below, when one
-was retained. The lazily built counter's size is independent of `maxMemory`, the
-planning budget that charges the program 72 and then 49 bytes per instruction
-and leaves the DFA caches the rest, and it does not scale with the expression or
-configured budget.
-Unsupported shapes continue through the ordinary DFA or matcher path. A
-Unicode class reads malformed UTF-8 as the ordinary engine's byte ranges for
-that class do, under the rule in [RE2 Scan Plans](#re2-scan-plans). A class of
-every non-ASCII character reads leniently. Any other class accepts only the
-encodings of its members, including any encoded surrogates it holds. Any other
-invalid byte matches nothing. A valid encoded U+FFFD remains an ordinary code
-point; a byte class reads bytes undecoded, so it counts malformed bytes like any
-others. An ASCII-only class also reads bytes undecoded, since every byte of a
-non-ASCII character, malformed or not, is at least 0x80 and matches none of its
-members.
+**Which counter**
 
-The count reads runs without branching on membership, which mispredicts at
-nearly every word boundary of ordinary text. A byte class updates its run
-arithmetically, byte by byte; on Graviton that beat reading memberships into a
-block mask. A byte class repeated at least once with no maximum, such as `\s+`,
-matches each run once, so it counts the members that begin the input or follow a
-nonmember instead, without tracking a run length. The run-length update made
-`\s+` counts of short rows 1.35 to 1.42 times slower on r9g and 1.13 to 1.23 on
-r8i than the branching partition before it. A longer minimum, as in `\s{2,}`,
-keeps the run-length update. UTF-8 text of ASCII and two-byte characters checks
-32 bytes at a time and reads a 32- or 64-byte block's memberships into a mask,
-which is why such a bitset reaches U+07FF. Other text decodes character by
-character with the branching run partition, in stretches that double from 32
-bytes to 1 KiB while checks fail, and then in a loop of its own. Checking before
-every 32 decoded bytes made CJK counts 1.33x slower on r9g and 1.64x on r8i, and
-on Intel a decode loop inside the block loop and a branch-free partition each
-cost another 10 to 15%. Letter-run counts take 0.55 to 0.62 of the previous time
-on r9g and 0.47 to 0.49 on r8i.
+- **Compact.** For leftmost-first matching use a Unicode class with at
+  least 32 ranges and a member above U+00FF. Require a variable repeat
+  or at least 32 fixed repetitions. Exclude Latin-1, lazy repeats and
+  repeats flagged for folding.
+  Charge against the forward share. If it cannot fit, try compiling the
+  program. Boolean find stops at the minimum. Anchored calls check that
+  a run starts there and verify the requested boundaries.
+- **Captures.** One group around a compact run spans the match. For
+  [alternatives of captured runs](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures)
+  of the same class in descending consecutive fixed lengths, the member
+  count selects the group. This covers `unicode/overlapping-words`.
+  Other captures keep their program.
+- **Matcher.** For group-zero iteration, eagerly charge the forward DFA
+  allowance for one large Unicode class or a greedy positive repeat,
+  including byte classes. Require no captures or required prefix. Exclude
+  longest-match repeats and fold flags on the expression. Java and Rust
+  classes folded during parsing can qualify. A bitset needing U+40000
+  or beyond before any tail, as for `\p{Mn}`, or insufficient memory
+  leaves the program in charge. A tail alone does not disqualify `\PL`
+  or Rust `\D`. Eager setup costs compile time and retained space even
+  for Trino `regexp_like`. Boolean find keeps its own route.
+- **General count.** Reuse a retained counter where eligible. Otherwise
+  one writer builds the counter lazily for an unanchored run without
+  required prefix or text-dependent assertions. Its table and retained
+  ranges are outside `maxMemory`. Rust `\w` retains both its counter and its
+  ranges, and `[\w\p{Co}]` can retain about 159 KiB in all. Single-use
+  initialization costs time on C9g, C8g and C8i. Unsupported counts can use
+  DFA counting or a fresh group-zero matcher. Callers can reuse a matcher for
+  iteration. Changes to count initialization or fallback routing need separate
+  qualification.
 
-Two counters are instead built at compile time and charged against the pattern's
-memory budget. The compact counter serves a large Unicode class repeated many
-times or without a fixed count, a pattern that is one group around such a
-repeat, and an [alternation of groups around runs of such a
-class](docs/reference/OPTIMIZATION_CATALOG.md#class-run-alternation-captures).
-The counter decides the captures of the last two: one group spans the match, and
-an alternation's group comes from the run's member count. A grouped run thereby
-gives up the DFA its program builds at 96 MiB: no-match `(\w{200})` over English
-text takes 3.0 times as long on the counter as on that DFA on Graviton and 3.7
-times on Intel, because the counter reads each word run to its end before
-rejecting it as too short, where the DFA takes one table step per byte. Plain
-`\w{200}` already runs this way, and the program at 48 MiB, with no DFA, takes
-40 to 46 times as long as the counter. It is charged against the forward budget,
-and a budget too small for it compiles the pattern's program instead, as for any
-other pattern. Compact count and boolean find can use it. A compact pattern once
-also kept a count DFA for sparse counts of 1 MiB or more; it was removed, since
-it bought only synthetic Greek code-point counts, which take 2.0 times as long
-without it on Graviton and 1.5 times on Intel. The matcher counter serves a
-pattern that is one large Unicode class, such as `\pL` or `\p{Greek}`, or a
-greedy repeat of any class with a minimum of at least one, such as `\w+` or
-`[0-9]{2,3}`, except a repeat that RE2 or Trino case-folds; Java and Rust fold a
-class while parsing it, so theirs stay eligible. A pattern with a capture keeps
-the DFA, as on the compact route, where the counter decides captures only for a
-pattern that is one group around a run or a class-run alternation. The matcher
-counter is charged against the DFA budget before any DFA can snapshot it, and a
-budget too small for it keeps the DFA. Both counters find group-zero matches for
-a matcher, which would otherwise restart the DFA at every match; the matcher
-counter cuts each run at the repeat's maximum, which gives the leftmost-first
-matches, and a repeat compiled for longest match keeps the DFA. Count keeps its
-counting algorithm and reuses the matcher counter when one is retained for a
-class repeat, or for a single member as below; boolean find keeps its separate
-route. Planes 4 through 13 hold no characters, so only a Unicode class with
-members at or past U+40000 before its tail, such as `\p{Mn}` or Unicode `\w`,
-needs a bitset past them; such a class keeps the DFA on the matcher route rather
-than retain up to 136 KiB. A class with a tail stays eligible when the range
-before its tail ends below U+40000, since its bitset ends at that range, as for
-`\PL`, Rust's `\D`, or a class of every non-ASCII character. A counter's span
-search skips bytes that cannot begin a member before decoding, with one table
-load per byte or, for a sparse class, a vector scan after a short scalar prefix.
-A Latin-1 or byte-mode class, or a UTF-8 class of only ASCII members, marks
-exactly its members as start bytes, so the search reads its run on that table,
-one load per byte, cut at the repeat's maximum. In an unbounded repeat of a
-UTF-8 class of every character, such as `(?s:.)+`, only a byte that begins no
-character under the lenient read ends a run, so once the run reaches the minimum
-the search skips to that byte without decoding. A class of every scalar value,
-as in Rust's `(?s:.)+` in bytes mode, reads strictly instead, so its run skip
-checks each character's UTF-8 form, ASCII eight bytes at a time, and stops at a
-malformed or truncated sequence or an encoded surrogate. A dot that matches
-newline counts as a class of every character, so count and Trino's class-span
-functions also take its repeats.
+Count a single class, any character or any byte as a repeat of one only
+if its ASCII start bytes account for at least half of English text.
+Counting high bytes at the English preset's rate would admit sparse
+`\p{Greek}`. Leave `[0-9]` and `\s` to faster skips. Even ASCII `\w`
+loses on Russian. From 4 KiB, sample four spread-out 256-byte windows
+and stop at member 65. With at most 64 members, try the DFA. If it cannot
+count, use the counter. This extra single-member route is for count
+alone. Trino class spans also use eligible repeats of dot-all.
 
-Count also takes a pattern of one member, a class, any character, or any byte,
-such as `(?s:.)`, `.`, `[^\n]`, `\w`, or `\pL`, as a repeat of exactly one, in
-place of one DFA search per match, reusing a single class's matcher counter
-where one is retained; only count builds such a counter, so Trino's class-span
-functions keep their routes. Count takes only a member whose first bytes make up
-at least half of English text: the counter reads every byte, while the DFA's
-count of a sparse class such as `[0-9]` or `\s` scans for its start bytes. Only
-the member's ASCII first bytes score, since the English preset rates every byte
-from 0x80 up as the most common ASCII byte, which would admit rare non-ASCII
-classes such as `\p{Greek}` on their lead bytes alone. A dense member can still
-be sparse in the text, as ASCII `\w` is in Russian, where the counter took 4.8
-to 6.4 times the DFA count's time, so a count of at least 4 KiB samples four
-256-byte windows and takes the DFA count when they hold at most 64 members. The
-sample decodes at most a quarter of the text and stops at its 65th member, and
-a DFA count that bails counts on the counter. Each language's class carries its
-own reading of malformed UTF-8 and of line terminators, as for a repeat. When
-no matcher counter was retained, a
-single-member count builds its counter on first use, so the exemption from
-`maxMemory` above covers the counter and the class's ranges the pattern retains
-for it. The ranges add to the counter's size: Rust `\w` retains 112 KiB of
-counter and 22 KiB of ranges, and `[\w\p{Co}]` about 159 KiB in all.
+**Membership.** Byte classes and ASCII-only classes need 32 bytes of
+bits and read undecoded bytes. Unicode tables cover at least U+07FF,
+up to 136 KiB. Store a final range reaching U+10FFFF by its start and
+size the table to the preceding range or U+07FF, whichever is higher.
+Mark any overlapping tail members. For a class including all non-ASCII
+characters, the tail starts at U+0080. The table needs 256 bytes. It uses
+[RE2's lenient read](#re2-scan-plans). Other classes accept exact
+encodings of members, including any encoded surrogates they contain.
+Invalid bytes fail and a valid U+FFFD remains ordinary.
 
-The span search stays small enough for C2 to inline into its callers, so the
-byte run and the region check are out of line and `TestHotMethodSize` pins its
-size. Reading class runs byte by byte first grew it past the 325 bytes C2
-inlines into a hot caller, and the out-of-line call made Trino `\p{L}+` extract
-up to 11% slower on Graviton. Inlining it again restores Graviton but costs
-Intel about 1 ns on some of these 17 to 24 ns rows: Trino `\p{L}+` position
-goes from 23.1 to 23.8 ns and extract from 17.0 to 18.1 ns. Graviton is weighted
-over Intel, so this is accepted. Splitting the search into a byte method and a
-decoding method, the decoding method being the search as it was before the byte
-runs, cleared Intel position but made Intel Trino replace 12% slower; do not
-repeat it without an Intel profile of replace.
+**Finding spans.** Skip impossible starts with a byte table or, for
+sparse sets, vectors after a scalar prefix. Read byte runs on the table
+up to the repeat maximum. For an unbounded run of all characters, once
+at the minimum skip by lenient character widths. A run of all scalar
+values, such as Rust Unicode `(?s:.)+` in bytes mode, validates instead,
+checking ASCII eight bytes at a time and stopping at malformed, truncated
+or surrogate encodings.
 
-A byte run still going after 64 or 128 bytes, by vector width, once handed off
-to a vector scan for its first nonmember. It was removed: it bought only
-rebar's constructed `i1095-word-repetition` ASCII search, which takes 1.25
-times as long without it on Graviton and 2.4 times on Intel, and it cost Intel
-line-heavy text 5 to 10%.
+**Counting runs.** Use arithmetic updates for byte runs except that
+`+` counts members at input start or after nonmembers. Check UTF-8 in
+32-byte chunks. For ASCII and two-byte characters collect membership
+masks over 32 or 64 bytes. Otherwise decode with a branching partition
+in stretches doubling from 32 bytes to 1 KiB, then stay in a separate
+decode loop if checks keep failing.
 
-`countUtf8`'s two-byte chunk check reads the SWAR constant `0x0101010101010101`
-from a field on aarch64, where C2 cannot encode its subtraction as an immediate
-and rebuilt it on every word; the specialized Russian and ASCII class-run counts
-take 0.99x the time on r9g (Graviton 4). On x86-64 the check keeps the constant.
-On r8i (Xeon 6975P-C) C2 spilled the field to the stack, and although the method
-ran 0.3% fewer instructions, its changed branch layout took about 1,200 more
-branch misses per call on rebar's `letters-ru`, whose letter runs are 1 to 35
-characters long, which made it 2.8% slower. Generated LIKE splits its literal
-broadcasts the same way, fields on aarch64 and constants on x86-64; see
-[Generated Trino LIKE Kernels](#generated-trino-like-kernels). The split follows
-[klauspost/compress#1230](https://github.com/klauspost/compress/pull/1230),
-which reads its hash primes from a variable on arm64 only because amd64 spilled
-them, and the Go compiler report that followed it,
-[golang/go#81755](https://github.com/golang/go/issues/81755).
+Read `0x0101010101010101` from a field on AArch64 to keep C2 from rebuilding
+it per word. Keep the constant on x86-64, where loading the field caused
+spills and changed branch layout, slowing `letters-ru` on r8i. This follows
+[klauspost/compress#1230](https://github.com/klauspost/compress/pull/1230) and
+[golang/go#81755](https://github.com/golang/go/issues/81755). [Generated LIKE
+kernels](#generated-trino-like-kernels) split their literal broadcasts the
+same way but read the zero-byte constant from a field on both platforms.
 
-The matcher counter is built eagerly by design, even for a pattern used only for
-count or boolean find, such as Trino `regexp_like`. Setup work is never deferred
-to the first match: Trino pays compile cost up front so the match path stays
-lean. Each such pattern retains about 33 KB for `\pL`, about 16 KB each for
-`\p{Lu}` and `\p{Greek}`, and about 7 KB for Rust's bytes-mode `(?s:.)+`; an
-ASCII or byte class, or a class of every non-ASCII character, retains a few
-hundred bytes.
+The counting loop sped up letter-run counts on r9g and r8i.
 
-`Re2.count`, `JavaRegexp.count`, and `RustRegexp.count` expose this counter
-and the existing DFA counting path. Unsupported shapes use a fresh zero-capture
-matcher per call; callers can retain a matcher and iterate when workspace reuse
-matters.
-Qualification on C9g, C8g, and C8i confirms the bulk-counting benefit. A
-single-use count that builds the lazy general counter pays its table
-initialization: roughly 1.5 to 2.2 microseconds extra on ARM and 10
-microseconds on Intel. A greedy class repeat such as `\s+` builds its matcher
-counter at compile and count reuses it, so its first count pays no
-initialization. Keep the public counting APIs with these trade-offs and retain
-the existing matcher paths. A future change to counting initialization or
-fallback routing requires its own qualification.
+**Costs and alternatives**
+
+- No-match `(\w{200})` on English loses to a fitting 96 MiB DFA on
+  Graviton and Intel. At 48 MiB the program without that DFA loses to
+  the counter. Plain `\w{200}` shares the counter route.
+- Omitting a separate DFA for sparse compact counts from 1 MiB slows
+  synthetic Greek code-point counts on Graviton and Intel.
+- Skip the vector handoff after 64 or 128 run bytes. It hurt Intel
+  line-heavy text. In 2.2 development on Intel, constructed ASCII
+  `i1095-word-repetition` took 2.4 times as long without it. Graviton also
+  loses.
+- Keep the span search within C2's 325-byte inline limit by separating byte
+  runs and region checks. This costs Intel Trino `\p{L}+` position and extract
+  time but avoids a Graviton extract loss, which takes priority.
+  `TestHotMethodSize` checks the span search's size.
+- Splitting byte and decoding searches slowed Intel Trino replace. Reconsider
+  only with an Intel profile of replace.
+- Comparing the tail unconditionally slows `unicode/codepoints`
+  `letters-lower` misses. Test a flag first.
+- Block masks lose to arithmetic byte updates on Graviton. Tracking run
+  length for short `\s+` loses on r9g and r8i.
+- Retesting every 32 decoded bytes slows CJK on r9g and r8i. Nesting the
+  decode loop and branch-free partitioning each cost more on Intel.
 
 ### Word-Run Plan
 
-A pattern that is exactly a word boundary, a greedy run of one ASCII
-word-character class, and the same boundary, such as `\b\w+\b`, skips the
-general engines. A pre-engine plan scans each maximal class run and checks the
-boundary at its two ends. Java, Trino, and Unicode Rust boundaries read the
-surrounding text through the shared context check. The ASCII boundary of RE2 and
-of Rust with Unicode off reads only the byte across the run's end. In UTF-8, a
-case-insensitive RE2 class such as `(?i)[a-z]` stays ineligible, because the
-fold adds the Kelvin sign and the long s. When the plan's memory charge does not
-fit the forward DFA budget, the pattern compiles without the plan instead of
-failing.
+For `\b\w+\b` with an ASCII word class, check only the ends of each
+maximal run. Interior positions lie between word characters. This follows
+.NET's atomic loop before a boundary and addresses the Rust crate's
+advantage on dense matches.
 
-Taking the ASCII boundary costs RE2 `\b\w+\b` about 1.06x the base's compile
-time on r9g and 1.10x on r8i, and about 1.04x and 1.02x for a single-use count.
-In return, iterating over dense matches takes 0.37x to 0.49x the base's time in
-RE2 and Unicode-off Rust.
+Require exactly two word boundaries with identical flags surrounding
+one greedy positive repetition of a class contained in `[0-9A-Za-z_]`.
+For bounded runs check both length limits. With a minimum above one,
+unanchored search probes ahead to skip short runs. RE2 and Rust without
+Unicode test only the adjacent byte across each end. Java, Trino and
+Unicode Rust use the shared context check. In RE2 UTF-8, folding `[a-z]`
+adds the Kelvin sign and long s, ruling out the plan. If it cannot fit
+the forward DFA allowance, compile without it.
 
-Bounded runs such as `\b\w{25,}\b` take the plan too. Only a maximal run can
-match, so the plan checks its length, and with a minimum it probes that far
-ahead to step over short words. On r8i, a short row with no qualifying word
-costs about 2.5 ns more, 1.03x to 1.04x the base for Java and Trino. Java and
-Trino long-word rows take 0.02x to 0.17x the base's time.
+ASCII boundaries cost RE2 `\b\w+\b` compile and single-use count time
+on r9g and r8i but speed dense iteration there and in non-Unicode Rust.
+In 2.1 development on r8i, Java and Trino `\b\w{25,}\b` on short rows
+without a qualifying word cost about 2.5 ns more than ordinary search.
+Long-word rows benefit.
 
 ## Prefix scans, vectors and start filters
 
