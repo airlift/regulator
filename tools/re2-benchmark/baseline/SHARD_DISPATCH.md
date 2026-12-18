@@ -148,7 +148,7 @@ top-level JMH JSON file.
 
 A baseline unit worker installs the candidate's compiled classes and the
 pinned Trino harness from its platform's
-[engine build](../aws/README.md#engine-builds) instead of building them, and
+[engine build](../aws/REFERENCE.md#engine-builds) instead of building them, and
 runs no Maven. Each route builds its classpath from the
 installed `regulator-classes/classpath.txt` and runs its semantic tests on it
 with the JUnit console launcher, from the source root, selecting the test
@@ -189,7 +189,7 @@ generates them with its own generator into its archive, where hosts read them;
 the controller reads the copy beside the baseline tooling, which must match,
 and the offline gate generates that copy before its tests. `run-unit.sh`
 measures one group of a unit, and a unit worker host leases units one at a time
-(see [Unit workers](../aws/README.md#unit-workers)).
+(see [Unit workers](../aws/REFERENCE.md#unit-workers)).
 
 - Atoms are the rows that must share a unit: every system of one logical row,
   which keeps both routes and the comparator beside their candidates, and every

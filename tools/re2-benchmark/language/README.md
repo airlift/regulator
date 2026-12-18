@@ -268,7 +268,7 @@ harness's own checks. It is never measured.
 
 Measurement runs only in [work units](#work-units) on AWS unit workers, which
 run the candidate classes and native runners of their platform's
-[engine build](../aws/README.md#engine-builds) and compile nothing. Each unit
+[engine build](../aws/REFERENCE.md#engine-builds) and compile nothing. Each unit
 receives an extracted archive rather than a Git checkout, with the source
 archive and the candidate provenance TSV produced by
 [freezing the candidate](../aws/README.md#freeze-a-candidate). Before it
@@ -374,11 +374,12 @@ The plan packs its comparisons into work units, written as `units.tsv`
 and `unit-rows.tsv` beside `plan.json` in the baseline unit format. An atom is
 one comparison under one operation: its comparator and both memory modes,
 which stay on one host. Atoms pack into units estimated at no more than 15
-minutes. An atom longer than that, which runs on On-Demand capacity, is a unit
-alone. A unit's identity digests the partition manifests and operations it
-measures. The units belong to one shard, which defaults to the suite;
-`--shard-id` names another, so a separate manifest of the same suite, such as
-the literal probe, keeps distinct unit IDs. Each comparison a unit holds is one
+minutes. A longer atom forms a unit by itself and requires On-Demand
+capacity unless its platform buys only Spot. A unit's identity digests the
+partition manifests and operations it measures. The units belong to one
+shard, which defaults to the suite. Use `--shard-id` to name another, so a
+separate manifest of the same suite, such as the literal probe, keeps
+distinct unit IDs. Each comparison a unit holds is one
 of its measured groups, which every replica runs in case-ID and language order.
 Validation rebuilds the units from the plan and rejects any table that differs.
 
@@ -731,11 +732,11 @@ Each platform's workers use the instance type the plan allocates, so
 lifecycle units on R9g run on `.2xlarge` workers. The controller writes each
 plan's bundle under the result root's `language-plans/`, named by its shard and
 a fingerprint of the plan's files and the tooling that writes the bundle, and
-uploads it beside the [engine archives](../aws/README.md#engine-builds). A
+uploads it beside the [engine archives](../aws/REFERENCE.md#engine-builds). A
 restart of the same plans reuses the bundle; its SHA-256 stays its identity.
 Leases, retries, interruptions, restarts, and the shared fleet budget follow the
 baseline's
-[unit dispatch](../aws/README.md#unit-dispatch). A unit estimated past 15
+[unit dispatch](../aws/REFERENCE.md#unit-dispatch). A unit estimated past 15
 minutes runs only on On-Demand workers unless its platform buys only Spot, and
 each pool's worker timeout covers its longest unit.
 
@@ -790,12 +791,12 @@ python3 tools/re2-benchmark/language/fleet.py aggregate-partial \
 ```
 
 The campaign settings and `--release-version` work as they do for the
-baseline.
-Select `--release-version 2.0` to measure the published 2.0 artifact. See the
-[AWS guide](../aws/README.md#shared-fleet-budget) for the settings, the fleet
-budget, release manifests and remeasuring 1.0. For the
-complete bulk corpus, prepare the plan with [duration
-evidence](#plan-preparation). Local controller tests use synthetic timing
+baseline. See the [AWS guide](../aws/README.md#freeze-a-candidate) for
+remeasuring 1.0, the [AWS reference](../aws/REFERENCE.md#shared-fleet-budget)
+for settings and the fleet budget, and
+[release qualification](../../../docs/benchmarks/QUALIFICATION_PLAN.md#entry-gate)
+for release manifests. For the complete bulk corpus, prepare the plan with
+[duration evidence](#plan-preparation). Local controller tests use synthetic timing
 samples; they do not qualify performance or replace the AWS smoke and primary
 phases.
 

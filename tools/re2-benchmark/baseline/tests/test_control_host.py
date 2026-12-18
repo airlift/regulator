@@ -37,7 +37,7 @@ CONTROL_HOST = Path(control_host.__file__).parents[1] / "aws" / "control-host"
 
 
 def control_host_cloud():
-    """An account set up as aws/README.md "Account setup" describes."""
+    """An account set up as aws/ACCOUNT_SETUP.md "Private network" describes."""
     aws = FakeCloud()
     aws.parameters[control_host.NETWORK_PARAMETER] = json.dumps(NETWORK)
     aws.subnets.update({"subnet-a": "us-west-2a", "subnet-b": "us-west-2b"})
