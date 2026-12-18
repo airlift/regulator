@@ -35,7 +35,7 @@ const reused = { ...row, id: "reused", operation: "reusedContains", result: { ..
 assert.equal(lifecycleRows([row, reused])[0].breakEven, 9);
 const earlyLead = lifecycleRows([{ ...row, result: { ...result, deltaNs: -10 } }, { ...reused, result }])[0];
 assert.equal(earlyLead.breakEven, 1);
-assert.match(earlyLead.reason, /can reverse/);
+assert.match(earlyLead.reason, /slower on each reuse, so Regulator can fall behind/);
 assert.equal(lifecycleRows([{ ...row, result: { ...result, warnings: ["variable"] } }, reused])[0].breakEven, null);
 assert.throws(() => lifecycleRows([row]), /Missing reused lifecycle partner/);
 
@@ -121,9 +121,14 @@ const rustData = { ...currentData, languages: { ...currentData.languages, rust: 
 assert.deepEqual(Array.from(exports.languageOrder(rustData)), ["rust", "re2", "java", "trino", "like"]);
 // A report with Rust opens on Rust.
 const rustHtml = renderToStaticMarkup(React.createElement(LanguageReport, { data: rustData }));
+assert.match(rustHtml, /About these results/);
+assert.match(rustHtml, /https:\/\/github\.com\/airlift\/regulator\/blob\/main\/docs\/benchmarks\/HOW_WE_MEASURE\.md/);
+assert.match(rustHtml, /https:\/\/github\.com\/airlift\/regulator\/blob\/main\/README\.md/);
+assert.match(rustHtml, /https:\/\/github\.com\/airlift\/regulator\/blob\/main\/docs\/reference\/languages\/RUST_REGEXP\.md/);
 assert.match(rustHtml, /Regulator vs Rust regex crate/);
-assert.match(rustHtml, /Regulator receives the input bytes in Slice\./);
-assert.match(rustHtml, /When the source turns Unicode off or the input is not valid UTF-8, the crate uses its bytes API and Regulator uses byte mode\. Otherwise the crate receives the same bytes as str\. UTF-8 validation is outside the timings\./);
+assert.match(rustHtml, /Regulator receives input bytes as Slice values\./);
+assert.match(rustHtml, /eligible DFAs can store an optional table of transition pointers off heap\. Pure Java uses a Java array for that table\. The other transition tables stay on the heap in both modes\./);
+assert.match(rustHtml, /For bulk workloads, the crate uses its bytes API and Regulator uses byte mode if the source pattern disables Unicode or the input is invalid UTF-8\. Otherwise the crate receives the same bytes as str\. UTF-8 validation happens before timing\./);
 const publishedReleaseHtml = renderToStaticMarkup(React.createElement(LanguageReport, { data: {
   ...releaseData, sources: { ...releaseData.sources, currentLabel: "Regulator 1.0 results", releaseVersion: "1.0" },
 } }));
@@ -131,6 +136,7 @@ assert.match(publishedReleaseHtml, /<h1 class="release-title">Regulator 1.0 benc
 assert.match(publishedReleaseHtml, /class="source-line">JDK 25/);
 assert.doesNotMatch(publishedReleaseHtml, /snapshot-badge|Regulator 1.0 results/);
 assert.doesNotMatch(publishedReleaseHtml, /Engine abcdef/);
+assert.doesNotMatch(publishedReleaseHtml, /Preliminary results\./);
 assert.equal(exports.summaryRatios(releaseData).re2.everyday, exports.summaryRatios(data).re2.everyday);
 
 // README columns give each eligible row equal weight and use the same
@@ -225,7 +231,7 @@ assert.match(detailsHtml(row, reused), /Compile the pattern, then test one input
 assert.match(detailsHtml(row, reused), /reusing a warmed pattern/);
 // A row at its own memory budget names it, and the compact page keeps it.
 const budgeted = { ...reused, memoryBudgetBytes: 96 * 2 ** 20 };
-assert.match(detailsHtml(budgeted), /runs at a memory budget of its own, 96 MiB, set in the budget list: its whole setup runs at that budget/);
+assert.match(detailsHtml(budgeted), /uses a 96 MiB memory budget for compilation and execution/);
 assert.doesNotMatch(detailsHtml(reused), /Memory budget/);
 assert.equal(compactReport({ ...data, rows: [budgeted] }, exports).rows[0].memoryBudgetBytes, 96 * 2 ** 20);
 // A compile sibling is a diagnostic row, off the page; the download keeps its budget.
@@ -239,7 +245,7 @@ assert.match(html, /aria-sort="none"/);
 assert.match(html, /\+80.00 ns/);
 assert.doesNotMatch(html.match(/<nav.*?<\/nav>/s)[0], /vs |native RE2|JDK Pattern|Joni/);
 assert.match(html, /<h2 class="comparison-heading">Regulator vs native RE2<\/h2>/);
-assert.match(html, /<p>Regulator receives the input bytes in Slice\.<\/p><p>Native RE2 receives the same bytes\.<\/p>/);
+assert.match(html, /<p>Regulator receives input bytes as Slice values\.<\/p><p>Native RE2 receives the same bytes\.<\/p>/);
 assert.doesNotMatch(html, /Execution timings reuse compiled patterns/);
 assert.doesNotMatch(html, /report-toolbar|type="search"|Find a workload|Lower time is better|Within 2% is blue/);
 assert.doesNotMatch(html, /Measurement method and source identity|Test method/);
@@ -468,7 +474,7 @@ assert.deepEqual(trinoPage.columns, ['Pattern / operation', 'Joni', 'Uncompiled'
 assert.match(trinoPage.section, /url-host<small>extract<\/small>.*200.00 ns.*200.00 ns.*50.00 ns.*no clear difference.*5.00× faster.*5.00× faster/s);
 assert.equal(trinoPage.section.split('<tbody>')[1].match(/<tr>/g).length, 2);
 assert.match(trinoPage.section, /Compiled ratio divided by uncompiled ratio: 0.2000×. Conservative interval 0.1364 to 0.2778×./);
-assert.match(trinoPage.section, /Compiled times are a best case: each compiled pattern is const-bound the way Trino binds it, one pattern per call site\./);
+assert.match(trinoPage.section, /Each pattern runs in its own JVM, and the benchmark binds the compiled pattern as a constant at its call site, as a query engine such as Trino binds a constant pattern\. This favors JIT inlining\. Calls that switch between patterns may see less benefit\./);
 assert.doesNotMatch(trinoPage.section, regular);
 // Each variant's time carries its own uncertainty marker; the regular engine's is not shown.
 assert.doesNotMatch(trinoPage.section, /400.00 ns|40.0%/);
@@ -483,7 +489,7 @@ assert.match(likePage.section, /Compiled ratio divided by uncompiled ratio: 0.50
 assert.doesNotMatch(likePage.section, /reused match/);
 assert.doesNotMatch(likePage.section, regular);
 // Each LIKE time scans many column rows, not one input.
-assert.match(likePage.section, /Each time is one scan of the first 16,384 rows of a TPC-H column\./);
+assert.match(likePage.section, /Each time scans the first 16,384 rows of a TPC-H column\./);
 const likeDetails = renderToStaticMarkup(React.createElement(RowEvidence, { row: likeSpecialized[0], comparator: 'Trino SQL LIKE' }));
 assert.match(likeDetails, /Count the rows of one column that match a warmed LIKE pattern\..*first 16,384 rows of TPC-H part.type/s);
 assert.doesNotMatch(likeDetails, /one complete input/);
@@ -534,20 +540,20 @@ context.window = { location: { hash: '#language=java&cpu=c9g&memory=native' } };
 const applicationSection = renderToStaticMarkup(React.createElement(LanguageReport, { data: { ...data, rows: applications } }))
   .split('<h2>Applications</h2>')[1].split('</section>')[0];
 delete context.window;
-assert.match(applicationSection, /Regulator loop rows are a control: each rule tried in order, without the prefilter\. Expand a row for how JDK Pattern runs the rules\./);
+assert.match(applicationSection, /Regulator loop rows disable the prefilter as a control, trying each rule in order\. Expand a row for how JDK Pattern runs the rules/);
 assert.match(applicationSection, /<summary>browser parse<\/summary>/);
 // The Rust page's applications compare with regex-filtered, not the regex crate of the rest of the page.
 context.window = { location: { hash: '#language=rust&cpu=c9g&memory=native' } };
 const rustApplicationPage = renderToStaticMarkup(React.createElement(LanguageReport, { data: { ...data, languages: { ...data.languages, rust: rustData.languages.rust }, rows: rustApplications } }));
 const rustApplicationSection = rustApplicationPage.split('<h2>Applications</h2>')[1].split('</section>')[0];
 delete context.window;
-assert.match(rustApplicationSection, /Expand a row for how regex-filtered runs the rules\./);
+assert.match(rustApplicationSection, /Expand a row for how regex-filtered runs the rules/);
 assert.match(rustApplicationSection, /vs regex-filtered/);
 assert.doesNotMatch(rustApplicationSection, /regex crate/);
 // The quality summary pools those measurements with the page's, so it names both comparators.
 assert.match(rustApplicationPage, /<th>Rust regex crate and regex-filtered<\/th>/);
 const controlDetails = renderToStaticMarkup(React.createElement(RowEvidence, { row: applications[0], comparator: 'JDK Pattern' }));
-assert.match(controlDetails, /<h4>Performance context<\/h4><p>Control: Regulator without its prefilter\. Java has no prefilter like the ones RE2, the Rust crate and Regulator use\. Products such as Elasticsearch and uap-java run uap-core this way, which is why it is measured this way\.<\/p><p>Build the parser of the OS rules from their text\.<\/p>/);
+assert.match(controlDetails, /<h4>Performance context<\/h4><p>Control: Regulator without its prefilter\. Java has no prefilter like the ones RE2, the Rust crate and Regulator use\. Products such as Elasticsearch and uap-java run uap-core this way, which is why it is measured this way\.<\/p><p>Build the OS-rule parser from its rule text\.<\/p>/);
 
 // Without intervals, a gain cell shows the host-paired warnings the import supplies against the uncompiled row,
 // not either variant's warnings against Joni and not those against the regular engine. Against Joni uncompiled
@@ -841,6 +847,7 @@ const candidateHtml = renderToStaticMarkup(React.createElement(LanguageReport, {
   publication: { status: 'preliminary', sourcePolicy: 'candidate-build', note: 'Preliminary results from candidate build abcdef123456, measured before the 2.0 release.' } } }));
 assert.match(candidateHtml, /Regulator 2\.0 benchmarks/);
 assert.match(candidateHtml, /Preliminary results from candidate build abcdef123456, measured before the 2\.0 release\./);
+assert.match(candidateHtml, /Preliminary results\.<\/strong> These timings measure pre-release builds/);
 assert.doesNotMatch(candidateHtml, /Engine abcdef/);
 
 // Quality annotations describe each engine, not the uncertainty of their ratio.

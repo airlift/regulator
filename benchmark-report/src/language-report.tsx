@@ -94,6 +94,21 @@ const languageOrders = [["rust", "re2", "java", "trino", "like"], ["re2", "java"
 export function languageOrder(data: Pick<ReportData, "languages">): string[] {
   return languageOrders.find(order => order.every(language => Object.hasOwn(data?.languages || {}, language))) || [];
 }
+const repoUrl = "https://github.com/airlift/regulator";
+const docsBase = `${repoUrl}/blob/main`;
+const docsLinks = {
+  readme: `${docsBase}/README.md`,
+  howWeMeasure: `${docsBase}/docs/benchmarks/HOW_WE_MEASURE.md`,
+  languages: `${docsBase}/docs/integrations/REGEXP_LANGUAGES.md`,
+  workloads: `${docsBase}/docs/benchmarks/WORKLOAD_ORGANIZATION.md`,
+};
+const languageDocLinks: Record<string, string> = {
+  rust: `${docsBase}/docs/reference/languages/RUST_REGEXP.md`,
+  re2: `${docsBase}/docs/reference/languages/RE2.md`,
+  java: `${docsBase}/docs/reference/languages/JAVA_REGEXP.md`,
+  trino: `${docsBase}/docs/reference/languages/TRINO_REGEXP.md`,
+  like: `${docsBase}/docs/reference/languages/TRINO_LIKE.md`,
+};
 const numberFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const percentFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 // Gap magnitudes truncate, so a gap under a cut-off never displays at or above it.
@@ -447,6 +462,31 @@ export function qualityDistribution(rows: Row[], side: TimingSide) {
   return { count: values.length, median: quantile(.5), p90: quantile(.9), aboveFive: values.filter(value => value > .05).length };
 }
 
+const listFormat = new Intl.ListFormat("en-US");
+
+function AboutResults({ data, language }: { data: ReportData; language: string }) {
+  const platforms = listFormat.format(cpuOrder(data).map(id => data.platforms[id]));
+  const languageDoc = languageDocLinks[language];
+  const languageLabel = data.languages[language]?.label;
+  const preliminary = data.publication?.status === "preliminary";
+  return <details className="about-results" open>
+    <summary>About these results</summary>
+    <div className="about-results-body">
+      <p>Each tab compares one Regulator API with its counterparts on prepared inputs. Timings exclude input conversion. Most tables measure warmed, reused patterns. The lifecycle table also shows compilation plus the first run. Regulator and the other JVM libraries run on {data.sources.jdk}. The report covers {platforms}. With native access, eligible DFAs can store an optional table of transition pointers off heap. Pure Java uses a Java array for that table. The other transition tables stay on the heap in both modes. LIKE has no native-memory route, so both views use the same measurements.</p>
+      <p><strong>Reading ratios and symbols.</strong> For mean timings, divide Regulator’s mean by the other library’s mean to get the ratio. A ratio below 1× or a negative Δ means Regulator took less time. The <a href={`${docsLinks.howWeMeasure}#significance-tiers`}>significance tiers</a> are ▲ clear win, △ modest win, ≈ tie, ▽ modest loss and ▼ clear loss. An asterisk (*) marks a mean time when its approximate 95% interval half-width exceeds 5% of the mean. Expand a row for details or see the measurement notes below for thresholds.</p>
+      {preliminary && <p><strong>Preliminary results.</strong> These timings measure pre-release builds. Measurements of the published Maven JAR would supersede them.</p>}
+      <p><strong>Where Regulator can lose.</strong> For some patterns, Regulator spends more time compiling than backtracking engines such as JDK Pattern and Joni. That matters most for patterns you use only once or a few times. Even with reuse, some operations on short inputs can be slower, such as finding the first match’s bounds or counting captures. If you start with Java <code>String</code> values, factor in the extra cost of encoding them as UTF-8. See <a href={`${docsLinks.howWeMeasure}#where-regulator-loses`}>examples</a>.</p>
+      <p className="about-links">
+        <a href={docsLinks.howWeMeasure}>How we measure</a>
+        <a href={docsLinks.readme}>README</a>
+        {languageDoc && languageLabel && <a href={languageDoc}>{languageLabel} reference</a>}
+        <a href={docsLinks.languages}>Pattern languages</a>
+        <a href={repoUrl}>GitHub repository</a>
+      </p>
+    </div>
+  </details>;
+}
+
 function MeasurementQuality({ rows, comparator, platform, memory, cpu, releaseVersion, overhead }: { rows: Row[]; comparator: string; platform: string; memory: string; cpu: string; releaseVersion?: string; overhead?: HarnessOverhead[] }) {
   const candidate = qualityDistribution(rows, "candidate");
   const control = qualityDistribution(rows, "comparator");
@@ -455,18 +495,16 @@ function MeasurementQuality({ rows, comparator, platform, memory, cpu, releaseVe
   return <details className="measurement-quality" aria-label="Measurement quality">
     <summary>Median timing uncertainty: Regulator {percent(candidate.median)} · {comparator} {percent(control.median)} <span className="quality-details-label">Details</span></summary>
     <div className="quality-details">
-    <p>{platform} · {memory}</p>
-    <p>{candidate.count} distinct numeric comparisons on this page, including the expandable stress and diagnostic groups. Measurements repeated in multiple tables count once.</p>
+    <p>{platform} · {memory} · {candidate.count} distinct numeric comparisons on this page, including expandable stress and diagnostic groups. Rows shown in multiple tables count once.</p>
     <div className="table-scroll"><table className="quality-summary"><thead><tr><th>Timing uncertainty</th><th>Regulator</th><th>{comparator}</th></tr></thead>
       <tbody><tr><th>Median</th><td>{percent(candidate.median)}</td><td>{percent(control.median)}</td></tr>
       <tr><th>90th percentile</th><td>{percent(candidate.p90)}</td><td>{percent(control.p90)}</td></tr>
       <tr><th>Above 5%</th><td>{candidate.aboveFive} of {candidate.count}</td><td>{control.aboveFive} of {control.count}</td></tr></tbody></table></div>
-    <p>Percentages are half the approximate 95% interval width divided by mean execution time. For 90% of measurements, uncertainty is at or below the 90th-percentile value.</p>
-    <p>Java timings use JMH. Costs average iterations, then independent processes, then hosts equally. Individual JVM executions can vary more than the uncertainty in their average. Expand a flagged workload for its measurement note. Full intervals and process measurements remain in the results download.</p>
+    <p>Timing uncertainty is half the approximate 95% interval width divided by the mean time. JVM benchmarks use JMH and native comparators use Google Benchmark. We average iterations within processes, then processes within hosts, then hosts equally. Times from individual processes can vary more than the interval around the mean suggests. Expand a flagged row for its note or see <a href={`${docsLinks.howWeMeasure}#timing-and-uncertainty`}>How we measure</a>. Full intervals and process data are in the results download.</p>
     <details className="quality-methodology"><summary>Measurement methodology</summary>
-      <p>Intervals resample paired hosts and whole processes. Native comparators use Google Benchmark; repetitions within one native process remain together. “No clear difference” means the ratio interval includes parity, regardless of the 5% annotation threshold.</p>
+      <p>Approximate 95% intervals resample paired hosts and whole processes (keeping repetitions within one native process together). “No clear difference” means the ratio interval includes 1, regardless of the 5% annotation threshold.</p>
       {releaseVersion === "1.0" && <p>The measurement follow-up replaced affected collections with isolated JMH forks, longer qualified timing windows and separate allocation profiling. Other results retain their original samples. The Regulator 1.0 implementation did not change.</p>}
-      <p>Intervals describe the sampled hosts and processes. They do not guarantee repeatability across future collections.{releaseVersion === "1.0" && " The full assessment also covers independent-run differences and distinct process timing levels in diagnostic workloads."}</p>
+      <p>Intervals reflect only the sampled hosts and processes and do not guarantee repeatability across future runs.{releaseVersion === "1.0" && " The full assessment also covers independent-run differences and distinct process timing levels in diagnostic workloads."}</p>
       {releaseVersion === "1.0" && <p><a href="./measurement-quality.txt" target="_blank" rel="noreferrer">Full measurement-quality assessment</a></p>}
     </details>
     {releaseVersion === "1.0" && <PlatformMeasurements cpu={cpu} />}
@@ -483,7 +521,7 @@ function HarnessOverheadTable({ overhead, platform }: { overhead: HarnessOverhea
   const cases = [...new Set(overhead.map(entry => entry.caseId))];
   const time = (harness: string, operation: string) => overhead.find(entry => entry.harness === harness && entry.operation === operation)?.medianNs;
   return <details className="quality-methodology"><summary>Harness overhead</summary>
-    <p>Each harness also times a null engine that returns the input’s byte length through the same call boundary as that harness’s engines, over the inputs of {cases.join(", ")}. Its time per input on {platform} is the harness’s own cost. These are baseline costs measured on the named case, reported as the median of the three host medians. They are not comparisons.</p>
+    <p>Each harness times a null engine that returns the input’s byte length through the same call boundary as its measured engines, using the inputs of {cases.join(", ")}. Values on {platform} are the median of the three host medians and show harness cost alone, not a comparison.</p>
     <div className="table-scroll"><table className="quality-summary"><thead><tr><th>ns per input</th>{harnessOperations.map(([operation, label]) => <th key={operation}>{label}</th>)}</tr></thead>
       <tbody>{harnesses.map(harness => <tr key={harness}><th>{harnessLabels[harness]}</th>
         {harnessOperations.map(([operation]) => { const ns = time(harness, operation); return <td key={operation}>{ns === undefined ? "–" : numberFormat.format(ns)}</td>; })}</tr>)}</tbody></table></div>
@@ -507,12 +545,12 @@ function MeasurementNotes({ rows }: { rows: Row[] }) {
   if (!high && !compared) return null;
   const { tieGap, clearGap, tieRatio, clearRatio } = significance;
   const symbol = (tier: Significance) => <TierSymbol tier={tier} />;
-  return <section className="measurement-notes" aria-label="Measurement notes"><h2>Measurement notes</h2>
-    {high && <p id="quality-high" tabIndex={-1}><strong>* Higher uncertainty.</strong> The approximate 95% interval half-width exceeds 5% of that engine’s mean time. In lifecycle tables, the marker applies to either engine; expand the row to see which. This is an uncertainty annotation, not a failed measurement.</p>}
-    {compared && <p><strong>Reading a comparison.</strong> Each comparison is judged by its ratio and by Regulator’s absolute gap: per input byte for text processing, literal-probe and stress rows, and per call for all others.
-      It is a tie ({symbol("tie")}, gray) when any one of these holds: the gap is under {tieGap.byte} ns per byte or {tieGap.call} ns per call; the ratio is between {tieRatio[0]}× and {tieRatio[1]}×; the range of per-host ratios includes 1.0; or the 95% ratio interval includes 1.0.
-      A clear win or loss ({symbol("clear-win")} or {symbol("clear-loss")}, full green or red) needs both a gap of at least {clearGap.byte} ns per byte or {clearGap.call} ns per call and a ratio of at most {clearRatio[0]}× or at least {clearRatio[1]}×.
-      Every other win or loss is modest ({symbol("modest-win")} or {symbol("modest-loss")}, pale green or red). Gains between Regulator variants have no gap or host range, so their ratio and interval decide. A result’s tooltip names the tie conditions that held.
+  return <section id="measurement-notes" className="measurement-notes" aria-label="Measurement notes"><h2>Measurement notes</h2>
+    {high && <p id="quality-high" tabIndex={-1}><strong>* Higher uncertainty.</strong> For the marked timing, the approximate 95% interval half-width exceeds 5% of the mean. In lifecycle tables, the marker can apply to either engine; expand the row to see which. This flags timing uncertainty, not a failed measurement.</p>}
+    {compared && <p><strong>Reading a comparison.</strong> Engine comparisons use both the ratio and the absolute time gap. For text processing, literal-probe and stress rows, the gap is per input byte when available. Otherwise it is per call.
+      A row is a tie ({symbol("tie")}, gray) if any one of these holds: the gap is under {tieGap.byte} ns/byte or {tieGap.call} ns/call; the ratio is within {tieRatio[0]}×–{tieRatio[1]}×; or either the host ratio range or 95% ratio interval includes 1.0.
+      A clear win or loss ({symbol("clear-win")} or {symbol("clear-loss")}, full green or red) requires both a gap of at least {clearGap.byte} ns/byte or {clearGap.call} ns/call and a ratio of at most {clearRatio[0]}× or at least {clearRatio[1]}×.
+      Remaining wins and losses are modest ({symbol("modest-win")} or {symbol("modest-loss")}, pale green or red). Gains between Regulator variants use only the ratio and its interval. Where shown, the gain interval is a conservative range without a calibrated confidence level. Hover over a tie to see which conditions applied. <a href={`${docsLinks.howWeMeasure}#significance-tiers`}>Full rules</a>.
       <span className="significance-legend">{(Object.keys(significanceSymbols) as Significance[]).map(tier => <span key={tier} className={`scan-result ${tier}`}>{symbol(tier)}{significanceSymbols[tier][1].toLowerCase()}</span>)}</span></p>}
   </section>;
 }
@@ -540,9 +578,9 @@ function operationDescription(row: Row): string {
     grep: "Test each line for a match and count matching lines.",
     "grep-captures": "Find the first match on each line and count its participating capture groups.",
     compile: "Construct the pattern without executing it.",
-    reusedContains: "Test one input for a match reusing a warmed pattern.",
-    reusedCount: "Count matches in one input reusing a warmed pattern.",
-    reusedFind: "Find the first match's bounds in one input reusing a warmed pattern.",
+    reusedContains: "Test one input for a match, reusing a warmed pattern.",
+    reusedCount: "Count matches in one input, reusing a warmed pattern.",
+    reusedFind: "Find the first match’s bounds in one input, reusing a warmed pattern.",
     singleUseContains: "Compile the pattern, then test one input for a match.",
     singleUseCount: "Compile the pattern, then count matches in one input.",
     singleUse: "Compile the LIKE pattern, then match one input.",
@@ -553,11 +591,11 @@ function operationDescription(row: Row): string {
     split: "Split the input at matches and return a Slice list.",
     replace: "Replace matches and construct the resulting Slice.",
     replaceLambda: "Replace matches using a capture-based function and construct the resulting Slice.",
-    "browser-parse": "Parse every user agent of uap-core's browser tests with the browser rules.",
-    "os-parse": "Parse every user agent of uap-core's OS tests with the OS rules.",
-    "os-parse-ua": "Parse every user agent of uap-core's browser tests with the OS rules, as a full parse runs them.",
-    "browser-build": "Build the parser of the browser rules from their text.",
-    "os-build": "Build the parser of the OS rules from their text.",
+    "browser-parse": "Parse every user agent in uap-core’s browser test file using the browser rules.",
+    "os-parse": "Parse every user agent in uap-core’s OS test file using the OS rules.",
+    "os-parse-ua": "Parse every user agent in uap-core’s browser test file using the OS rules, as a full parse does.",
+    "browser-build": "Build the browser-rule parser from its rule text.",
+    "os-build": "Build the OS-rule parser from its rule text.",
   } as Record<string, string>)[operation] || operationName(operation);
 }
 
@@ -590,7 +628,7 @@ export function RowEvidence({ row, reused, variants, comparator, missingSingle =
     ?? (reused ? [{ label: "Single use", variation: "Single-use measurement variation", row }, { label: "Multi-use", variation: "Multi-use measurement variation", row: reused }]
       : [{ variation: "Measurement variation", row }]);
   return <div className="row-evidence-body">
-      {missingSingle && <p>Single-use timings were not collected with Trino's DFA enabled. Single-use comparisons are left blank.</p>}
+      {missingSingle && <p>Single-use timings were not collected with Trino’s DFA enabled, so single-use cells are blank.</p>}
       {comparisonIssue(row) && <p>{comparisonIssue(row)!.reason}</p>}
       {phases.map(phase => phase.row.result.reason && <p key={phase.variation}>{phase.label && `${phase.label}: `}{reason(phase.row.result)}</p>)}
       {(commentary.description || row.workload?.description) && <><h4>What this tests</h4><p>{commentary.description ?? row.workload?.description}</p></>}
@@ -601,7 +639,7 @@ export function RowEvidence({ row, reused, variants, comparator, missingSingle =
         {row.patternSummary.sourceUrl && <> See the <a href={row.patternSummary.sourceUrl}>benchmark definition and pattern source</a>.</>}
         {row.patternSummary.fullPatternAvailable && <> The full pattern is also included in the full results download.</>}</p>}
       {row.workload?.flags?.length ? <p>Flags: {row.workload.flags.join(", ")}</p> : null}
-      {row.memoryBudgetBytes != null && <><h4>Memory budget</h4><p>This row runs at a memory budget of its own, {budgetLabel(row.memoryBudgetBytes)}, set in the budget list: its whole setup runs at that budget rather than at each engine’s default. Every engine with a memory limit uses it: Regulator, the Rust crate as both its compiled-size and its lazy DFA cache limits, and native RE2 as its max_mem. JDK Pattern and Joni have no memory limit. Rows without a pill run each engine at its own default.</p></>}
+      {row.memoryBudgetBytes != null && <><h4>Memory budget</h4><p>This row uses a {budgetLabel(row.memoryBudgetBytes)} memory budget for compilation and execution instead of each engine’s default. Every engine with a memory limit applies it: Regulator, the Rust crate (the full budget for the compiled program and for each lazy DFA cache), and native RE2 (max_mem). JDK Pattern and Joni have no memory limit. Rows without a budget pill use each engine’s default.</p></>}
       <p>{operationDescription(row)}{reused && ` ${operationDescription(reused)}`}</p>
       {row.inputBytes != null && <p>{new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(row.inputBytes)} input bytes per operation{!Number.isInteger(row.inputBytes) && " on average"}.</p>}
       {row.workload?.inputDescription && <p>{row.workload.inputDescription}</p>}
@@ -705,9 +743,9 @@ export function lifecycleRows(rows: Row[]): Lifecycle[] {
     // One single-use operation already includes the first execution. Each
     // subsequent use adds the measured reused-operation difference.
     const breakEven = bothCompared && !unresolved ? deficit <= 0 ? 1 : saving > 0 ? 1 + Math.ceil(deficit / saving) : null : null;
-    const reason = !bothCompared ? "No comparison for one lifecycle phase" : unresolved ? "Timing varies; no reliable crossover estimate"
-      : deficit <= 0 ? saving < 0 ? "Ahead on first use, but each additional use reduces that lead and can reverse it" : "Ahead from first use"
-      : saving <= 0 ? "No measured crossover" : "Estimated from independently measured single-use and reused operations";
+    const reason = !bothCompared ? "Cannot estimate without both lifecycle comparisons" : unresolved ? "No reliable estimate (ratio interval includes 1, timing warning or incomparable operations)"
+      : deficit <= 0 ? saving < 0 ? "No slower on first use, but slower on each reuse, so Regulator can fall behind" : "At least as fast from first use"
+      : saving <= 0 ? "Does not catch up (no per-use saving)" : "Estimated from separately measured single-use and multi-use operations";
     const suffix = single.language !== "like" ? ` · ${operationName(reused.operation)}`
       : likeDfaVariant(single) ? ` · DFA ${single.caseId.endsWith("/optimized") ? "enabled" : "disabled"}` : "";
     const name = ({
@@ -974,33 +1012,40 @@ export function LanguageReport({ data, selection = selectionFromUrl(data), onSel
       <div className="benchmark-controls"><div className="platform-switch">{cpuOrder(data).map(platform => <button key={platform} className={cpu === platform ? "active" : ""} onClick={() => select({ cpu: platform })}>{data.platforms[platform]}</button>)}</div>
         <label className="safe-toggle"><input type="checkbox" checked={memory === "safe"} onChange={event => select({ memory: event.target.checked ? "safe" : "native" })} /> Pure Java · no native memory</label>
       </div></header>
+    <AboutResults data={data} language={language} />
     <nav className="language-tabs" aria-label="Pattern API">{languageOrder(data).map(id => <button key={id} className={id === language ? "active" : ""} onClick={() => select({ language: id })}>{data.languages[id].label}</button>)}</nav>
     <div className="comparison-intro">
       <h2 className="comparison-heading">Regulator vs {comparator}</h2>
-      {language === "re2" && <><p>Regulator receives the input bytes in Slice.</p><p>Native RE2 receives the same bytes.</p></>}
-      {language === "java" && <><p>Regulator receives UTF-8 input in Slice.</p><p>JDK Pattern receives precomputed UTF-16 Java strings. Input conversion is outside the timings.</p></>}
-      {language === "trino" && <><p>Regulator receives prepared UTF-8 input in Slice.</p><p>Trino's Joni library receives the same UTF-8 bytes.</p></>}
-      {language === "rust" && <><p>Regulator receives the input bytes in Slice.</p><p>When the source turns Unicode off or the input is not valid UTF-8, the crate uses its bytes API and Regulator uses byte mode. Otherwise the crate receives the same bytes as str. UTF-8 validation is outside the timings.</p></>}
-      {language === "like" && <><p>Regulator receives UTF-8 input and patterns in Slice.</p><p>Trino LikeMatcher receives UTF-8 input bytes and patterns as Java strings.</p></>}
+      {language === "re2" && <><p>Regulator receives input bytes as Slice values.</p><p>Native RE2 receives the same bytes.</p></>}
+      {language === "java" && <><p>Regulator receives UTF-8 inputs as Slice values.</p><p>JDK Pattern receives precomputed UTF-16 Java strings. Input conversion is outside the timings.</p></>}
+      {language === "trino" && <><p>Regulator receives UTF-8 inputs as Slice values.</p><p>Joni, as pinned by Trino, receives the same UTF-8 bytes.</p></>}
+      {language === "rust" && <><p>Regulator receives input bytes as Slice values.</p><p>For bulk workloads, the crate uses its bytes API and Regulator uses byte mode if the source pattern disables Unicode or the input is invalid UTF-8. Otherwise the crate receives the same bytes as str. UTF-8 validation happens before timing.</p></>}
+      {language === "like" && <><p>Regulator receives UTF-8 inputs and patterns as Slice values.</p><p>Trino LikeMatcher receives UTF-8 input bytes and patterns as Java strings.</p></>}
     </div>
     <MeasurementQuality rows={qualityRows} cpu={cpu} comparator={qualityComparator} platform={data.platforms[cpu]} memory={memory === "safe" ? "pure Java" : "native access"} releaseVersion={data.sources.releaseVersion} overhead={data.harnessOverhead?.[cpu]} />
-    {pending.length > 0 && <p className="section-note">{pending.length} measurements are separated below because they need remeasurement or use different API work. Their recorded times remain available, but they are not included in speed comparisons.</p>}
-    {ordinary.length > 0 && section("Everyday regex operations", "Reused patterns over each case's inputs in order. Contains, count, and find are measured separately.", <ResultsTable rows={ordinary} comparator={comparator} />)}
-    {specialized.length > 0 && section("Compiled patterns", <>By default, a pattern with a scan plan runs uncompiled and Regulator interprets the plan. The opt-in compiler, enabled with setGenerateBytecode, turns the plan into bytecode generated for each pattern. Compiled times are a best case: each compiled pattern is const-bound the way Trino binds it, one pattern per call site. Times are warmed steady-state operations and exclude compilation.{columnRows.length > 0 && ` Each time is one scan of the first ${columnRows.map(count => count.toLocaleString("en-US")).join(" or ")} rows of a TPC-H column.`} Ratios between Regulator variants divide their {comparator}-relative ratios, so differences between hosts cancel.</>, <SpecializedPatternTable rows={specialized} like={language === "like"} comparator={comparator} />)}
-    {hasLifecycle && section(language === "like" ? "LIKE pattern lifecycle" : "Regex pattern lifecycle", <>Single use includes compilation and the first operation. Multi-use measures each operation on a warmed, reused pattern.{language !== "like" && " Break-even is an estimate, not a measured execution count."}
-      {language === "like" && <><br />Trino's DFA optimization applies only to some patterns. Those patterns have separate enabled and disabled rows.</>}</>, <LifecycleTable rows={lifecycle} like={language === "like"} comparator={comparator} />)}
-    {operations.length > 0 && section("Trino regex operations", "Complete public operations using reused patterns over each workload's Slice values in order, compared with pinned Joni.", <ResultsTable rows={operations} comparator={comparator} />)}
-    {applications.length > 0 && section("Applications", <>User-agent parsing with uap-core's browser and OS rules, as a user-agent library runs them: the first rule in order that matches fills the result fields, and a text no rule matches parses as Other. Each parse time is one pass over every user agent of a uap-core test file; each build time builds one section's parser from its rules. Rules as written are uap-core's, with {"\\d"}, {"\\w"}, {"\\D"} and {"\\W"} spelled as the ASCII classes uap-core means, and {"\\d"} and {"\\w"} as bare ranges inside a class, so every engine reads the same rules; simplified rules also make long bounded repeats unbounded, completing a port of uap-rust's rewrite. Both keep {"\\s"} and {"\\b"} as written, as uap-rust does. Regulator runs each section as one filtered collection, which skips the rules whose required literals a text lacks.{applications.some(applicationControlRow) && " Regulator loop rows are a control: each rule tried in order, without the prefilter."} Expand a row for how {applicationComparator} runs the rules.</>, <ResultsTable rows={applications} comparator={applicationComparator} hideOperation />)}
-    {bulk.length > 0 && section("Text processing workloads", "Document searches, tokenization, log parsing and capture workloads using reused patterns. Expand a row for its pattern, operation and input details.", <ResultsTable rows={bulk} comparator={comparator} />)}
-    {literalProbes.length > 0 && section("Literal probe distributions", <>Count every match of one literal across a whole corpus. Regulator runs once with its default uniform byte-frequency distribution and once with a distribution matched to the corpus; {comparator} has no such option. Tuned vs default divides the two {comparator}-relative ratios, so differences between hosts cancel.</>, <LiteralProbeTable rows={literalProbes} comparator={comparator} />)}
-    {(diagnostic.length > 0 || stress.length > 0) && section("Adversarial and stress workloads", "Pathological inputs and synthetic stress tests. These are not representative of typical application performance; interpret them individually.", <div className="adversarial-groups">
+    {pending.length > 0 && <p className="section-note">{pending.length} measurements are separated below because they need remeasurement or use different API work. Their recorded times remain available, but they are excluded from speed comparisons.</p>}
+    {ordinary.length > 0 && section("Everyday regex operations", "Warmed, reused patterns run over each workload’s inputs in order. Contains, count, and find are timed separately.", <ResultsTable rows={ordinary} comparator={comparator} />)}
+    {specialized.length > 0 && section("Compiled patterns", <>For the patterns here, Regulator interprets the plan by default (Uncompiled). Enabling <code>setGenerateBytecode</code> generates pattern-specific JVM bytecode (Compiled). Each pattern runs in its own JVM, and the benchmark binds the compiled pattern as a constant at its call site, as a query engine such as Trino binds a constant pattern. This favors JIT inlining. Calls that switch between patterns may see less benefit. Both variants measure warmed execution and exclude pattern construction and code generation.{columnRows.length > 0 && ` Each time scans the first ${columnRows.map(count => count.toLocaleString("en-US")).join(" or ")} rows of a TPC-H column.`} Compiled vs uncompiled divides the two {comparator}-relative ratios so host differences cancel.</>, <SpecializedPatternTable rows={specialized} like={language === "like"} comparator={comparator} />)}
+    {hasLifecycle && section(language === "like" ? "LIKE pattern lifecycle" : "Regex pattern lifecycle", <>Single use includes compilation and the first operation. Multi-use measures each operation on a warmed, reused pattern.{language !== "like" && " Break-even estimates how many uses it takes for Regulator to catch up. A first-use lead can reverse if reuse is slower."}
+      {language === "like" && <><br />Trino’s DFA optimization applies only to some patterns; those patterns have separate enabled and disabled rows.</>}</>, <LifecycleTable rows={lifecycle} like={language === "like"} comparator={comparator} />)}
+    {operations.length > 0 && section("Trino regex operations", "Complete public TrinoRegexp operations (such as extracting matches, splitting, and replacing) using reused patterns over each workload’s Slice values in order, compared with pinned Joni. Timings exclude Trino’s SQL function wrapper, including construction of SQL Blocks.", <ResultsTable rows={operations} comparator={comparator} />)}
+    {applications.length > 0 && section("Applications", <>With uap-core’s browser or OS rules, the first rule matching a user agent fills the result fields, and unmatched text parses as Other. Each parse covers every user agent in one test file. Each build constructs one section’s parser from its rules. Rows marked “simplified rules” use the simplified set. Other rows use the rules as written. To preserve uap-core’s ASCII semantics, both sets spell out <code>{"\\d"}</code>, <code>{"\\w"}</code>, <code>{"\\D"}</code> and <code>{"\\W"}</code> as ASCII classes. Both keep <code>{"\\s"}</code> and <code>{"\\b"}</code> as written. The simplified rules also make certain long bounded repeats unbounded, as in uap-rust’s rewrite. Regulator runs each section as a filtered collection that skips rules whose required literals are absent.{applications.some(applicationControlRow) && " Regulator loop rows disable the prefilter as a control, trying each rule in order."} Expand a row for how {applicationComparator} runs the rules, or see <a href={`${docsLinks.workloads}#applications`}>rule-set details</a>.</>, <ResultsTable rows={applications} comparator={applicationComparator} hideOperation />)}
+    {bulk.length > 0 && section("Text processing workloads", "Document searches, tokenization, log parsing, and capture workloads using reused patterns. Expand any row for its pattern, operation, and input details.", <ResultsTable rows={bulk} comparator={comparator} />)}
+    {literalProbes.length > 0 && section("Literal probe distributions", <>Count every match of one literal across a corpus. Regulator runs with its default uniform byte-frequency distribution and with a distribution tuned to the corpus; {comparator} has no equivalent option. Tuned vs default divides the two {comparator}-relative ratios so host differences cancel.</>, <LiteralProbeTable rows={literalProbes} comparator={comparator} />)}
+    {(diagnostic.length > 0 || stress.length > 0) && section("Adversarial and stress workloads", "Pathological inputs and synthetic stress tests. They do not represent typical application work; read each row individually.", <div className="adversarial-groups">
       {groupNames.map(family => <details className="diagnostic-group" key={family}><summary>{family}<span>{diagnostic.filter(row => row.family === family).length} rows</span></summary><ResultsTable rows={diagnostic.filter(row => row.family === family)} comparator={diagnostic.find(row => row.family === family)?.comparator || comparator} /></details>)}
       {stress.length > 0 && <details className="diagnostic-group"><summary>Synthetic stress<span>{stress.length} rows</span></summary><ResultsTable rows={stress} comparator={comparator} /></details>}
     </div>)}
-    {pending.length > 0 && section("Measurements awaiting alignment", "Historical evidence, not equivalent-work speed comparisons. The reason is shown beside each measurement. No timings have been corrected or estimated.", <ResultsTable rows={pending} comparator={comparator} />)}
+    {pending.length > 0 && section("Measurements awaiting alignment", "These measurements use different work across engines or an older API path. They are excluded from speed comparisons. Expand a row for the reason. All timings are as recorded.", <ResultsTable rows={pending} comparator={comparator} />)}
     {loading ? <p role="status">Loading benchmark results…</p> : error ? <p role="alert">Unable to load results: {error} <button onClick={onRetry}>Retry</button></p> : selectedRows.length === 0 && <p>No measurements are available for this selection.</p>}
     <MeasurementNotes rows={qualityRows} />
     <footer className="scan-footer">
+      <div className="footer-links">
+        <a href={docsLinks.howWeMeasure}>How we measure</a>
+        <a href={docsLinks.readme}>README</a>
+        <a href={docsLinks.languages}>Pattern languages</a>
+        <a href={repoUrl}>GitHub repository</a>
+      </div>
       {data.fullResultsUrl ? <a href={data.fullResultsUrl} download>Download report data (JSON.gz)</a> : <button type="button" onClick={() => {
         const url = URL.createObjectURL(new Blob([JSON.stringify(downloadData(data))], { type: "application/json" }));
         const link = document.createElement("a");
