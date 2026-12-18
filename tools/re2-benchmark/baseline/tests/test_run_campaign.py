@@ -4001,6 +4001,54 @@ class TestUnitWorkers(unittest.TestCase):
             self.assertLess(fleet.log.index(("lease", retry.session, 1, failed)),
                             fleet.log.index(("exit", silent.session)))
 
+    def test_restart_goes_on_stopping_a_host_that_missed_its_boot_deadline(self):
+        # Host 1 misses its boot deadline, and the controller stops before it asks EC2 to terminate the host, once it
+        # has released both leases the host was launched with, or only lease 1. The host boots while no controller
+        # runs, runs lease 1, and hangs in lease 2. The restarted controller releases any lease left unreleased and
+        # stops the host: each lease goes back once, without spending an attempt, the host is leased nothing more, and
+        # the result of lease 1, which the host uploaded during the outage, is still accepted.
+        for partial_release in (False, True):
+            with self.subTest(partial_release=partial_release), tempfile.TemporaryDirectory() as temporary, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                root = Path(temporary)
+                fleet = FakeUnitFleet(root / "hosts", slow_boot=lambda host: host.number == 1,
+                                      scripts={1: {2: "hang"}})
+                phases = [("smoke", "smoke", ["trino-like"], ())]
+                ledger = root / "smoke" / "unit-attempts.tsv"
+
+                def outcomes():
+                    return [(row["sequence"], row["outcome"], row["detail"])
+                            for row in self.unit_attempts(root / "smoke")
+                            if row["host_epoch"] == fleet.hosts[0].epoch and row["outcome"] != "leased"]
+
+                def stop_once_released():
+                    if outcomes():
+                        fleet.abort_after = fleet.sleeps + 1
+
+                with self.assertRaisesRegex(SystemExit, "controller stopped"):
+                    self.run_campaign(root, fleet, phases, 2, 1, stop_once_released)
+                late = fleet.hosts[0]
+                self.assertEqual(([1, 2], 0), (sorted(late.leases), late.terminations))
+                released = [(str(sequence), "released", RUN_CAMPAIGN.BOOT_DEADLINE_MISSED) for sequence in (1, 2)]
+                self.assertEqual(released, outcomes())
+                if partial_release:
+                    ledger.write_text("".join(ledger.read_text().splitlines(keepends=True)[:-1]))
+                    self.assertEqual(released[:1], outcomes())
+                fleet.abort_after, fleet.slow_boot = None, lambda host: False
+                fleet.outage(30)
+                self.assertEqual(2, late.running[0]["sequence"])
+                failed, dispatchers = self.run_campaign(root, fleet, phases, 2, 1)
+                self.assertEqual([], failed)
+                self.assertEqual(([1, 2], 1), (sorted(late.leases), late.terminations))
+                self.assertEqual([*released, ("1", "accepted", "-")], outcomes())
+                self.assertEqual({}, dispatchers["smoke"].failures)
+                # It settles from the exit status its archive holds, as it would had the controller never stopped,
+                # not as a host that reached its stop time.
+                self.assertEqual(("benchmark-failure", "remote-exit-status:143"),
+                                 [(row["outcome"], row["detail"])
+                                  for row in RUN_CAMPAIGN.read_attempts(root / "smoke" / "job-attempts.tsv")
+                                  if row["host_epoch"] == late.epoch][-1])
+
     def test_burst_finds_each_host_its_lease_at_boot_and_keeps_its_slack(self):
         with tempfile.TemporaryDirectory() as temporary:
             # 200 hosts of two platforms, most of which boot in about 67 s and a few in up to four minutes, measure

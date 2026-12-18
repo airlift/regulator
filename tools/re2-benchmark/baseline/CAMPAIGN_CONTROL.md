@@ -194,7 +194,8 @@ one bash process per host) is deleted. The controller launches with boto3:
    instance has measured nothing, so no replica-diversity or confirmation
    exclusion can apply to it; those rules only constrain later leases, by the
    instance ID the host reports. The boot deadline releases the leases of a
-   host that never boots, without spending an attempt. A worker whose first
+   host still silent at it, without spending an attempt, and the host is
+   stopped even if it boots later, across a restart. A worker whose first
    leases S3 did not all take is not launched: its launch fails as
    `retryable-infrastructure`, spends none of its slot's replacements, since
    nothing booted, and its pool waits 30 s before it launches again, so an S3
@@ -267,7 +268,7 @@ One loop, target under 30 s, every action a round trip:
    tag, gives every host's state.
 2. **Lease.** Every live worker is topped up to one lease of slack before any
    launch. A worker whose session has not reported yet keeps the leases it
-   was launched with.
+   was launched with until its boot deadline.
 3. **Accept.** Completion markers go to an acceptance pool (4 threads):
    download, verify SHA-256, extract, validate, retain, delete from S3. The
    loop thread applies each finished acceptance to the ledgers, so ledger
