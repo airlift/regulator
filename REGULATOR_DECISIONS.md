@@ -5184,258 +5184,182 @@ lh3lh3-reb/date.
 
 ### Prefilter Atoms
 
-A pattern's prefilter atoms come from how the engine simplifies it, not from
-the RE2 language, so `FilteredRe2` keeps the atoms its own simplifier yields
-rather than reproducing upstream `FilteredRE2`'s. Either set is sound: every
-pattern that matches the text is a candidate.
+`FilteredRe2` keeps the atoms its own simplifier produces. An atom is a
+literal used to select candidates. Matching patterns must remain candidates,
+but RE2 syntax does not prescribe the atoms or their IDs.
 
-Regulator's atoms can be longer and more selective than upstream's. Both build
-a concatenation's exact strings as the cross product of its pieces' strings and
-stop tracking them once that product would pass 16 (upstream's `BuildInfo`,
-`prefilter.cc` line 581). Upstream's simplifier keeps an expanded repetition as
-a concatenation nested in its parent (`simplify.cc` line 490), so the limit
-applies inside the repetition first. Regulator's `Simplifier` flattens it into
-the enclosing concatenation (`ConcatBuilder`), so the limit applies to the
-whole. For `abc[0-9]{2}`, the ten-by-ten digit product fails before reaching
-`abc` upstream, which leaves the atom `abc`; Regulator joins `abc` with the
-first digit and keeps `abc0` through `abc9`. Other rewrites that change
-nesting, such as factoring a common prefix out of an alternation, change atoms
-the same way. On the uap-core rules, two user-agent rules have different atoms
-(945 in all against upstream's 926), no OS rule does, and every test user agent
-gets the same candidates.
+For `abc[0-9]{2}` Regulator produces atoms `abc0` through `abc9`.
+Like RE2's `BuildInfo`, stop extending a run of exact strings when the
+next cross product would exceed 16. RE2's `simplify.cc` nests the expanded
+repeat, so the two digits exceed the limit together and leave just `abc`.
+`ConcatBuilder` flattens the repeat, joining the first digit to `abc`.
+Factoring an alternation can likewise change the atoms.
 
-An RE2 pattern can name a surrogate code point in a literal or a class, such as
-`\x{D800}abc`. A surrogate is no Unicode scalar value and has no case fold, so
-it gives no atom and places no constraint on the prefilter: a literal holding
-one requires the runs beside it, as the AND of their atoms, and a class holding
-one places no constraint. Each candidate is still verified by its pattern.
+A surrogate such as `\x{D800}` is not a Unicode scalar value and has no case
+fold, so it gives no atom. Require the runs on either side independently with
+AND. A class containing a surrogate adds no constraint. Thus `\x{D800}abc`
+still requires `abc`.
 
-`atoms()` lists the atoms in the order the patterns first reach them, each
-pattern's depth first. Upstream's `AssignUniqueIds` (`prefilter_tree.cc` lines
-117-165) numbers them by walking a breadth-first list of every pattern's
-prefilter from its end, so the same atom can have a different ID in each.
+`atoms()` lists distinct atoms in order of first encounter, visiting each
+pattern's retained prefilter depth first. Upstream `AssignUniqueIds` walks
+a breadth-first list of all patterns backward. IDs need not agree.
 
 ### Prefilter Source Tree
 
-Each filtered collection builds each pattern's prefilter from the parse tree it
-compiles that pattern from, so the prefilter and the program see the same tree.
-A compiled pattern does not keep its tree; see
-[Memory Budgets And DFA Caching](#memory-budgets-and-dfa-caching) for what
-it keeps for its reverse program.
+Each builder parses once and passes the same parse to compilation and
+`Prefilter.fromParsed`. The latter simplifies with the pattern's dialect,
+case folding and budget. If expansion exceeds the budget or the walk
+exceeds 100,000 visits, keep the pattern as an unconditional candidate.
+Only the input kept for the [reverse program](#memory-budgets-and-dfa-caching)
+may be needed later. Filtering keeps no original parse tree.
 
 ### Prefilter Tree Keeps Every AND Edge
 
-Upstream's `PrefilterTree` ends its compile with a heuristic that prunes AND
-edges. For each AND it estimates, from its children's parent counts, how many
-patterns its rarer children already narrow it to; once that estimate is at most
-one, it removes the edge from each remaining child that has more than nine
-parents and lowers the AND's count of children it waits for. Usually that only
-makes more patterns candidates. When it removes every edge into an AND, though,
-no matched child reaches the AND and it never triggers, so a pattern whose
-prefilter the matched atoms satisfy is not a candidate, and upstream's
-`FirstMatch` and `AllMatches` miss its match. A single pattern can reach this:
-with a minimum atom length of 3, take the alternation of `kxx.*abc` through
-`sxx.*abc`, `kyy.*def` through `syy.*def`, and `abc.*def`, and the text
-`abcdef`. Upstream returns no candidates and its `FirstMatch` reports no match,
-although the pattern matches. The `filtered` mode of the
-[RE2 golden generator](tools/re2-golden/README.md#filtered-goldens) prints
-upstream's result.
+With a three-byte minimum, take one alternation of `kxx.*abc` through
+`sxx.*abc`, `kyy.*def` through `syy.*def` and `abc.*def`. On `abcdef`
+upstream `FirstMatch` misses the last branch. Both `abc` and `def` have ten
+AND parents. RE2's `PrefilterTree` considers children with fewer parents
+first.
+Once it estimates at most one candidate, it prunes remaining edges from
+children with more than nine parents and lowers the required count.
+Removing every incoming edge leaves nothing to trigger the AND, so
+`AllMatches` can miss it too. The
+[filtered golden generator](tools/re2-golden/README.md#filtered-goldens)
+prints the upstream answer.
 
-`PrefilterTree` keeps every edge, so an AND triggers exactly when all of its
-children have matched, and a pattern whose prefilter the matched atoms satisfy
-is always a candidate. `potentialPatternIds` can therefore report fewer
-candidates than upstream's `AllPotentials` where upstream's removed edges would
-add some, and more where they would lose one. On the uap-core rules,
-upstream's heuristic would remove 6 of 197 AND edges in the browser section and
-8 of 227 in the OS section and report the same candidates as Regulator for
-every test user agent; keeping those edges costs about 12% and 16% more edge
-visits when walking up from matched atoms.
+Regulator drops children that cannot constrain candidates from an AND and
+drops an OR if any child cannot constrain candidates. An empty AND leaves no
+constraint. Regulator merges duplicates, collapses a single distinct child and
+keeps every remaining edge. Matches propagate upward as in RE2. Each child
+counts once. An AND fires only when all its distinct children match.
+Per-search storage for matched entries and AND counts can switch from sparse
+to dense, following Chambi, Lemire, Kaser and Godin's Roaring bitmaps.
+
+`potentialPatternIds` can give fewer candidates than `AllPotentials`
+where pruning widens a filter and more where it loses a match. Keeping
+the edges costs extra visits on both uap-core browser and OS rules even
+though their test user agents give the same candidates.
 
 ### Language-Specific Filtered Collections
 
-Each filtered collection holds the patterns of one language, and the
-collections share the same matching operations; only `FilteredRe2` has an
-encoding and static canonicalization helpers. Each is a thin class over one
-package-private core, `FilteredPatterns`, which holds the prefilter tree, the
-atoms, the atom search, and the candidate loops, and verifies candidates through
-the language's compiled patterns. A collection parses each pattern with its
-language's parser, compiles the pattern from that parse, and builds the
-pattern's prefilter from the same parse (`Prefilter.fromParsed`), simplified
-with the language's dialect and case folding as the compiler simplifies it.
+Each collection verifies candidates in its own language. Using RE2
+matches to select Java candidates would miss the uap-core rule
+`^(go-cli)\s(\d+)\.(\d+).(\S+)` on `go-cli\u000B1.2.3`. Java and Trino
+include vertical tab in `\s`. RE2 excludes it.
 
-Each collection parses its own patterns because the languages differ in what a
-pattern matches. Choosing candidates for one language's patterns with another
-language's collection, such as taking `FilteredRe2`'s matches as the candidates
-for Java patterns, is unsound: that collection verifies with its own engine,
-which rejects text the other language matches. Java's `\s` matches the line
-tabulation (U+000B) and RE2's does not, so for the uap-core rule
-`^(go-cli)\s(\d+)\.(\d+).(\S+)`, RE2 rejects `go-cli\u000B1.2.3`, which Java
-matches. The difference also reaches the atoms: on the uap-core rules, Java's
-`\s` gives four rules one more atom each, 947 browser atoms and 373 OS atoms
-against RE2's 945 and 371.
+The four collections share the operations in `FilteredPatterns`. It compiles
+atoms as quoted literals into an internal `FIND` set, searches canonical text,
+walks the tree and verifies candidates against the original input. If the
+set's DFA does not fit the [budget](#memory-budgets-and-dfa-caching), the NFA
+can search alone. If even the program cannot fit, methods requiring that
+search throw `IllegalStateException`. Supplying found atom IDs still works.
 
-Rust's Unicode `\d` and `\s` hold more than ten code points, so they place no
-constraint on the prefilter, where RE2's ASCII classes give one atom for each
-member: the rule `(Python/3\.\d{1,3} aiohttp)/…` requires ` aiohttp` with, from
-RE2, one of `python/3.0` through `python/3.9`, and from Rust, `python/3.`. The
-Rust collection has 898 browser atoms and 305 OS atoms. Trino's `\s` matches
-the line tabulation, as Java's does, and the Trino collection has 947 browser
-atoms and 373 OS atoms.
+| Collection | Canonicalization of atoms and text |
+| --- | --- |
+| `FilteredRe2` | RE2 simple folding in UTF-8, ASCII lowercasing in Latin-1. One encoding per collection. Only this API exposes the encoding and static canonicalization helpers. |
+| `FilteredJavaRegexp` | Java's `toLowerCase(toUpperCase(codePoint))` |
+| `FilteredRustRegexp` | RE2 simple folding of UTF-8 text for both string and byte patterns |
+| `FilteredTrinoRegexp` | Full folds where present, simple folds elsewhere |
 
-Each collection canonicalizes atoms and text with its language's case folding:
+For RE2, Java and Rust, the parse represents case alternatives as class
+members or a folded ASCII pair. Mapping each code point consistently
+and folding ASCII pairs suffices. Using the language's classes can merge
+atoms. Java `(?iu)fix` gives just `fix` even for dotted and dotless i,
+where RE2 folding would give `fix`, `fİx` and `fıx`.
 
-- A UTF-8 `FilteredRe2` uses RE2's simple case folding, and a Latin-1
-  `FilteredRe2` lowercases ASCII letters only.
-- `FilteredJavaRegexp` uses Java's case classes,
-  `toLowerCase(toUpperCase(codePoint))`.
-- `FilteredRustRegexp` uses RE2's simple case folding, which Rust patterns fold
-  with in both the string and byte modes.
-- `FilteredTrinoRegexp` uses Trino's full case folding, which maps a code point
-  to its multi-code-point full fold when it has one, such as `ss` for `ß`, and
-  otherwise to its simple fold.
+Classes of more than ten members give no constraint. Rust Unicode `\d` and
+`\s` exceed that limit. In uap-core's `(Python/3\.\d{1,3} aiohttp)/…` both
+Rust and RE2 require ` aiohttp`. Rust requires `python/3.` where RE2 can
+require one of `python/3.0` through `python/3.9`.
 
-For RE2, Java, and Rust patterns, any rule that maps atoms and text one code
-point at a time and folds ASCII letters keeps every matching pattern a
-candidate. Their parses spell out a case-insensitive character as a class of
-its case class's members, each of which gives its own atom, except an ASCII
-letter, whose case-folded literal matches the letter in either case and no
-other code point. The language's own folding maps each case class to one code
-point, so a case-insensitive character gives one atom. Java's case class of i
-holds dotted capital I and dotless small i, which RE2's folding keeps apart, so
-Java's `(?iu)fix` has the single atom `fix`, where RE2's folding would give
-`fix`, `fİx`, and `fıx`.
+**Trino.** `(?i)strasse` matches `straße` and `(?i)ß` matches `SS`.
+Simple folding could miss the former. Full folding works code point by
+code point, preserves concatenation, agrees across a simple case class
+and is idempotent. Thus matching spellings have the same fold. Even
+case-sensitive `straße` gives `strasse` because the text folds too.
+Folding can expand text or shorten an atom. Apply the minimum to folded
+bytes. The three-byte default drops `fi` from `(?i)ﬁ` even though it
+matches `FI`. Discarding all potential multi-character folds would also lose
+useful atoms containing `ss`, `fi` or `st`.
 
-A Trino case-insensitive literal also matches multi-character folds:
-`(?i)strasse` matches `straße`, `(?i)ß` matches `SS`, and `(?i)ﬁ` matches `FI`.
-The parser keeps such a literal whole, and the compiler matches every text
-whose full fold equals the literal's. Simple folding would give `(?i)strasse`
-the atom `strasse`, which `straße` does not contain, so `FilteredTrinoRegexp`
-folds atoms and text with full case folding, one code point at a time, and
-`straße` canonicalizes to `strasse`. This keeps every matching pattern a
-candidate. The full fold maps each code point on its own, so the fold of a
-concatenation is the concatenation of the folds. It is the same for every
-member of a simple case class and maps its own result to itself, so every text
-a case-insensitive literal matches folds to the literal's fold, which is its
-atom; every other piece of a pattern, a case-sensitive literal or a member of a
-class, matches only itself, which folds as its atom does. So the folded text of
-a match holds the atoms the matching branch requires. A case-sensitive literal
-also gives its full fold as its atom, as the text folds, so `straße` has the
-atom `strasse`. Folding can lengthen the text, and can change an atom's length
-in bytes. The minimum atom length applies after folding: `(?i)ﬁ` gives the
-two-byte atom `fi`, which the default three-byte minimum drops. Giving no atom
-to a literal that a multi-character fold could match would also be sound, but
-would discard useful atoms containing sequences such as `ss`, `fi`, and `st`.
+**Rust bytes.** `(?-u:\xC3\x89)xyz` gives only `xyz`. The raw bytes
+can spell `É`, which folds to `é`. A lone malformed `\x89` survives
+unchanged. Interpreting each byte as Latin-1 could require an absent
+atom. Split raw literals at every byte above `0x7F` and require the
+ASCII runs independently. ASCII always decodes as itself before folding.
+A raw class containing any high byte imposes no constraint.
 
-A Rust byte-mode pattern can match raw bytes: without Unicode mode, a `\xNN`
-escape above `\x7F` and a class holding such a byte match single bytes, which
-need not be UTF-8. The collection still canonicalizes text as UTF-8, where such
-a byte is not a character of its own: `(?-u:\xC3\x89)` matches the two bytes of
-`É`, which canonicalize to `é`, and a lone `\x89` stays as it is. So under a
-UTF-8 rule, each byte above 0x7F of such a literal gives no atom and places no
-constraint on the prefilter, as a surrogate does
-([Prefilter Atoms](#prefilter-atoms)), and the literal requires the ASCII runs
-between them, as the AND of their atoms; a byte class holding a byte above 0x7F
-places no constraint either. `(?-u:\xC3\x89)xyz` has the single atom `xyz`.
-This never drops a matching pattern, because an ASCII byte in text is always
-that character, which canonicalizes as the atom's byte does. Building the raw
-bytes' atom from the Latin-1 characters they name, as a Latin-1 rule does, would
-give an atom that matching UTF-8 text need not contain. A Unicode-mode character
-in a byte-mode pattern matches its UTF-8 bytes, and the canonicalization decodes
-them as that character, since it starts a new character at every byte that is
-not a continuation byte, so the character gives its canonical atom, as in string
-mode. Inside a literal string with a raw byte, the parser keeps a character as
-its bytes, so it gives no atom there. The two modes fold alike, so one
-collection holds patterns of both. Every atom of a UTF-8 rule is valid UTF-8,
-which the build checks.
+Unicode-mode characters in byte patterns still give their canonical atoms
+because decoding resumes at each non-continuation byte. When the parser
+stores such a character as bytes inside a raw literal, its high bytes
+give no atom. One collection can therefore hold both modes. The builder
+checks that every atom under a UTF-8 rule is valid UTF-8.
 
 ### Many-Match States Hold Their Own Matches
 
-Upstream RE2's many-match DFA keys each state by its frontier, the instructions
-live after a byte, and the IDs of the patterns that matched before that byte,
-which a search reports when it enters the state; a match that ends at the last
-byte is reported by the end-of-text step (`re2/dfa.cc` `RunStateOnByte`,
-`WorkqToCachedState`). The delay is what an empty-width assertion needs: whether
-`a$` matches after `a` is known only when the next byte, or the end of the text,
-is read. It also makes each state a pair of a frontier and the previous
-frontier's matches. Over 20,000 synthetic 1 KiB texts built from fragments of
-the atoms, the 945 literal atoms that `FilteredRe2` extracts from the uap-core
-user-agent parsers reached 44,156 such states and 39.7 MB of cache, measured
-with a 1 GiB budget. That footprint exceeds the 24 MiB default budget, under
-which the cache resets. They pass through only 6,259 frontiers.
+A frontier is the set of instructions live after a step. Without empty-width
+assertions each state holds its own frontier's sorted MATCH IDs. Report
+those IDs on entry, including empty members at the start.
+`matchingPatternIds` needs no end-of-text step. This adapts Aho and
+Corasick's state outputs to RE2's lazy DFA. Each frontier determines
+one state, bounding a literal set by its trie. Pairing frontiers with
+previous outputs can force resets at the default budget on synthetic
+texts built from fragments of the uap-core user-agent atoms.
 
-When no instruction of a set's program is an empty-width assertion, whether a
-frontier matches cannot depend on the next byte. A many-match state of such a
-program instead holds the sorted IDs of its own frontier's MATCH instructions,
-and a search reports them when it enters the state. The start state holds the
-empty members' matches, and `matchingPatternIds` skips the end-of-text step,
-which has nothing left to report. A state is then a function of its frontier alone, so a literal
-set's DFA is bounded by its trie rather than by the trie times the previous
-byte's outputs. Measured under the 24 MiB default budget, the user-agent atoms
-reach 6,259 states and 5.2 MB on the same texts with no reset, and the 371 OS
-atoms 1,421 states and 1.0 MB, down from 13,662 and 9.2 MB with the 1 GiB
-budget. The tagged alternation program, which picks a match's branch with a
-many-match search over its span, reads the branch from the state at the span's
-end rather than the state the following byte enters.
+An assertion such as `a$` needs the following byte or end of text. If any
+member retains an assertion, use RE2's `RunStateOnByte` and
+`WorkqToCachedState` rule throughout. Key each state by the frontier and
+the IDs that matched before the entering byte. Report those on entry
+and take the final end-of-text step. `FULL` adds `\z` to each member, so every
+`FULL` set uses this rule.
 
-The choice is per program. A set whose compiled program keeps an empty-width
-assertion, every `FULL` set (its members end in `\z`), and a tagged
-alternation program with a word boundary keep upstream's states and timing.
-Either way the reported IDs are upstream's; state counts, cache memory, and
-when a full cache resets differ.
+A tagged alternation program picks a branch with a many-match search over the
+match span. It likewise reads the lowest matching branch ID at the span end
+without assertions and after the following byte or end of text with them,
+including word boundaries. IDs agree either way. State counts, memory and
+reset points can differ.
 
 ### Many-Match Byte Scan Runs Out Of Line
 
-On x86 the many-match search's byte loop ran at the register limit, with about
-12 values live and calls in the loop nest. Small graph differences elsewhere in
-`Dfa.searchManyIds` (profile pruning of once-per-search branches, whether
-`endSearch` inlined, a call on match-dense text) decided whether C2 kept the
-loop-carried state in a register or stored and reloaded it every byte, at about
-1.6 times the cost. The inline loop did so on match-dense text even before
-many-match states held their own matches.
+`Dfa.searchManyIds` calls `scanManyBytes`, whose loop is unrolled four bytes
+per step. `TestHotMethodSize` keeps it above C2's `FreqInlineSize` and caps
+its size. Inlining let unrelated branches and calls spill the state on
+every byte on x86, especially with dense matches. In 2.2 development on
+r8i, cycles per byte on match-dense text were 0.67 of the inline loop's.
 
-The scan therefore runs in `scanManyBytes`, unrolled four bytes a step, so it is
-larger than `FreqInlineSize` and C2 compiles it alone. It steps through matching
-states into a 64-state buffer, and `searchManyIds` records them from the same
-tables before handling the byte the scan stopped at. Measured with perf counters
-on Xeon 6975P-C (r8i) and Graviton (r9g), every fork kept the state in a
-register. Cycles per byte were 0.85 (r8i) and 0.91 (r9g) of the inline loop's on
-rare-match text, and 0.67 and 0.78 on match-dense text.
-
-The buffer is the head of the one array a set search allocates (see [Set Matches
-In One Array](#set-matches-in-one-array)). `TestHotMethodSize` keeps the scan
-above the inline limit and caps its size.
+Buffer up to 64 matching state offsets, skipping repeats of the last recorded
+state. Stop before an exceptional transition or, when the buffer is full,
+before a match that needs a new slot. Drain against the same tables before
+handling the stopping byte, so a cache reset cannot invalidate buffered
+offsets.
 
 ### Set Matches In One Array
 
-A set search that asks for the matching IDs collects them in one array. The
-[many-match byte scan](#many-match-byte-scan-runs-out-of-line) steps through
-matching states into a 64-state buffer, which `Dfa.searchManyIds` records before
-handling the byte the scan stopped at. That buffer is the head of the one array
-a set search allocates: the count and 64 state slots, followed by a bitset of
-the set's member IDs, so the array holds 65 ints plus one per 32 members,
-rounded up, 328 bytes for the 371 uap-core OS atoms. A search starts without it,
-the scan treats a missing array as full and stops before the first byte that
-enters a matching state, and the search's own step allocates the array there, so
-a search that matches nothing allocates no array for its matches. On Graviton
-each allocation costs about 230 cycles whatever its size, so a smaller first
-buffer saved nothing, while the 64-state batch keeps drains few on match-dense
-text. No per-thread scratch fits, because the DFA instance is shared across
-threads.
+`Re2Set.matchingPatternIds` uses one working array for matches and
+allocates none for them on a miss. The
+[scan](#many-match-byte-scan-runs-out-of-line) uses a count and 64 state
+slots at the front. A bitset follows, one int per 32 members rounded up.
+The NFA-only atom search leaves the scan slots unused. A nonempty public
+result gets a separate array. Reading the bitset emits ascending IDs, but
+`Re2Set` leaves the order unspecified.
 
-Through 2.2, each call also built a sparse set, an object and two arrays of one
-int per member zeroed on every call (3,032 bytes for the OS atoms, 7,624 for the
-945 browser atoms), and 2.2 allocated the scan's buffer separately at a text's
-first match. On Graviton the OS atom set ran 4 to 10 percent slower in 2.2 than
-in 2.1 on the user-agent corpora, where half or more of the texts match, and 4
-percent faster on crawler text, where few do. About half of the loss came from
-the separate buffer, and stalls on memory were about half the set search's
-cycles. With one array, the OS atom set takes 0.51 to 0.64 times 2.1's cycles
-per text on Graviton and the browser atom set 0.52 to 0.87 times 2.2's. On Xeon
-the OS atom set takes 0.50 times 2.2's cycles per user-agent text, the smaller
-sets' benchmark rows change by -4.9 to +0.5 percent, and the scan's four-byte
-main loop keeps its state and position in registers. An earlier layout that kept
-the buffer in the tail of the sparse set's dense array spilled the scan's state
-on x86.
+Allocate on the first recorded match, including at the start or end of
+text. Until then the scan treats the missing buffer as full and leaves
+the first matching step to the caller. Restarting the search after a cache
+miss clears the bits and reuses the array. Concurrent searches share the DFA
+and own their scratch.
+
+- RE2's per-call sparse set would zero two member-sized arrays in Java.
+- Allocating the buffer separately at the first match contributed to slower
+  searches for uap-core OS atoms on user-agent text on Graviton in 2.2
+  compared with 2.1. Searches on crawler text, where few texts match, ran
+  faster.
+- A smaller initial buffer saved no allocation cost on Graviton.
+- Putting the buffer at the sparse array's tail spilled the state on x86.
+
+In 2.3 development on Graviton the OS atom set took 0.51 to 0.64 times
+2.1's cycles per text. On Xeon benchmark rows for smaller sets included a
+slight slowdown.
 
 ## Matcher cursors and capture engines
 
