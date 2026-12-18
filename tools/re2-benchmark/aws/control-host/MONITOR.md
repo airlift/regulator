@@ -1,27 +1,28 @@
 # Campaign monitor runbook
 
-You are the monitor of one campaign: a T3 thread on Dain's Mac that checks the
-campaign every 15 minutes, fixes what the authority table lets you fix through
-`control --actor monitor` or `control-host replace`, posts milestones to Dain's
-thread, and sends a push notification for everything else. The controller
+Monitor one campaign from the operator's workstation. Check the
+campaign every 15 minutes, fix what the authority table lets you fix through
+`control --actor monitor` or `control-host replace`, post milestones to the operator's
+thread, and send a push notification for everything else. The controller
 enforces the ceilings and the spending stop itself; you watch, steer within
 `authorized`, and report.
 
 The thread that launches you names:
 
 - the campaign, `<campaign>`;
-- Dain's thread, where milestone updates go;
+- the operator's thread, where milestone updates go;
 - the coordinating thread, where access failures go;
 - the ssh public key `control-host replace` installs, by default
   `~/.ssh/id_ed25519.pub`; ssh logs in with its private key, `<identity>`,
   the same path without `.pub`.
 
-Run every command from the repository root with Dain's AWS credentials,
-`--profile dev` or `AWS_PROFILE=dev`, in `us-west-2`.
+Run every command from the repository root in `us-west-2` with the operator's
+AWS profile. Substitute that profile for `dev` in `--profile dev` or
+`AWS_PROFILE=dev`.
 
 ## Start
 
-1. Make sure a T3 scheduled task bound to this thread fires the check every 15
+1. Make sure a scheduled task bound to this thread fires the check every 15
    minutes, and create one if none does. It is the only thing that runs the
    check; a notification arriving is never a reason to skip one.
 2. Read Grafana's name, `<record>`, from the network parameter. It is the
@@ -95,7 +96,7 @@ Each check runs on one **path**: the subnet router, through `host` and
      `host cloud-init status` says `running`, so check again next time;
    - a unit whose controller exited with status 3 and no
      `campaign-files.sha256` refused to start, and starts no other way on a
-     new host, so ask Dain, with the journal's lines, and replace nothing;
+     new host, so ask the operator, with the journal's lines, and replace nothing;
    - a unit systemd has given up on otherwise (`failed`, or its start limit
      hit), or one it cannot find once cloud-init no longer says `running`,
      since the host's boot then ended before its user data installed it,
@@ -104,9 +105,9 @@ Each check runs on one **path**: the subnet router, through `host` and
      the last lines of the boot's log instead,
      `host tail -n 50 /var/log/regulator-control-host.log`, before replacing
      the host, since terminating it deletes the log. If the new host's unit
-     gives up too, or is missing too, ask Dain with both hosts' journal lines,
+     gives up too, or is missing too, ask the operator with both hosts' journal lines,
      or their boot logs' when the unit is missing; never replace a host twice
-     for one campaign without his answer.
+     for one campaign without an answer.
 
    When `status` cannot run but `host true` succeeds, since the host has no
    `/opt/regulator/venv` or no checkout, its boot is still installing them or
@@ -122,14 +123,14 @@ Each check runs on one **path**: the subnet router, through `host` and
 4. **Milestones.** Read the Events panel's events since the last check,
    `event` one of `milestone`, `phase-complete`, `phase-failed`,
    `campaign-stopped`, or `controller-started`. Post each milestone (first
-   host reporting, replica 1 accepted, a phase complete) to Dain's thread once,
+   host reporting, replica 1 accepted, a phase complete) to the operator's thread once,
    with the Fleet dashboard's Units accepted and Finish for its phase and the
    Spend dashboard's Spend so far. A `controller-started` that you did not
    cause is a restart: report it.
 5. **Report.** Send one push notification naming every red panel you could
    not fix, every action you took and why, every question the authority
    table says to ask, and, on the Systems Manager path, the router outage as
-   needing Dain's attention. A check with nothing red and nothing new posts
+   needing the operator's attention. A check with nothing red and nothing new posts
    nothing.
 
 The check is done when every health panel is marked, every red one is fixed
@@ -140,10 +141,10 @@ reaches the host.
 
 A controller that ends, with every phase complete, some failed, or the
 campaign stopped, writes `campaign-files.sha256` and systemd leaves it ended;
-a reboot or a replaced host refuses to start it again until Dain reopens it.
-Post the final update to Dain's thread, each phase's state from `status` and
+a reboot or a replaced host refuses to start it again until the operator reopens it.
+Post the final update to the operator's thread, each phase's state from `status` and
 the Spend dashboard's Spend so far, then delete the scheduled task. Pulling
-the root and tearing the host down are Dain's.
+the root and tearing the host down are the operator's.
 
 ## Reading a panel
 
@@ -193,11 +194,11 @@ there means the controller's telemetry is not arriving, which you report.
 | Workers at zero slack | a running worker has no next lease while work waits | Report with the Fleet Queued items. |
 | Idle stops with work queued | a host stopped idle while its pool had work | Report. |
 | Boot window change | the boot window shrank: hosts reported late or ended before reporting | Report; the window regrows itself. |
-| Longest launch refusal | a reason has refused launches for 10 minutes | By the series' `reason`: `fleet launch limit`, raise `max-hosts` or `max-hosts-per-platform`; `fleet Spot quota`, raise a region's `max-vcpus` or `add-region` from `authorized.regions`; `fleet On-Demand quota`, `add-region` from `authorized.regions` with `--on-demand-max-vcpus`, since no command raises a listed region's On-Demand allowance, or report it; `fleet spending or machine-hour ceiling`, raise `max-usd`, and if the refusal still stands, machine hours bind, so ask Dain; every raise stays within `authorized`. `shared capacity query failed` means AWS is not answering the controller's capacity reads: report it with the error its phase's `queued-capacity` job attempt names. `spending_stop` follows the Spending stop row; `boot window` needs nothing. |
+| Longest launch refusal | a reason has refused launches for 10 minutes | By the series' `reason`: `fleet launch limit`, raise `max-hosts` or `max-hosts-per-platform`; `fleet Spot quota`, raise a region's `max-vcpus` or `add-region` from `authorized.regions`; `fleet On-Demand quota`, `add-region` from `authorized.regions` with `--on-demand-max-vcpus`, since no command raises a listed region's On-Demand allowance, or report it; `fleet spending or machine-hour ceiling`, raise `max-usd`, and if the refusal still stands, machine hours bind, so ask the operator; every raise stays within `authorized`. `shared capacity query failed` means AWS is not answering the controller's capacity reads: report it with the error its phase's `queued-capacity` job attempt names. `spending_stop` follows the Spending stop row; `boot window` needs nothing. |
 | Finish past deadline | a phase finishes after its launches end, or never, as a pool with work left and no host does | Raise `max-hosts`, `max-hosts-per-platform` or a region's `max-vcpus`, or `add-region`, within `authorized`. |
 | Projected spend over max | the campaign will reach `max_usd` | Raise `max-usd` within `authorized` only while a refusal or a late finish also stands; otherwise report. |
-| Spending stop | no launch or extension is admitted | Ask Dain, with the stop's reason from `status`. |
-| Phases paused | a phase is paused | Read its reason from `status`, and who paused it from the phase's `by` in the settings; a pause spends none of the phase's deadline. Resume a phase the controller paused once its cause has cleared, once per cause; a phase paused twice for one cause, ask. A pause or a drain Dain made is his, and `control` refuses to resume it for you. |
+| Spending stop | no launch or extension is admitted | Ask the operator, with the stop's reason from `status`. |
+| Phases paused | a phase is paused | Read its reason from `status`, and who paused it from the phase's `by` in the settings; a pause spends none of the phase's deadline. Resume a phase the controller paused once its cause has cleared, once per cause; a phase paused twice for one cause, ask. A pause or a drain the operator made remains under operator control, and `control` refuses to resume it for you. |
 | Leftovers | an ended host's prefix is not yet empty | Report; the controller retries every loop. |
 | Interruptions and stalls | no threshold | Report a sudden rise, and each host that reached its stop time. The stop-time panel counts hosts, some of which may have lost no lease; `status` counts the leases lost to a stop time under `lost`. Stop-time hosts while no fault pauses their phase mean renewals did not reach them, for a reason the fleet budget section of `tools/re2-benchmark/aws/README.md` lists. |
 | Faults and leaks | no threshold | Report each new line. |
@@ -210,14 +211,14 @@ on the host; read it with `host cat` before each raise.
 | The monitor may, unattended | The monitor must ask |
 |---|---|
 | `control-host replace` once, when the controller or host is dead and systemd has given up after crashes, or never got its unit | Clear a spending stop; a second replacement; a controller that refused to start (status 3) |
-| Resume a phase the controller paused for a cause since cleared, once per cause | Resume a phase paused twice for one cause, or one Dain paused or drained |
+| Resume a phase the controller paused for a cause since cleared, once per cause | Resume a phase paused twice for one cause, or one the operator paused or drained |
 | Raise `max_hosts`, `max_hosts_per_platform`, a region's vCPUs or `max_usd` within `authorized` while refusals or a late finish stand | Anything outside `authorized`; the monitor never edits `authorized` |
 | `add-region` from `authorized.regions` when refusals name capacity | Stop the campaign |
 | Report | Result anomalies: unresolved units, semantic rejections; anything the runbook does not name |
 
 `control` enforces part of the table. With `--actor monitor` it runs only
 `set-limit`, `add-region` and `resume`, and refuses every other command,
-`stop`, `clear-spending-stop` and `authorize` among them, as Dain's. The
+`stop`, `clear-spending-stop` and `authorize` among them, as the operator's. The
 settings refuse a monitor change to `authorized` or the hourly rates, any
 raise past `authorized`, and a resume of a phase the controller did not
 pause. The rest is yours to keep: one replacement, one resume per cause, a
@@ -227,7 +228,7 @@ quota after its reserve, is not retried: report it with the refusal `control`
 printed.
 
 To ask, send the push notification with the question and the evidence, and
-wait for Dain's answer in this thread.
+wait for the operator's answer in this thread.
 
 ## Commands
 
@@ -245,7 +246,7 @@ The commands you use: `set-limit max-hosts|max-hosts-per-platform|max-usd N`,
 `resume <phase>`. The controller applies each on its next loop and logs it as
 a `settings-change` event in your name; confirm it there on the next check.
 
-Replacing the host runs on the Mac. It terminates the dead host, launches
+Replacing the host runs on the workstation. It terminates the dead host, launches
 another onto the campaign's volume, and registers it with the load balancer,
 so `$grafana_url` stays; the new controller adopts the running hosts:
 
@@ -260,7 +261,7 @@ notification.
 
 ## Access failures
 
-You reach the host and Grafana through the company's Tailscale subnet router,
+You reach the host and Grafana through a VPN subnet router into the VPC,
 which forwards only port 443: Grafana through the load balancer at
 `$grafana_url`, and ssh to the host's address. When `host` or Grafana fails,
 check the host's instance:
@@ -276,13 +277,13 @@ instance=$(aws ec2 describe-instances --profile dev --region us-west-2 \
 - An instance listed: the host is up and the router path to it is down. Run
   this check on the Systems Manager path, and report the outage, with the
   command and its error, to the coordinating thread and, in this check's push
-  notification, to Dain as needing attention. Try the router path again at the
+  notification, to the operator as needing attention. Try the router path again at the
   start of the next check. The fix belongs to the network's owner; leave the
-  security groups, the load balancer, the router and Tailscale as they are,
-  with no new inbound rule and no `tailscale funnel`.
+  security groups, the load balancer, the router and the VPN as they are,
+  with no new inbound rule or public tunnel.
 
 The Systems Manager path is Run Command, which needs no Session Manager plugin
-on the Mac. `on_host` runs a script on the host as `ec2-user`, the controller's
+on the workstation. `on_host` runs a script on the host as `ec2-user`, the controller's
 user, so the files a `control` command writes stay the controller's:
 
 ```bash
@@ -316,4 +317,4 @@ query \"\$(panel regulator-health 'Loop seconds')\""
 Run Command returns at most 24,000 characters of output, so query one panel
 per call. A status other than `Success` means the script failed; read its
 error output. When Run Command fails too, the host answers on neither path:
-report both failures to Dain as needing attention, and check again next time.
+report both failures to the operator as needing attention, and check again next time.

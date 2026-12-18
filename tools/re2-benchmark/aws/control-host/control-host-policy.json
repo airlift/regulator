@@ -49,8 +49,8 @@
         "iam:PassRole"
       ],
       "Resource": [
-        "arn:aws:iam::938463256137:instance-profile/regulator-benchmark-worker",
-        "arn:aws:iam::938463256137:role/regulator-benchmark-worker"
+        "arn:aws:iam::<account-id>:instance-profile/regulator-benchmark-worker",
+        "arn:aws:iam::<account-id>:role/regulator-benchmark-worker"
       ]
     },
     {
@@ -66,7 +66,7 @@
         "s3:PutEncryptionConfiguration",
         "s3:PutLifecycleConfiguration"
       ],
-      "Resource": "arn:aws:s3:::regulator-benchmark-938463256137-*"
+      "Resource": "arn:aws:s3:::regulator-benchmark-<account-id>-*"
     },
     {
       "Sid": "ReadAndWriteCampaignObjects",
@@ -77,13 +77,13 @@
         "s3:GetObject",
         "s3:PutObject"
       ],
-      "Resource": "arn:aws:s3:::regulator-benchmark-938463256137-*/*"
+      "Resource": "arn:aws:s3:::regulator-benchmark-<account-id>-*/*"
     },
     {
       "Sid": "ListArchiveBucket",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
-      "Resource": "arn:aws:s3:::regulator-benchmark-archive-938463256137-us-west-2"
+      "Resource": "arn:aws:s3:::regulator-benchmark-archive-<account-id>-us-west-2"
     },
     {
       "Sid": "WriteCampaignRootArchives",
@@ -93,13 +93,13 @@
         "s3:GetObject",
         "s3:PutObject"
       ],
-      "Resource": "arn:aws:s3:::regulator-benchmark-archive-938463256137-us-west-2/campaigns/*"
+      "Resource": "arn:aws:s3:::regulator-benchmark-archive-<account-id>-us-west-2/campaigns/*"
     },
     {
       "Sid": "ReadNetwork",
       "Effect": "Allow",
       "Action": "ssm:GetParameter",
-      "Resource": "arn:aws:ssm:us-west-2:938463256137:parameter/regulator-benchmark/control-host-network"
+      "Resource": "arn:aws:ssm:us-west-2:<account-id>:parameter/regulator-benchmark/control-host-network"
     },
     {
       "Sid": "KeepGrafanaCredentials",
@@ -108,7 +108,7 @@
         "ssm:GetParameter",
         "ssm:PutParameter"
       ],
-      "Resource": "arn:aws:ssm:us-west-2:938463256137:parameter/regulator-benchmark/campaigns/*"
+      "Resource": "arn:aws:ssm:us-west-2:<account-id>:parameter/regulator-benchmark/campaigns/*"
     }
   ]
 }

@@ -101,7 +101,7 @@ class TestCampaignSettings(unittest.TestCase):
             with self.subTest(refusal=refusal), self.assertRaisesRegex(SettingsError, refusal):
                 settings.change("monitor", refusal, update)
         # Within the envelope the monitor raises hosts, spending, and an authorized region's vCPUs, and adds one;
-        # it may lower any limit, and only Dain changes the envelope itself.
+        # it may lower any limit, and only the operator changes the envelope itself.
         settings.change("monitor", "raise", lambda current: (
             current.update(max_hosts=200, max_hosts_per_platform=200, max_usd=100, max_machine_hours=1000),
             current["regions"].update({"us-east-2": east}), current["regions"]["us-west-2"].update(max_vcpus=900)))

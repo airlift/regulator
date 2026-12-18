@@ -6,8 +6,8 @@
       "Effect": "Allow",
       "Action": "s3:GetObject",
       "Resource": [
-        "arn:aws:s3:::regulator-benchmark-938463256137-*/campaigns/*/input/*",
-        "arn:aws:s3:::regulator-benchmark-938463256137-*/shared/*"
+        "arn:aws:s3:::regulator-benchmark-<account-id>-*/campaigns/*/input/*",
+        "arn:aws:s3:::regulator-benchmark-<account-id>-*/shared/*"
       ]
     },
     {
@@ -15,15 +15,15 @@
       "Effect": "Allow",
       "Action": "s3:PutObject",
       "Resource": [
-        "arn:aws:s3:::regulator-benchmark-938463256137-*/campaigns/*/results/*",
-        "arn:aws:s3:::regulator-benchmark-938463256137-*/campaigns/*/input/leases/*"
+        "arn:aws:s3:::regulator-benchmark-<account-id>-*/campaigns/*/results/*",
+        "arn:aws:s3:::regulator-benchmark-<account-id>-*/campaigns/*/input/leases/*"
       ]
     },
     {
       "Sid": "ListLeases",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
-      "Resource": "arn:aws:s3:::regulator-benchmark-938463256137-*",
+      "Resource": "arn:aws:s3:::regulator-benchmark-<account-id>-*",
       "Condition": {"StringLike": {"s3:prefix": "campaigns/*/input/leases/*"}}
     }
   ]

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# A campaign control host's EC2 user data. The Mac-side launch and control-host replace send this script with the
-# host's settings exported after its first line, as control_host.py's user_data names them. It installs Dain's ssh
-# key, has sshd listen on 443, mounts the campaign volume, unpacks the launch inputs onto it the first time, checks
-# out the candidate commits, starts the campaign's controller, and then starts Grafana with credentials it keeps in
-# SSM. Nothing here stops the host: it outlives the campaign until teardown. cloud-init runs it once per instance, so
-# a reboot runs none of it again. A first boot may be interrupted. The next host that control-host replace starts on
-# the volume then repairs what that boot left there.
+# A campaign control host's EC2 user data. The workstation launch and control-host replace send this script with the
+# host's settings exported after its first line, as control_host.py's user_data names them. It installs the operator's
+# ssh key, has sshd listen on 443, mounts the campaign volume, unpacks the launch inputs onto it the first time,
+# checks out the candidate commits, starts the campaign's controller, and then starts Grafana with credentials it
+# keeps in SSM. Nothing here stops the host: it outlives the campaign until teardown. cloud-init runs it once per
+# instance, so a reboot runs none of it again. A first boot may be interrupted. The next host that control-host
+# replace starts on the volume then repairs what that boot left there.
 set -Eeuo pipefail
 exec > >(tee -a /var/log/regulator-control-host.log) 2>&1
 
@@ -15,7 +15,7 @@ CHECKOUT=${INPUTS}/checkout
 VENV=/opt/regulator/venv
 PARAMETERS=/regulator-benchmark/campaigns/${CAMPAIGN}
 
-# Every clock time the host prints, the controller's events and status over ssh alike, is Dain's local time.
+# Every clock time the host prints, the controller's events and status over ssh alike, uses Pacific time.
 timedatectl set-timezone America/Los_Angeles
 
 install -d -m 700 -o ec2-user -g ec2-user /home/ec2-user/.ssh
@@ -30,8 +30,8 @@ if [[ $(getenforce 2> /dev/null) == Enforcing ]]; then
     semanage port -a -t ssh_port_t -p tcp 443 2> /dev/null || semanage port -m -t ssh_port_t -p tcp 443
 fi
 systemctl restart sshd
-# The Mac trusts the host's ssh keys only once its console lists their fingerprints, which cloud-init does only after
-# this script ends, so the script lists them first; its output reaches the console.
+# The workstation trusts the host's ssh keys only once its console lists their fingerprints, which cloud-init does
+# only after this script ends, so the script lists them first; its output reaches the console.
 printf '%s\n' '-----BEGIN SSH HOST KEY FINGERPRINTS-----'
 for key in /etc/ssh/ssh_host_*_key.pub; do
     ssh-keygen -l -f "${key}"

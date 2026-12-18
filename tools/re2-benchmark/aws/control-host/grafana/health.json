@@ -507,7 +507,7 @@
     {
       "type": "stat",
       "title": "Phases paused",
-      "description": "Phases paused, by the controller for a fault or by Dain.",
+      "description": "Phases paused, by the controller for a fault or by the operator.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

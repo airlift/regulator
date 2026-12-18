@@ -61,7 +61,7 @@ report never reached the coordinator, so nothing acted until morning.
 - **Leak**: an instance or Spot request that outlives its cleanup. **Leftover**:
   an S3 object that outlives its session; it costs nothing and is retried.
 - **Monitor**: the agent thread that reads Grafana on a schedule and acts
-  within the runbook. **Actor**: who made a settings change: Dain, the
+  within the runbook. **Actor**: who made a settings change: the operator, the
   monitor, or the controller.
 
 ## Lifecycle
@@ -73,7 +73,7 @@ never created or deleted per host or per campaign (principle 3; today each
 host creates four IAM resources and deletes three):
 
 - the **worker role** and its instance profile, which every worker instance
-  runs under. Its policy allows, in every `regulator-benchmark-938463256137-*`
+  runs under. Its policy allows, in every `regulator-benchmark-<account-id>-*`
   bucket, reads under `campaigns/*/input/*` and `shared/*`, writes under
   `campaigns/*/results/*`, and writes and listing under
   `campaigns/*/input/leases/*` for the self-stop claim. A host of one campaign could write another session's
@@ -86,8 +86,8 @@ host creates four IAM resources and deletes three):
   but never delete them; read the network parameter and keep the campaign's
   Grafana credentials; Session Manager (`AmazonSSMManagedInstanceCore`); pass
   the worker role. It has no load balancer permission: a policy scoped to the
-  target group would name it in this public repository, so the Mac-side
-  commands, under Dain's credentials, register each control host there.
+  target group would name it in this public repository, so the local
+  commands, under the operator's credentials, register each control host there.
 - an internal **Network Load Balancer** in the router's subnets, since the
   router forwards only tcp 443: a TLS listener on 443 with the account's
   wildcard certificate forwards to a target group on tcp 3000, Grafana, and
@@ -96,7 +96,7 @@ host creates four IAM resources and deletes three):
   tcp 443, ssh, from the VPC's CIDR and tcp 3000 from the load balancer's
   own security group, shared by every campaign's control host.
 - the private **archive bucket**,
-  `regulator-benchmark-archive-938463256137-us-west-2`, which keeps each
+  `regulator-benchmark-archive-<account-id>-us-west-2`, which keeps each
   finished campaign's raw root for good. Its only lifecycle rule aborts
   incomplete multipart uploads, and finish refuses an enabled rule that would
   expire an archive or move it out of Glacier Instant Retrieval.
@@ -116,11 +116,10 @@ a one-day expiry would delete archives that a later phase skips uploading
 because it finds them in place. Old campaign roots stay readable, because
 their ledgers record keys rather than derive them.
 
-The control host is reached through the company's existing Tailscale subnet
-router, which carries the dev VPC's private subnets onto the tailnet but
-forwards only tcp 443: Grafana through the internal load balancer at
-`https://<record>`, and ssh on port 443 at the host's private address. Nothing
-for Tailscale is installed on the host, and no Tailscale key or tag is needed.
+The control host is reached through a VPN subnet router into the VPC.
+It forwards only tcp 443 for Grafana through the internal load balancer at
+`https://<record>` and ssh at the host's private address. The host runs no
+VPN software and needs no VPN key or tag.
 ssh trusts a host's keys only once its console lists their fingerprints:
 `control-host known-host`, which `finish` and the monitor's `host` both use,
 records only those keys for the host's address. The VPC, the subnets the router
@@ -134,7 +133,7 @@ buckets.
 
 ### Launch a campaign
 
-From the Mac, `run-campaign.py campaign <id> --execute --ssh-public-key PATH ...`:
+From the workstation, `run-campaign.py campaign <id> --execute --ssh-public-key PATH ...`:
 
 1. Validates options, plans, quotas and placement as today, with the SDK.
 2. Creates the campaign volume (gp3, 200 GB; past full campaign roots are
@@ -143,7 +142,7 @@ From the Mac, `run-campaign.py campaign <id> --execute --ssh-public-key PATH ...
    one of the router-carried private subnets, with no public address; its
    outbound traffic goes through the VPC's NAT gateway. Its security group,
    from the account setup, admits only ssh on tcp 443 from the VPC's CIDR,
-   where tailnet traffic arrives from the router, and Grafana on tcp 3000
+   where VPN traffic arrives from the router, and Grafana on tcp 3000
    from the load balancer; nothing is open to the internet. The launch inputs (the controller's command, the candidate
    commits, the settings and the language plans) travel through the Oregon
    bucket onto the volume. Session Manager
@@ -404,7 +403,7 @@ budget's reservation is released at verified cleanup as today.
 | Leak, account mismatch | campaign | spending stop; alert naming the resource; running leases finish only within their hosts' reservations |
 | Budget ceiling | campaign | spending stop for launches; alert |
 | Controller crash | process | systemd restarts it (`Restart=on-failure`, 30 s, five in 10 minutes then stop); recovery adopts live instances by tag from the ledgers; alert |
-| Control host lost | host | `control-host replace` from the Mac launches a new host onto the volume; hosts keep running on their slack meanwhile |
+| Control host lost | host | `control-host replace` from the workstation launches a new host onto the volume; hosts keep running on their slack meanwhile |
 | Controller and control host gone for good | run | workers tear themselves down (above); the next controller or the lifecycle rule sweeps S3 |
 
 The fleet halt, `halt_and_clean_up`, the `halts` in `fleet-state.json`, and
@@ -427,8 +426,8 @@ Live, in `campaign-settings.json` at the campaign root, changed only by the
   "max_hosts": 200, "max_hosts_per_platform": 100,
   "max_usd": 200, "max_machine_hours": 1600,
   "regions": {
-    "us-west-2": {"bucket": "regulator-benchmark-938463256137-us-west-2", "max_vcpus": 640, "on_demand_max_vcpus": 240},
-    "us-east-2": {"bucket": "regulator-benchmark-938463256137-us-east-2", "max_vcpus": 200}
+    "us-west-2": {"bucket": "regulator-benchmark-<account-id>-us-west-2", "max_vcpus": 640, "on_demand_max_vcpus": 240},
+    "us-east-2": {"bucket": "regulator-benchmark-<account-id>-us-east-2", "max_vcpus": 200}
   },
   "platform_regions": {"r8i": ["us-west-2", "us-east-2"], "r9g": ["us-east-2", "us-west-2"]},
   "purchase": {"r8i": "spot", "r9g": "spot"},
@@ -441,10 +440,10 @@ Live, in `campaign-settings.json` at the campaign root, changed only by the
 
 `FleetBudget` stays as the durable reservation ledger; its limits read the
 settings and its frozen-policy check goes. Each settings change is an event
-naming its actor: Dain, the monitor, or the controller (which changes only
+naming its actor: the operator, the monitor, or the controller (which changes only
 phase states, the boot window and the spending stop). `control` takes
 `--actor dain|monitor`; without it the command refuses, so no change is
-anonymous. Only Dain sets `authorized` and `hourly_rates`: the settings refuse
+anonymous. Only the operator sets `authorized` and `hourly_rates`: the settings refuse
 a change to either by any other actor. The monitor runs only the commands the
 authority table grants it: `set-limit`, `add-region` and `resume`. The
 settings take a `resume` from the monitor only for a phase the controller
@@ -471,7 +470,7 @@ in a new root.
 ### Commands
 
 `run-campaign.py control <root> --campaign <campaign> <command>` runs on the
-control host; from the Mac it is the same command over ssh on port 443
+control host; from the workstation it is the same command over ssh on port 443
 through the subnet router. `--campaign <campaign>` is required, and refused
 unless the root's controller recorded that campaign in
 `campaign-options.json` as it started, so a command meant for one campaign
@@ -491,7 +490,7 @@ The new version takes effect only once its event is logged.
 - `set-share <phase> N|auto` (how hosts move between phases)
 - `set-purchase <platform> spot|spot-then-on-demand|on-demand`
 - `clear-spending-stop`, `stop`, `reopen` (an ended campaign)
-- From the Mac: `control-host replace`, `finish`, `fetch`, `teardown` (below).
+- From the workstation: `control-host replace`, `finish`, `fetch`, `teardown` (below).
 
 A raised or new region vCPU limit is checked against the region's Standard
 quota after its reserve, the check each phase's setup makes, and refused when
@@ -543,20 +542,20 @@ drops data. systemd restarts the container.
 
 ### The monitor
 
-A monitor thread per run on Dain's Mac, driven by a T3 scheduled task every
+A monitor thread per run on the operator's workstation, driven by a scheduled task every
 15 minutes bound to that thread, so it fires whether or not any notification
 arrives. Each check queries Grafana's HTTP API through the subnet router with a
 service-account token read once over ssh, runs the runbook's queries, posts
 a short update at milestones, and sends a push notification for anything it
 cannot fix. It changes nothing on the control host except through `control
 --actor monitor`. If the scheduled task stops firing nobody notices until
-Dain looks; that is accepted because the controller enforces the ceilings and
+the operator looks; that is accepted because the controller enforces the ceilings and
 the spending stop.
 
 | The monitor may, unattended | The monitor must ask |
 |---|---|
 | `control-host replace` once, when the controller or host is dead and systemd has given up after crashes, or never got its unit | Clear a spending stop; a second replacement; a controller that refused to start (status 3) |
-| Resume a phase the controller paused for a cause since cleared, once per cause | Resume a phase paused twice for one cause, or one Dain paused or drained |
+| Resume a phase the controller paused for a cause since cleared, once per cause | Resume a phase paused twice for one cause, or one the operator paused or drained |
 | Raise `max_hosts`, `max_hosts_per_platform`, a region's vCPUs or `max_usd` within `authorized` while refusals or a late finish stand | Anything outside `authorized`; the monitor never edits `authorized` |
 | `add-region` from `authorized.regions` when refusals name capacity | Stop the campaign |
 | Report, naming a failed language primary's partial exports and their missing groups | Result anomalies: unresolved units, semantic rejections; anything the runbook does not name |
@@ -567,10 +566,10 @@ The runbook is an agent instruction file written with `writing-for-agents`.
 
 The control host outlives the campaign. After every chain completes, after a
 campaign stop, and after a failure, the controller writes its marker and the
-host keeps serving Grafana so Dain can see what happened; idle it costs a few
+host keeps serving Grafana so the operator can see what happened; idle it costs a few
 dollars a day. A controller refuses to start on a root with the marker, so a
 reboot or a replaced host never runs an ended campaign again, and `control`
-refuses every command on it but Dain's `control ... reopen`, which records
+refuses every command on it but the operator's `control ... reopen`, which records
 its event and then clears the marker under the settings lock, so the root
 stays as the manifest lists it. A controller's refusal, of an
 ended root or any other a restart would repeat, exits 3, which systemd does
@@ -578,12 +577,12 @@ not restart.
 
 Raw benchmark output is rarely read, and a root runs to tens of gigabytes
 (r20's was 70 GB in 830k files), so it lives in S3 and only the summaries come
-to the Mac. `run-campaign.py finish <campaign>` from the Mac first has the
+to the workstation. `run-campaign.py finish <campaign>` from the workstation first has the
 control host archive its root, over ssh on port 443: the host's
 `run-campaign.py archive-root <campaign>`, which only finish runs, checks the
 root against its manifest before writing a new archive, refusing one that
 differs, and streams `tar` through `zstd` into the private archive bucket
-`regulator-benchmark-archive-938463256137-us-west-2` in Glacier Instant
+`regulator-benchmark-archive-<account-id>-us-west-2` in Glacier Instant
 Retrieval, so the bulk never leaves the region. The bucket is not a campaign
 bucket, so no campaign bucket's expiry reaches it. The archive's key,
 `campaigns/<campaign>/root-<manifest SHA-256>.tar.zst`, is written once and
@@ -594,7 +593,7 @@ SHA-256 and size. A finish run again reuses the archive, and a reopened
 campaign that ends again writes a new manifest and so a new archive. Finish
 refuses an archive bucket with an enabled lifecycle rule that would expire
 this archive or move it out of Glacier Instant Retrieval, confirms the
-archive's metadata and storage class from the Mac, and then pulls with rsync
+archive's metadata and storage class from the workstation, and then pulls with rsync
 every file but the raw trees: the JDKs, each candidate's archive, and each
 phase's units, unit results, jobs and language plan bundles. It checks every
 pulled file and every summary the manifest lists against the manifest, and
@@ -620,8 +619,8 @@ deregisters them from the load balancer and waits until the load balancer has
 drained and forgotten them, snapshots the volume, and deletes the volume and
 the Grafana parameters; the record and the load balancer stay. The hosts go
 first so the snapshot holds the root as the controller last wrote it. Only
-Dain runs it, and it refuses without `--confirm`. The snapshot is the last copy
-on EBS until Dain deletes it; the archive, if finish ran, is the other copy,
+the operator runs it, and it refuses without `--confirm`. The snapshot is the last copy
+on EBS until the operator deletes it; the archive, if finish ran, is the other copy,
 which teardown leaves alone. Each step finds what an earlier teardown did by the
 campaign's tags, so a teardown that failed partway finishes when run again,
 with no second snapshot. Once the volume carries the tag, `control-host
@@ -630,7 +629,7 @@ again once the volume is attached, and terminates its host before its
 controller starts. A host that attaches as the snapshot is taken may still
 write its boot files, such as the checkout, which the next host writes again.
 Only a replace that stalls for minutes between the attach and that look, as
-on a Mac that sleeps, lets its controller start and write after the snapshot.
+on a workstation that sleeps, lets its controller start and write after the snapshot.
 Never run teardown and replace at the same time. The tag lives in AWS, so the
 two commands need not run on the same machine.
 
@@ -666,13 +665,13 @@ old loop fails the burst on it. Scenarios:
 across us-west-2 and us-east-2 from a real control host, with the monitor
 thread running its schedule against it: it performs the `add-region` itself,
 sees a deliberate controller kill and its systemd restart, and its updates
-reach Dain's thread. Budget: $25 including the control host.
+reach the operator's thread. Budget: $25 including the control host.
 
 ## Dependencies
 
 boto3 and the OpenTelemetry SDK, pinned in
 `tools/re2-benchmark/requirements.txt`, are the tooling's first Python
-dependencies. The Mac needs boto3 for the launch, replace, finish, fetch and
+dependencies. The workstation needs boto3 for the launch, replace, finish, fetch and
 teardown commands; the tests stub the client interface, so
 `validate-tooling.py` still needs no credentials but does need the packages
 installed. CI installs them. urllib3 is pinned with boto3: the read watchdog
@@ -712,7 +711,7 @@ about 9 to 11 build days. The 2.0 run waits for all three.
 
 ## Decisions
 
-Settled with Dain on 2026-10-30:
+Decisions from 2026-10-30
 
 1. One controller process per campaign, on an AWS control host under systemd.
 2. Monitor authority as in the table; the monitor never edits `authorized`.
@@ -724,12 +723,12 @@ Settled with Dain on 2026-10-30:
    account with the `dev` profile, giving up per-host prefix isolation.
 8. No local health files; `status` over ssh on the ledgers is the fallback.
 9. Accepted group objects are deleted from S3 once retained.
-10. Control host: m7i.large in us-west-2 in a private subnet the company's
-    Tailscale subnet router carries, reached on its one forwarded port, 443:
-    Grafana through an internal load balancer the private DNS record aliases,
-    and ssh at the host's private address, with no Tailscale or key on the
-    host; network identifiers only in the SSM
-    parameter `/regulator-benchmark/control-host-network`; 200 GB gp3 volume,
+10. The m7i.large control host runs in a private subnet in us-west-2.
+    A VPN subnet router forwards port 443 for Grafana through an internal
+    load balancer and for ssh at the host's private address. The private
+    DNS record aliases the load balancer. The host needs no VPN software
+    or VPN key. Network identifiers live only in the SSM parameter
+    `/regulator-benchmark/control-host-network`. Use a 200 GB gp3 volume,
     public repository clone at the candidate commit, files under
     `tools/re2-benchmark/aws/control-host/`.
 11. All three stages before the 2.0 run, in one pull request.
@@ -742,4 +741,4 @@ Settled with Dain on 2026-10-30:
     as above and leaves S3 objects only.
 15. The control host outlives the campaign; `finish` archives the raw root to
     S3 and pulls the summaries, `fetch` restores the raw root, and
-    `teardown`, run only by Dain, removes the host and volume.
+    `teardown`, run only by the operator, removes the host and volume.

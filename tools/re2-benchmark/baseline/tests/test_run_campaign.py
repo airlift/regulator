@@ -694,7 +694,7 @@ class TestRunCampaign(unittest.TestCase):
                         [str(campaign_root), "--campaign", "tournament", "--actor", "dain", *command]), FakeCloud())
 
             # The ended campaign never starts again, as on a reboot or a replaced host, and takes no change but
-            # reopen, so its root still matches its manifest, until Dain reopens it.
+            # reopen, so its root still matches its manifest, until the operator reopens it.
             with patch.object(RUN_CAMPAIGN, "process_start", return_value="Sat Oct 31 09:00:00 2026"), \
                     self.assertRaisesRegex(SystemExit, "campaign tournament has ended"):
                 run()
@@ -704,7 +704,8 @@ class TestRunCampaign(unittest.TestCase):
             self.assertEqual([], RUN_CAMPAIGN.control_host.manifest_problems(campaign_root))
 
             def reopen():
-                # Dain's reopen is recorded whether or not it clears a stop, and a second finds the campaign running.
+                # The operator's reopen is recorded whether or not it clears a stop, and a second finds the campaign
+                # running.
                 control("reopen")
                 with (campaign_root / EVENTS).open(newline="") as events_file:
                     last = list(csv.DictReader(events_file, delimiter="\t"))[-1]
@@ -713,8 +714,8 @@ class TestRunCampaign(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "campaign tournament has not ended"):
                     control("reopen")
 
-            # Reopened and stopped by Dain, the campaign ends again at once, starting nothing, and his next reopen
-            # clears that stop.
+            # Reopened and stopped by the operator, the campaign ends again at once, starting nothing, and the next
+            # reopen clears that stop.
             reopen()
             control("stop", "--reason", "not yet")
             run()
@@ -753,7 +754,7 @@ class TestRunCampaign(unittest.TestCase):
                 control("set-limit", "max-hosts", "8")
             self.assertEqual([], RUN_CAMPAIGN.control_host.manifest_problems(campaign_root))
             # A reopen interrupted once its event is recorded, before the manifest is gone, leaves the campaign
-            # ended, so Dain runs it again.
+            # ended, so the operator runs it again.
             unlink = Path.unlink
 
             def unlink_interrupted(path, *arguments):
@@ -833,7 +834,7 @@ class TestRunCampaign(unittest.TestCase):
                     self.assertEqual(value, current["a/primary"] if field == "phases" else
                                      {key: current[key] for key in value} if field in ("regions", "purchase") else
                                      current)
-            # The monitor resumes a phase the controller paused for a fault, but a pause or a drain Dain made is his.
+            # The monitor can resume a controller pause, but only the operator can undo their own pause or drain.
             paused = {"state": "paused", "reason": "bad marker", "by": "controller"}
             settings.change("controller", "a/primary paused: bad marker",
                             lambda current: current["phases"]["a/primary"].update(paused))
@@ -1072,8 +1073,8 @@ class TestRunCampaign(unittest.TestCase):
             RUN_CAMPAIGN.control_host.write_manifest(campaign_root)
             ended = RUN_CAMPAIGN.campaign_status(campaign_root, now, timezone.utc)
             self.assertIn("stopped by dain: smoke over", ended)
-            # Its root, pulled to the Mac, reports the same spend and medians there, as does one whose fleet names
-            # each phase by its root on the control host, as earlier controllers wrote it.
+            # Its root, pulled to the workstation, reports the same spend and medians there, as does one whose fleet
+            # names each phase by its root on the control host, as earlier controllers wrote it.
             pulled = Path(temporary_directory) / "pulled"
             shutil.copytree(campaign_root, pulled)
             self.assertEqual(ended[1:], RUN_CAMPAIGN.campaign_status(pulled, now, timezone.utc)[1:])
@@ -1319,7 +1320,9 @@ class TestRunCampaign(unittest.TestCase):
                 self.assertEqual((0, "shutdown -h now at 1800000060\n"), (result.returncode, result.stdout))
 
     def test_worker_profile_reaches_every_object_its_user_data_names_and_no_other(self):
-        policy = json.loads((SCRIPT.parents[1] / "aws" / "worker-policy.json").read_text())
+        account_id = "123456789012"
+        template = (SCRIPT.parents[1] / "aws" / "worker-policy.json").read_text()
+        policy = json.loads(template.replace("<account-id>", account_id))
 
         def allowed(action, bucket, key=None, prefix=None):
             resource = f"arn:aws:s3:::{bucket}" + (f"/{key}" if key is not None else "")
@@ -1333,7 +1336,7 @@ class TestRunCampaign(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             _, settings, _ = self.worker_user_data(Path(temporary), language=True)
-        bucket = "regulator-benchmark-938463256137-us-west-2"
+        bucket = f"regulator-benchmark-{account_id}-us-west-2"
         reads = [line.split()[2] for line in settings["HOST_ARCHIVES"].splitlines()] + [
             settings["CANDIDATE_URI"], settings["LANGUAGE_CANDIDATE_PROVENANCE_URI"]]
         leases, results = settings["UNIT_WORKER_LEASE_PREFIX"], settings["UNIT_WORKER_RESULT_PREFIX"]
@@ -1828,8 +1831,8 @@ class TestRunCampaign(unittest.TestCase):
                     (["tournament", "--candidate", "a"], "--candidate takes one NAME=COMMITISH"),
                     (["tournament", "--candidate", "a/b=HEAD"], "--candidate takes one NAME=COMMITISH"),
                     (["tour/nament", "--candidate", "a=HEAD"], "candidate a's campaign ID must be"),
-                    # Executing a campaign from the Mac launches its control host, reached by the key given, and the
-                    # host's unit runs the controller itself.
+                    # Executing a campaign from the workstation launches its control host, reached by the key given,
+                    # and the host's unit runs the controller itself.
                     (["tournament", "--candidate", "a=HEAD", "--execute"], "requires --ssh-public-key PATH"),
                     (["tournament", "--candidate", "a=HEAD", "--controller"], "it requires --execute"),
                     # The driver plans its language phases' units, so it refuses plans they would refuse.
@@ -1895,7 +1898,7 @@ class TestRunCampaign(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, f"as {re.escape(str(path))} shows"):
                         RUN_CAMPAIGN.run_campaign(arguments, SCRIPT.parents[3])
                     self.assertFalse((Path(old) / "old" / RUN_CAMPAIGN.CONTROLLER_LOCK).exists())
-            # Executed from the Mac, once the account passes the controller's checks, the campaign launches its
+            # Executed from the workstation, once the account passes the controller's checks, the campaign launches its
             # control host with the command the host's unit runs: each candidate at its commit, and the settings and
             # plan as the launch inputs hold them on the host's volume.
             key = root / "control.pub"
@@ -3945,7 +3948,7 @@ class TestUnitWorkers(unittest.TestCase):
                 fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: "notice"}})
                 self.run_phase(Path(temporary), fleet, "smoke", ["trino-like"], 4, 2)
                 self.assertEqual(workers, sum(host.platform == "r8i" for host in fleet.hosts))
-        # Dain raises the limits to ten hosts a platform as the first wave launches, two hosts a platform, one
+        # The operator raises the limits to ten hosts a platform as the first wave launches, two hosts a platform, one
         # leasing its pool's 15-minute unit and a 36-second one and the other two short ones. The first r8i host is
         # reclaimed as it boots, and its replacement takes the long unit back, which frees its partner for all but two
         # of the short units, so the loop after the raise launches two r8i workers: the replacement, and a single
@@ -4215,8 +4218,9 @@ class TestUnitWorkers(unittest.TestCase):
         units = synthetic_units(900, steer=16)
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
             # Four hosts measure 15-minute units. Two and a half minutes in, with every host running its first
-            # lease and holding its next, Dain pauses the phase, and resumes it once its hosts have stopped. Once
-            # the four hosts launched then all run, he drains it, and 20 minutes later stops the campaign.
+            # lease and holding its next, the operator pauses the phase, and resumes it once its hosts have stopped.
+            # When all four replacement hosts run, the operator drains the phase and stops the campaign 20 minutes
+            # later.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, setup_seconds=lambda host: 67)
             marks = {}
@@ -4272,8 +4276,8 @@ class TestUnitWorkers(unittest.TestCase):
         units = synthetic_units(900, watch=8)
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             # Oregon's vCPUs hold two of the four hosts the limits allow, so the fleet's quota refuses the next
-            # launch. Two minutes into that refusal, Dain lowers the fleet to the two hosts it has: no pool then has
-            # room to launch, so none is refused.
+            # launch. Two minutes into that refusal, the operator lowers the fleet to the two hosts it has: no pool
+            # then has room to launch, so none is refused.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, setup_seconds=lambda host: 67)
             reader = InMemoryMetricReader()
@@ -4303,7 +4307,7 @@ class TestUnitWorkers(unittest.TestCase):
                 # A launch refusal keeps aging while the boot window is full, an On-Demand one while its retry waits.
                 # Ohio's vCPUs in the market r9g buys hold one r9g host, so the fleet's quota refuses the pool's next
                 # launch, while Oregon's r8i hosts fill the boot window. Host 6, of r8i's second wave, reports a marker
-                # naming another campaign, so the phase pauses for the fault, and Dain stops the campaign.
+                # naming another campaign, so the phase pauses for the fault, and the operator stops the campaign.
                 root = Path(temporary)
                 fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, setup_seconds=lambda host: 67,
                                       scripts={6: {1: "foreign-marker"}})
@@ -4343,8 +4347,8 @@ class TestUnitWorkers(unittest.TestCase):
         units = synthetic_units(900, watch=8)
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             # Two hosts of each platform measure eight 15-minute units, each in its estimate. Two and a half minutes in, with every host
-            # running its first lease and holding its next, Dain pauses the phase, and resumes it once it holds no
-            # host.
+            # running its first lease and holding its next, the operator pauses the phase, and resumes it once it
+            # holds no host.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, setup_seconds=lambda host: 67)
             reader, spans, logs = InMemoryMetricReader(), InMemorySpanExporter(), InMemoryLogRecordExporter()
@@ -4414,7 +4418,7 @@ class TestUnitWorkers(unittest.TestCase):
                                   attempt.attributes["estimated_seconds"], attempt.attributes["measured_seconds"]))
                 self.assertEqual([attempt.start_time, *(span.end_time for span in steps)],
                                  [*(span.start_time for span in steps), attempt.end_time])
-            # The events are logged with the local time in each line, Dain's changes in his name.
+            # The events are logged with the local time in each line, each change under its actor.
             records = [record.log_record for record in logs.get_finished_logs()]
             for record in records:
                 self.assertRegex(record.body, r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} \S+ ")
@@ -4429,9 +4433,10 @@ class TestUnitWorkers(unittest.TestCase):
         units = synthetic_units(900, short=2, long=6)
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             # The smoke and primary phases share four hosts, all Oregon's vCPUs allow, measuring 15-minute units.
-            # Once the hosts run, Dain adds Frankfurt, and two loops later raises the limits to eight hosts. Once the
-            # smoke phase completes and the primary runs eight hosts, he pauses it, and once a host of each platform
-            # has finished its leases while others still run theirs, pins it to six hosts and resumes it.
+            # Once the hosts run, the operator adds Frankfurt, and two loops later raises the limits to eight hosts.
+            # Once the smoke phase completes and the primary runs eight hosts, the operator pauses it. When one host
+            # on each platform has finished its leases while others still run theirs, the operator pins the primary to
+            # six hosts and resumes it.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", units=units, timed=True, setup_seconds=lambda host: 67)
             self.campaign_settings(root, 4, 2)
@@ -4535,9 +4540,9 @@ class TestUnitWorkers(unittest.TestCase):
     def test_lowered_host_limit_sheds_hosts_behind_their_leases(self):
         units = synthetic_units(900, long=6)
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
-            # Four hosts run the primary's 15-minute units, and once all four run, Dain lowers the fleet's limit to
-            # two hosts. The next loop stop-leases one host of each platform behind the leases it holds, and every
-            # lease is still accepted.
+            # Four hosts run the primary's 15-minute units, and once all four run, the operator lowers the fleet's
+            # limit to two hosts. The next loop stop-leases one host of each platform behind the leases it holds, and
+            # every lease is still accepted.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", units=units, timed=True)
             marks = {}
@@ -5268,7 +5273,7 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_resource_the_fleet_cannot_account_for_stops_spending_and_pauses_nothing(self):
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
-            # The first look at the fleet finds a Spot request with no instance type. Once the stop stands, Dain
+            # The first look at the fleet finds a Spot request with no instance type. Once the stop stands, the operator
             # clears it.
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts")
@@ -5404,10 +5409,10 @@ class TestUnitWorkers(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as log:
                 # In the loop that admits the smoke's two workers, one of two faults strikes. Either the disk is full
                 # from the second worker's starting record on, so its reservation cannot be released either, or the
-                # controller cannot read their user data. The smoke pauses for every error the loop met, and Dain
-                # stops the campaign. A worker admitted before an admission error still launches with its leases. One
-                # whose launch was never asked for has ended, so the stop waits for no boot allowance, and no
-                # admission's reservation outlives the stop.
+                # controller cannot read their user data. The smoke pauses for every error the loop met, and the
+                # operator stops the campaign. A worker admitted before an admission error still launches with its
+                # leases. One whose launch was never asked for has ended, so the stop waits for no boot allowance, and
+                # no admission's reservation outlives the stop.
                 root = Path(temporary)
                 fleet = FakeUnitFleet(root / "hosts")
                 write = RUN_CAMPAIGN.write_attempt
@@ -5552,9 +5557,9 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_pause_spends_none_of_the_phase_deadline(self):
         # The primary's controller stops and is down for half an hour, three times the phase's ten-minute deadline.
-        # Paused before the stop, or by Dain as the controller went down, and resumed ten minutes after the restart,
-        # it still launches for its queued work, as it does paused as the controller went down and resumed just
-        # before the restart. Resumed as the controller went down, the outage spends its deadline.
+        # Paused before the stop, or by the operator as the controller went down, and resumed ten minutes after the
+        # restart, it still launches for its queued work, as it does paused as the controller went down and resumed
+        # just before the restart. Resumed as the controller went down, the outage spends its deadline.
         for paused, at_stop, at_restart, expected_failed in (("before the stop", (), (), []),
                                                              ("in the outage", ("pause",), (), []),
                                                              ("in the outage", ("pause",), ("resume",), []),
@@ -5591,10 +5596,10 @@ class TestUnitWorkers(unittest.TestCase):
                 self.assertEqual(expected_failed, [phase.key for phase in failed])
 
     def test_a_phase_running_for_days_checks_its_regions_daily(self):
-        # Dain pauses the primary at its first poll and resumes it a day later. Each check of a phase's regions puts
-        # its archives again once they are five days old, so a phase that runs for a week cannot outlive them. The
-        # day's check fails, as when Ohio's quota no longer holds its limit, and so does Ohio's upload, yet Oregon's
-        # archives still go up.
+        # The operator pauses the primary at its first poll and resumes it a day later. Each check of a phase's
+        # regions puts its archives again once they are five days old, so a phase that runs for a week cannot outlive
+        # them. The day's check fails, as when Ohio's quota no longer holds its limit, and so does Ohio's upload, yet
+        # Oregon's archives still go up.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts")
@@ -5742,8 +5747,9 @@ class TestUnitWorkers(unittest.TestCase):
     def test_completion_marker_unlike_its_lease_pauses_only_its_phase(self):
         # A marker that names another campaign, or lacks a field the controller reads, is not evidence of this lease,
         # so the controller pauses the smoke phase rather than judge the unit, while the primary phase finishes. Once
-        # the primary is complete and the paused phase's hosts' cleanup is proven, Dain resumes it, and it pauses
-        # again as its dispatch restarts from its ledgers, since the marker still stands, so he stops the campaign.
+        # the primary is complete and the paused phase's hosts' cleanup is proven, the operator resumes it, and it
+        # pauses again as its dispatch restarts from its ledgers, since the marker still stands. The operator stops
+        # the campaign.
         for script, error in (
                 ("foreign-marker", r"unit completion marker campaign-e1-[0-9TZ]+/1 group 1 does not match its "
                                    r"lease: \['campaign_id'\]"),
@@ -5782,10 +5788,10 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_resumed_phase_gathers_no_completion_its_paused_dispatch_still_gathers(self):
         # Each gather of a host 2 completion takes ten minutes, and host 1's marker names another campaign before the
-        # first is done, so the smoke pauses. Dain resumes it at once; its next dispatch gathers host 2's completion
-        # only once the paused dispatch's gathering of it has finished, since both write the same staging. The smoke
-        # pauses again as its dispatch restarts from its ledgers, since the marker still stands, so he stops the
-        # campaign.
+        # first is done, so the smoke pauses. The operator resumes it at once; its next dispatch gathers host 2's
+        # completion only once the paused dispatch's gathering of it has finished, since both write the same staging.
+        # The smoke pauses again as its dispatch restarts from its ledgers, since the marker still stands. The
+        # operator stops the campaign.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", scripts={1: {1: "foreign-marker"}},
@@ -5824,7 +5830,7 @@ class TestUnitWorkers(unittest.TestCase):
     def test_setup_that_fails_pauses_its_phase_until_it_is_resumed(self):
         # The controller stops with the smoke's hosts live, and the region's Spot quota then drops below its limit,
         # so the restarted controller's setup of the smoke refuses it. The smoke pauses with the reason, rather than
-        # failing; Dain lowers the limit and resumes it, and its setup runs again and adopts its hosts.
+        # failing; the operator lowers the limit and resumes it, and its setup runs again and adopts its hosts.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
             phases = [("smoke", "smoke", ["trino-like-specialized"], ())]
@@ -5879,7 +5885,7 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_pause_before_its_phase_starts_extends_no_deadline(self):
         # The region's Spot quota is below its limit from the start, so the smoke's setup refuses it before the phase
-        # starts. An hour later Dain lowers the limit and resumes it, and the phase starts with its ten-minute
+        # starts. An hour later the operator lowers the limit and resumes it, and the phase starts with its ten-minute
         # deadline ahead of it, no more and no less, and completes.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
@@ -5906,8 +5912,8 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_phase_seeded_paused_keeps_its_deadline_until_resumed(self):
         # The campaign's settings seed the smoke paused from input that omits since, so seeding records when the
-        # pause began. An hour later, long past its ten-minute timeout, Dain resumes it, and its pause has held its
-        # deadline, so it launches and completes.
+        # pause began. An hour later, long past its ten-minute timeout, the operator resumes it, and its pause has
+        # held its deadline, so it launches and completes.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts")
@@ -5926,10 +5932,11 @@ class TestUnitWorkers(unittest.TestCase):
             self.assert_accepted(dispatchers["smoke"])
 
     def test_pause_changed_during_its_phase_setup_moves_no_deadline(self):
-        # As the smoke's setup checks its regions, after the controller last loaded the settings, Dain pauses the
-        # smoke the settings seeded running and resumes it ten seconds later, or resumes the smoke they seeded paused,
-        # and the setup starts the phase ten seconds after each change. Neither pause runs past the start, so once the
-        # controller loads the settings again the phase's budget is its ten-minute timeout, no more and no less.
+        # As the smoke's setup checks its regions, after the controller last loaded the settings, the operator pauses
+        # the smoke the settings seeded running and resumes it ten seconds later, or resumes the smoke they seeded
+        # paused, and the setup starts the phase ten seconds after each change. Neither pause runs past the start, so
+        # once the controller loads the settings again the phase's budget is its ten-minute timeout, no more and no
+        # less.
         running = {"state": "running", "share": "auto"}
         paused = {"state": "paused", "share": "auto", "by": "dain", "reason": "wait for the AMI"}
         for case, seeded, commands in (("paused and resumed", running,
@@ -5965,7 +5972,7 @@ class TestUnitWorkers(unittest.TestCase):
     def test_phase_whose_setup_fails_holds_its_hosts_until_they_stop(self):
         # The controller stops with the smoke's hosts live, and the restarted controller's setup of the smoke fails
         # its check of AWS. Its hosts still count against the limits, so the primary launches none beside them, and
-        # once Dain stops the campaign they take their stop leases and stop, each one's cleanup proven.
+        # once the operator stops the campaign the hosts take their stop leases and stop, each one's cleanup proven.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
             fleet = self.interrupted_smoke(root, 4)
@@ -5978,7 +5985,7 @@ class TestUnitWorkers(unittest.TestCase):
                 return check(arguments, platforms)
 
             def loop():
-                # The primary has three loops to launch beside the paused smoke before Dain stops the campaign.
+                # The primary has three loops to launch beside the paused smoke before the operator stops the campaign.
                 if CampaignSettings(root).current["phases"]["smoke"]["state"] == "paused":
                     paused.append(fleet.sleeps)
                     if len(paused) == 3:
@@ -5994,9 +6001,9 @@ class TestUnitWorkers(unittest.TestCase):
 
     def test_phase_whose_recovery_fails_holds_its_hosts_until_it_is_resumed(self):
         # The controller stops with the smoke's hosts live, and the restarted controller cannot read the smoke's unit
-        # attempt ledger as it recovers its dispatch, so the smoke pauses. Dain stops the campaign, which goes on
-        # while the fleet still reserves the smoke's hosts; once the ledger reads again he resumes the smoke, whose
-        # recovery adopts its hosts, and they take their stop leases and stop.
+        # attempt ledger as it recovers its dispatch, so the smoke pauses. The operator stops the campaign, which goes
+        # on while the fleet still reserves the smoke's hosts. Once the ledger is readable, the operator resumes the
+        # smoke. Recovery adopts the hosts, which take their stop leases and stop.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
             phases = [("smoke", "smoke", ["trino-like-specialized"], ())]
@@ -6029,9 +6036,9 @@ class TestUnitWorkers(unittest.TestCase):
             self.assert_hosts_stopped(root / "smoke", fleet.hosts)
 
     def test_phase_paused_for_a_fault_reports_its_boots_and_takes_a_stop(self):
-        # Host 1's marker names another campaign, so the smoke pauses while host 2 still boots, and Dain then stops the
-        # campaign. Host 2's boot still reaches the boot window, and it takes its stop lease behind the leases it was
-        # launched with, rather than idling until it stops itself.
+        # Host 1's marker names another campaign, so the smoke pauses while host 2 still boots, and the operator then
+        # stops the campaign. Host 2's boot still reaches the boot window, and it takes its stop lease behind the
+        # leases it was launched with, rather than idling until it stops itself.
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()) as log:
             root = Path(temporary)
             fleet = FakeUnitFleet(root / "hosts", scripts={1: {1: "foreign-marker"}},
