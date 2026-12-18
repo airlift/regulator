@@ -7,16 +7,53 @@
 
 Regulator is a high-performance regular-expression engine for UTF-8
 [Slice](https://github.com/airlift/slice) data. It supports five pattern
-languages: the Rust `regex` crate, RE2, Java `Pattern`, and Trino regular
-expressions compile onto one engine, and Trino SQL `LIKE` has its own matcher.
-By default, each search runs in linear time with bounded memory, making it a
-good fit for data-processing systems that compile patterns once and apply them
-repeatedly.
+languages: compilers for the Rust `regex` crate, RE2, the regular subset of Java
+`Pattern`, and Trino regular expressions target shared matching engines, while
+Trino SQL `LIKE` has its own matcher. By default, each search runs in linear
+time with bounded memory, making it a good fit for systems that compile patterns
+once and apply them repeatedly.
 
-For many common patterns, Regulator can also generate a dedicated JVM class at
-compile time. A caller that holds the pattern as a constant calls that code
-directly, and the JIT can inline it; generated patterns typically run about
-1.5–2× faster than the default compiled form.
+## Installation
+
+Regulator is published as `io.airlift:regulator` and requires Java 25 or newer.
+Releases are tested on Java 25 and the current feature release used by Trino,
+including short-term-support releases.
+
+```xml
+<dependency>
+    <groupId>io.airlift</groupId>
+    <artifactId>regulator</artifactId>
+    <version>2.3</version>
+</dependency>
+```
+
+See the [2.3 release](https://github.com/airlift/regulator/releases/tag/2.3) and
+[API documentation](https://javadoc.io/doc/io.airlift/regulator/2.3). Runtime
+dependencies are `io.airlift:slice` and `io.airlift:classfile`; the classfile
+library is loaded only when bytecode generation is requested.
+
+## Quick start
+
+```java
+import io.airlift.regulator.Re2;
+import io.airlift.regulator.RegexpMatcher;
+import io.airlift.slice.Slice;
+
+import static io.airlift.slice.Slices.utf8Slice;
+
+Re2 pattern = Re2.compile(utf8Slice("(?<key>[a-z]+)=(?<value>[0-9]+)"));
+Slice input = utf8Slice("user=alice count=42");
+
+RegexpMatcher matcher = pattern.matcher(input);
+while (matcher.find()) {
+    Slice key = matcher.group("key");
+    Slice value = matcher.group("value");
+}
+```
+
+Compile patterns once and share them across threads; give each thread its own
+matcher. See [Getting started](docs/GETTING_STARTED.md) for a walkthrough of
+`Slice` inputs, matching operations, captures, error handling, and JVM flags.
 
 ## Performance
 
@@ -43,7 +80,7 @@ Results depend on the pattern, input, pattern reuse, CPU architecture, and nativ
 memory access. Comparisons measure corresponding public operations using each
 library's own input and output types. Input conversion is outside the timings.
 
-### Choosing a language
+### Speed across languages
 
 <!-- language-comparison:start -->
 Regulator's four regex languages compile onto the same matching engines, so the
@@ -67,147 +104,52 @@ Java and Trino today, mainly Unicode word boundaries and Trino's full case
 folding.
 <!-- language-comparison:end -->
 
-## Supported languages
+## Which language?
 
-Regulator provides separate compilers for:
+Choose the compiler that matches the language your patterns were written in; the
+same pattern text can compile in two languages and mean different things.
 
-- the Rust `regex` crate's pattern language
-- RE2 syntax
-- the regular subset of Java `Pattern`
-- Trino regular-expression syntax
-- Trino SQL `LIKE` patterns
+| Compiler | When to use it | Language reference |
+|---|---|---|
+| `RustRegexp` | Patterns written for the Rust `regex` crate (Unicode-aware by default) | [Rust regexp](docs/reference/languages/RUST_REGEXP.md) |
+| `Re2` | Patterns written for RE2 | [RE2](docs/reference/languages/RE2.md) |
+| `JavaRegexp` | Patterns written for `java.util.regex.Pattern` (regular subset) | [Java regexp](docs/reference/languages/JAVA_REGEXP.md) |
+| `TrinoRegexp` | Trino SQL regular-expression functions (`regexp_like`, `regexp_extract`, etc.) | [Trino regexp](docs/reference/languages/TRINO_REGEXP.md) |
+| `TrinoLikePattern` | Trino SQL `LIKE` patterns (`%` and `_` wildcards) | [Trino LIKE](docs/reference/languages/TRINO_LIKE.md) |
 
-## Usage
+See [Pattern languages](docs/integrations/REGEXP_LANGUAGES.md) for the language
+overview and error contract.
 
-Patterns and inputs are `Slice` values. Match positions are byte offsets within
-the input Slice, and captures are zero-copy views of it. If your data starts as
-Java strings, convert it explicitly. UTF-8 encoding and decoding can allocate
-and scan the entire value.
+## Runtime flags
 
-```java
-import io.airlift.regulator.Re2;
-import io.airlift.regulator.RegexpMatcher;
-import io.airlift.slice.Slice;
+Regulator works without special JVM flags. Two optional flags,
+`--add-modules jdk.incubator.vector` and `--enable-native-access=ALL-UNNAMED`,
+enable vectorized candidate scanning and an off-heap DFA pointer table without
+changing matching results. Enable both in production. Regulator is pure Java
+(no JNI or native code) and never exposes native pointers; see
+[Runtime flags](docs/GETTING_STARTED.md#runtime-flags) for full details and
+fallback behavior.
 
-import static io.airlift.slice.Slices.utf8Slice;
+## Generated bytecode
 
-Re2 re2 = Re2.compile(utf8Slice("(?<key>[a-z]+)=(?<value>[0-9]+)"));
-Slice input = utf8Slice("user=alice count=42");
-
-RegexpMatcher matcher = re2.matcher(input);
-while (matcher.find()) {
-    Slice key = matcher.group("key");
-    Slice value = matcher.group("value");
-}
-```
-
-Share compiled patterns across threads, but give each thread its own matcher.
-A `RegexpMatcher` keeps mutable state and reuses its matching workspace.
-
-Use the compiler matching the pattern's language:
-
-```java
-Slice patternBytes = utf8Slice("[a-z]+");
-RustRegexp rustRegexp = RustRegexp.compile(patternBytes);
-Re2 re2 = Re2.compile(patternBytes);
-JavaRegexp javaRegexp = JavaRegexp.compile(patternBytes);
-TrinoRegexp trinoRegexp = TrinoRegexp.compile(patternBytes);
-TrinoLikePattern likePattern = TrinoLikePattern.compile(patternBytes);
-```
-
-The same text can compile in two languages and mean different things.
-
-### Generated bytecode
-
-Regulator can compile an eligible pattern into its own JVM class. The option
-is off by default and never changes results:
-
-```java
-Re2 re2 = Re2.compile(
-        utf8Slice("https?://([^/]+)/"),
-        Re2.Options.defaults().setGenerateBytecode(true));
-boolean generated = re2.usesGeneratedBytecode();
-```
-
-`usesGeneratedBytecode()` reports whether the pattern got a class; a pattern
-that is not eligible compiles as usual. The speedup comes when the caller binds
-the pattern as a constant, so the JIT can inline its generated code; see
-[Binding a compiled pattern](docs/reference/REGULATOR_API.md#binding-a-compiled-pattern)
-for details.
-
-## Dependency
-
-Regulator is published as `io.airlift:regulator` and requires Java 25 or newer.
-Releases are tested on Java 25 and the current feature release used by Trino,
-including short-term-support releases.
-
-```xml
-<dependency>
-    <groupId>io.airlift</groupId>
-    <artifactId>regulator</artifactId>
-    <version>2.3</version>
-</dependency>
-```
-
-See the [2.3 release](https://github.com/airlift/regulator/releases/tag/2.3) and
-[API documentation](https://javadoc.io/doc/io.airlift/regulator/2.3).
-Regulator's runtime dependencies are Slice and the airlift classfile library.
-The classfile library is loaded only when a pattern is compiled with generated
-bytecode.
-
-## Runtime acceleration
-
-The four regex compilers share Regulator's RE2-based matching engines. SQL
-`LIKE` has its own parser, planner, and wildcard matcher. It shares specialized
-literal matchers with the regex engines where the languages behave the same way.
-
-Regulator works without special JVM flags. These optional flags enable faster
-paths without changing matching behavior:
-
-```text
---add-modules jdk.incubator.vector
---enable-native-access=ALL-UNNAMED
-```
-
-The Vector API lets Regulator scan multiple input bytes at a time when looking
-for candidate matches. It is used when the JVM's preferred byte vector holds 16
-to 64 bytes; other JVMs use the scalar or SWAR scanners. Native access lets
-eligible DFA searches keep an optional pointer table of DFA transitions in a
-small native memory allocation; the DFA's other transition tables stay on the
-Java heap.
-
-This is native memory, not native code or a JNI library. It is entirely internal;
-the API never exposes native pointers. Patterns, inputs, captures, and results
-remain Java and Slice data. Without these flags, Regulator uses scalar or SWAR
-scanners and keeps the same DFA pointer table in a Java array.
-
-Either table avoids following Java object references for DFA table rows and
-decoding compressed references, also known as compressed oops. In native memory
-an entry is the next row's address; in a Java array it is the next row's offset,
-which costs an addition per transition. The effect of native access depends on
-the pattern, input, and matching engine; LIKE-only routes do not use the DFA.
-
-Enable both flags. The
-[benchmark report](https://airlift.github.io/regulator/benchmarks/) runs every
-row with the Vector API and includes separate native-access and pure-Java
-results; its pure-Java results use the Java-array table. The
-[FAQ](docs/FAQ.md#should-i-enable-the-vector-api-or-native-access) explains the
-benefit of each flag.
+For eligible patterns, `setGenerateBytecode(true)` in a compiler's options
+generates a dedicated hidden JVM class at compile time. The option is off by
+default and never changes results. `usesGeneratedBytecode()` reports whether a
+class was generated. When a caller binds the compiled pattern as a constant so
+the JIT can inline it, generated patterns typically run about 1.5–2× faster than
+the default compiled form; see
+[Binding a compiled pattern](docs/reference/REGULATOR_API.md#binding-a-compiled-pattern).
 
 ## Documentation
 
 - [Documentation index](docs/README.md)
-- [FAQ](docs/FAQ.md)
-- [Why Regulator is fast](docs/WHY_FAST.md)
+- [Getting started](docs/GETTING_STARTED.md)
+- [Pattern languages](docs/integrations/REGEXP_LANGUAGES.md)
 - [API guide](docs/reference/REGULATOR_API.md)
 - [Memory usage](docs/reference/MEMORY_USAGE.md)
-- [Pattern languages](docs/integrations/REGEXP_LANGUAGES.md)
-- [Rust regular-expression language](docs/reference/languages/RUST_REGEXP.md)
-- [RE2 language](docs/reference/languages/RE2.md)
-- [Java regular-expression language](docs/reference/languages/JAVA_REGEXP.md)
-- [Trino regular-expression language](docs/reference/languages/TRINO_REGEXP.md)
-- [Trino SQL LIKE language](docs/reference/languages/TRINO_LIKE.md)
 - [Unsupported features](docs/reference/languages/UNSUPPORTED_FEATURES.md)
+- [FAQ](docs/FAQ.md)
+- [Why Regulator is fast](docs/WHY_FAST.md)
 
 ## Building
 
@@ -218,13 +160,11 @@ benefit of each flag.
 ## License
 
 Regulator is licensed under the [Apache License 2.0](LICENSE). It includes a
-Java port of RE2; the required RE2 copyright and BSD license notice are provided
-in [LICENSE-re2.txt](LICENSE-re2.txt). Regulator also implements the Rust
-`regex` crate's pattern language; the notice for its Rust test data, which also
-covers its port of the `aho-corasick` crate's automaton, is in
-[LICENSE-rust-regex.txt](LICENSE-rust-regex.txt). The notice for its Unicode
-data, including the Rust property names, is in
-[LICENSE-unicode.txt](LICENSE-unicode.txt). The jar carries these notices
-under `META-INF/`. Test and benchmark data taken from other projects carries
-its notices beside it in `src/test/resources`; start with
+Java port of RE2, whose copyright and BSD license notice are in
+[LICENSE-re2.txt](LICENSE-re2.txt). The notice for Rust `regex` test data, which
+also covers the port of the `aho-corasick` crate's automaton, is in
+[LICENSE-rust-regex.txt](LICENSE-rust-regex.txt). The notice for Unicode data,
+including Rust property names, is in [LICENSE-unicode.txt](LICENSE-unicode.txt).
+The jar carries these notices under `META-INF/`. Third-party test and benchmark
+data carries its notices beside it in `src/test/resources`; start with
 [THIRD-PARTY-NOTICES.md](src/test/resources/io/airlift/regulator/THIRD-PARTY-NOTICES.md).
