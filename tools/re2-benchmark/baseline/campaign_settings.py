@@ -22,8 +22,8 @@ SETTINGS = "campaign-settings.json"
 LOCK = "campaign-settings.lock"
 EVENTS = "campaign-settings-events.tsv"
 EVENT_FIELDS = ("version", "at", "actor", "change")
-# Dain and the monitor steer a campaign; the controller changes only phase states, the boot window, and the spending
-# stop.
+# The operator and the monitor steer a campaign; the controller changes only phase states, the boot window, and the
+# spending stop.
 ACTORS = ("dain", "monitor", "controller")
 REGION_PATTERN = r"[a-z]+(?:-[a-z]+)+-[0-9]+"
 PURCHASE_POLICIES = ("spot", "spot-then-on-demand", "on-demand")
@@ -124,13 +124,13 @@ def validate(settings):
 
 
 def check_actor(actor, before, after):
-    """Refuse a change its actor may not make. Only Dain changes the authorized envelope and the hourly rates, which
-    set the Spot price ceilings and what every hour is charged. The monitor raises no limit past the envelope: hosts
+    """Refuse a change its actor may not make. Only the operator changes the authorized envelope and hourly rates.
+    The rates set Spot price ceilings and hourly charges. The monitor raises no limit past the envelope: hosts
     in all and per platform up to its hosts, spending up to its dollars, and a region's vCPUs, or a new region, only
     among its regions, where admission still holds the fleet within the region's quota after its reserve. The
     envelope names no machine hours, so the monitor never raises their limit. Any actor may lower a limit. The
     monitor changes a phase's state only to resume a phase the controller paused for a fault, back to running; a
-    pause or a drain Dain made is his."""
+    pause or a drain the operator made remains under operator control."""
     for name, description in (("authorized", "the authorized envelope"), ("hourly_rates", "the hourly rates")):
         if after[name] != before[name] and actor != "dain":
             raise SettingsError(f"only dain changes {description}")

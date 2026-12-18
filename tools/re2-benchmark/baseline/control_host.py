@@ -1,14 +1,14 @@
 """A campaign's control host, which runs the campaign's controller under systemd and serves its Grafana, and the
-Mac-side steps that launch, replace, finish and tear it down, and fetch a finished campaign's raw root.
+workstation steps that launch, replace, finish and tear it down, and fetch a finished campaign's raw root.
 
 The host's network, which this public repository never names, is the JSON SSM parameter NETWORK_PARAMETER: the VPC,
-the private subnets the company's Tailscale subnet router carries, the CIDR the router's traffic arrives from, the
+the private subnets reachable through a VPN subnet router into the VPC, the CIDR the router's traffic arrives from, the
 host's security group, and the internal load balancer, its security group and target group, whose record keeps
 Grafana at one URL. The router forwards only tcp 443, so the load balancer's TLS listener carries Grafana and the
 host's sshd listens on 443 too. The campaign root lives on the campaign's own EBS volume, so a replaced host carries
-on with it. The Mac-side steps run under Dain's credentials, which alone may register hosts in the target group.
+on with it. Only the operator's credentials, used on the workstation, may register hosts in the target group.
 A finished campaign's raw root lives in the private archive bucket, which no campaign bucket's expiry reaches; only
-its summaries come to the Mac.
+its summaries come to the workstation.
 """
 
 import base64
@@ -561,7 +561,8 @@ def archive_root(aws, campaign):
             sha256, size = aws.digest(REGION, bucket, key)
             sidecar = {"archive-sha256": sha256, "archive-bytes": str(size)}
         if sidecar is not None:
-            # A manifest beside it that another run wrote first stays; finish checks whichever is there from the Mac.
+            # A manifest beside it that another run wrote first stays; finish checks whichever is there from the
+            # workstation.
             aws.upload_stream(REGION, bucket, manifest_key, io.BytesIO(manifest), sidecar, ARCHIVE_STORAGE_CLASS)
     except (CloudError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"cannot archive campaign {campaign}'s root to S3: {error}") from error
@@ -721,8 +722,8 @@ def fetch(aws, campaign, local_root):
 
 
 def teardown(aws, campaign, confirm):
-    """Remove the campaign's control host for good, as only Dain does: mark its volume torn down, terminate every host
-    of the campaign, including one a replace launched since, deregister them from the load balancer and wait for it
+    """Remove the campaign's control host for good. Only the operator does this. Mark its volume torn down, terminate
+    every campaign host, including any launched by replace, deregister them from the load balancer and wait for it
     to forget them, snapshot the volume once they are gone, which is then the campaign root's last copy on EBS, and
     delete the volume and the Grafana credentials. The raw root's archive, if finish ran, is the other copy, which
     teardown neither needs nor touches. The record, the load balancer and its target group belong to the account
@@ -733,7 +734,7 @@ def teardown(aws, campaign, confirm):
     the volume deleted only the credentials are left to delete."""
     if not confirm:
         raise SystemExit(f"teardown terminates campaign {campaign}'s control host and deletes its volume, keeping a "
-                         "snapshot; only Dain runs it, with --confirm")
+                         "snapshot; only the operator runs it, with --confirm")
     found = network(aws)
     volumes = aws.volumes(REGION, tags(campaign))
     if len(volumes) > 1:

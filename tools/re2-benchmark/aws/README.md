@@ -292,6 +292,17 @@ check them. A create step fails on a resource that already exists, with
 re-run; the policy, parameter, and lifecycle steps overwrite, so re-run them
 whenever their file changes.
 
+Resolve `<account-id>` in both policy templates and bucket names using the
+same profile you will use for setup. Check that the returned account is the
+intended one. Render the policies in the shell so the files stay portable.
+
+```bash
+account_id=$(aws sts get-caller-identity --query Account --output text --profile dev)
+render_policy() {
+  sed "s/<account-id>/${account_id:?}/g" "tools/re2-benchmark/aws/$1"
+}
+```
+
 The [worker profile](#worker-profile), which every worker runs under:
 
 ```bash
@@ -300,7 +311,7 @@ aws iam create-role --profile dev --role-name regulator-benchmark-worker \
     "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}'
 aws iam put-role-policy --profile dev --role-name regulator-benchmark-worker \
   --policy-name regulator-benchmark-worker \
-  --policy-document file://tools/re2-benchmark/aws/worker-policy.json
+  --policy-document "$(render_policy worker-policy.json)"
 aws iam create-instance-profile --profile dev --instance-profile-name regulator-benchmark-worker
 aws iam add-role-to-instance-profile --profile dev --instance-profile-name regulator-benchmark-worker \
   --role-name regulator-benchmark-worker
@@ -322,7 +333,7 @@ aws iam create-role --profile dev --role-name regulator-benchmark-control-host \
     "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}'
 aws iam put-role-policy --profile dev --role-name regulator-benchmark-control-host \
   --policy-name regulator-benchmark-control-host \
-  --policy-document file://tools/re2-benchmark/aws/control-host/control-host-policy.json
+  --policy-document "$(render_policy control-host/control-host-policy.json)"
 aws iam attach-role-policy --profile dev --role-name regulator-benchmark-control-host \
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 aws iam create-instance-profile --profile dev --instance-profile-name regulator-benchmark-control-host
@@ -332,8 +343,7 @@ aws iam add-role-to-instance-profile --profile dev --instance-profile-name regul
 
 The control host's network, which this public repository never names, is one
 JSON SSM parameter, `/regulator-benchmark/control-host-network` in
-`us-west-2`. The company's Tailscale subnet router forwards only tcp 443 into
-the VPC, so Grafana is served by an internal Network Load Balancer with a TLS
+`us-west-2`. A VPN subnet router into the VPC forwards only TCP 443, so Grafana is served by an internal Network Load Balancer with a TLS
 listener on 443, and the host's sshd listens on 443 as well. Write the
 parameter to a file outside the repository, `<network.json>`, starting with
 the keys that name the existing network:
@@ -343,12 +353,11 @@ the keys that name the existing network:
  "ingress_cidr": "<cidr>", "zone": "<hosted-zone-id>", "record": "<name>"}
 ```
 
-- `vpc`: the VPC whose private subnets the company's Tailscale subnet router
-  carries onto the tailnet.
+- `vpc`: the VPC containing the private subnets reachable through the VPN.
 - `subnets`: only the private subnets of that VPC the router carries; their
   outbound traffic goes through the VPC's NAT gateway. A host in a subnet the
   router does not carry is unreachable.
-- `ingress_cidr`: the VPC's CIDR, where tailnet traffic arrives from the
+- `ingress_cidr`: the VPC's CIDR, where VPN traffic arrives from the
   router.
 - `zone`: the ID of the private Route 53 hosted zone associated with the VPC.
 - `record`: the fully qualified name in that zone that names the load
@@ -452,7 +461,7 @@ aws ssm put-parameter --profile dev --region us-west-2 --overwrite --type String
 ```
 
 A shared bucket in each launch region, named
-`regulator-benchmark-938463256137-<region>`, is private, encrypted, tagged,
+`regulator-benchmark-<account-id>-<region>`, is private, encrypted, tagged,
 and carries the lifecycle rules of the
 [bucket layout](#launch-regions-and-purchase); `add-region` creates one the
 same way. Omit `--create-bucket-configuration` in `us-east-1`:
@@ -476,7 +485,7 @@ Put the lifecycle configuration on every existing campaign bucket as well,
 which replaces whatever rules it had; this lists them with their regions:
 
 ```bash
-aws s3api list-buckets --profile dev --prefix regulator-benchmark-938463256137- \
+aws s3api list-buckets --profile dev --prefix "regulator-benchmark-${account_id}-" \
   --query 'Buckets[].[Name,BucketRegion]' --output text
 ```
 
@@ -489,7 +498,7 @@ aws s3 rm --profile dev "s3://<bucket>/" --region <region> --recursive \
 ```
 
 The private archive bucket,
-`regulator-benchmark-archive-938463256137-us-west-2`, keeps each finished
+`regulator-benchmark-archive-<account-id>-us-west-2`, keeps each finished
 campaign's raw root, which `finish` writes there, in Glacier Instant
 Retrieval. Create it once at account setup, private and encrypted as the
 campaign buckets are. It is not a campaign bucket, so neither of
@@ -500,7 +509,7 @@ after 7 days, since an upload whose abort failed leaves parts S3 bills until
 then:
 
 ```bash
-archive=regulator-benchmark-archive-938463256137-us-west-2
+archive="regulator-benchmark-archive-${account_id}-us-west-2"
 aws s3api create-bucket --profile dev --bucket "$archive" --region us-west-2 \
   --create-bucket-configuration LocationConstraint=us-west-2
 aws s3api put-public-access-block --profile dev --bucket "$archive" --region us-west-2 \
@@ -625,7 +634,7 @@ python3 tools/re2-benchmark/baseline/run-campaign.py \
   --ssh-public-key ~/.ssh/id_ed25519.pub
 ```
 
-Run from the Mac with Dain's credentials, the command checks the candidates,
+The operator runs this with their own credentials. It checks the candidates,
 the settings, and the account as the controller would, and then launches the
 campaign's [control host](#control-host), which runs the controller. The host
 fetches every candidate from GitHub, so push each one first.
@@ -666,8 +675,7 @@ took its state, at the time the change's event records.
 ### Control host
 
 A campaign's controller runs on its own control host in `us-west-2`, an
-`m7i.large` with no public address in a private subnet that the company's
-Tailscale subnet router carries, as the
+`m7i.large` with no public address in a private subnet that a VPN subnet router into the VPC serves, as the
 [network parameter](#account-setup) names. The campaign root lives on the
 campaign's own 200 GiB gp3 volume, mounted at `/regulator`, so a replaced host
 carries on with it. The launch uploads its inputs to the Oregon bucket's
@@ -721,7 +729,7 @@ boot was interrupted runs none of it again; its repairs are for the next host
 The controller is the campaign's only telemetry exporter, and its unit is what
 turns it on: it sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`, so
 the controller sends OTLP/HTTP to the collector beside it, and anywhere the
-variable is unset, as on the Mac, nothing is exported. Workers export nothing;
+variable is unset, as on the workstation, nothing is exported. Workers export nothing;
 the controller turns their S3 evidence into telemetry. Every loop sets its
 gauges, which `baseline/telemetry.py` lists: the progress model (each worker's
 group with its estimated and elapsed seconds, work left, correction, and
@@ -744,7 +752,7 @@ check, red at its threshold: loop seconds over 30, a worker at zero slack, an
 idle stop with work queued, the boot window shrinking, a launch refusal over
 10 minutes, a finish past the deadline, projected spend at `max_usd`, a
 spending stop, a paused phase, and a leftover), and Regulator spend. There is
-no Grafana alerting; the monitor, a thread on the Mac that
+no Grafana alerting; the monitor, a thread on the workstation that
 [`control-host/MONITOR.md`](control-host/MONITOR.md) instructs, reads the
 panels by their titles every 15 minutes and steers through
 `control --actor monitor`.
@@ -797,7 +805,7 @@ replaced host never runs an ended campaign again, and `control` refuses every
 command but reopen on it, so the root stays as listed; `control ... --actor
 dain reopen` deletes the list and clears any stop, and the unit's next start
 runs the campaign again. `finish` keeps the raw root of an ended campaign in S3
-and brings only its summaries to the Mac. Over ssh on port 443 it has the host
+and brings only its summaries to the workstation. Over ssh on port 443 it has the host
 run `run-campaign.py archive-root <campaign>`, which checks the root against the
 controller's list before writing a new archive, refusing one that differs, and
 streams the root through `tar` and `zstd` into the archive bucket from inside
@@ -839,12 +847,12 @@ again read the raw units, so run it first:
 python3 tools/re2-benchmark/baseline/run-campaign.py fetch <campaign>
 ```
 
-Only Dain tears a control host down, once `finish` has run and nothing more is
+Only the operator tears a control host down, once `finish` has run and nothing more is
 wanted from its Grafana. `teardown` tags the campaign's volume as torn down,
 terminates every host of the campaign, including one a concurrent
 `control-host replace` launched, deregisters them from the load balancer and
 waits for it to drain them, snapshots the volume, which is then the root's last
-copy on EBS until Dain deletes it, beside the archive `finish` wrote, which
+copy on EBS until the operator deletes it, beside the archive `finish` wrote, which
 teardown neither needs nor touches, and deletes the volume and the Grafana
 parameters; the record, the load balancer, and its target group stay.
 Each step finds what an earlier teardown did by the campaign's tags, so one
@@ -859,7 +867,7 @@ Once the volume carries the tag, `control-host replace` refuses, and a replace
 already under way checks again once the volume is attached and terminates its
 host before the controller starts. A host that attaches as the snapshot is
 taken may still write its boot files, such as the checkout, and a replace that
-stalls between the attach and that check, as on a Mac that sleeps, lets its
+stalls between the attach and that check, as on a workstation that sleeps, lets its
 controller write after the snapshot. Never run teardown and `control-host
 replace` at the same time.
 
@@ -928,11 +936,11 @@ python3 tools/re2-benchmark/baseline/run-campaign.py control /durable/path/<camp
   `sudo systemctl restart regulator-campaign@<campaign>` on the host.
 - `authorize max-hosts N`, `authorize max-usd N`, and
   `authorize regions <region>...` set the `authorized` envelope, which only
-  `--actor dain` changes, as only Dain changes `hourly_rates`.
+  `--actor dain` changes, as only the operator changes `hourly_rates`.
 
 The monitor runs only `set-limit`, `add-region` and `resume`; with
 `--actor monitor`, `control` refuses every other command. The monitor resumes
-only a phase the controller paused for a fault, never one Dain paused or
+only a phase the controller paused for a fault, never one the operator paused or
 drained. It raises `max_hosts`, `max_hosts_per_platform`, and `max_usd` only
 within `authorized`, and a region's vCPUs only in its regions, where admission
 still holds the fleet within the region's quota after its reserve. It never
@@ -941,8 +949,8 @@ lower a limit.
 
 The controller pauses a phase itself for a fault in its dispatch, logging
 `<phase>: paused: <fault>` and recording the fault as the phase's `reason` and
-itself as its `by`, unless Dain had paused or drained the phase, which stays
-his to resume. It trusts nothing more the phase's hosts report but that they
+itself as its `by`, unless the operator had paused or drained the phase, which only the operator
+can resume. It trusts nothing more the phase's hosts report but that they
 booted: it reports each booting host that started to the boot window,
 stop-leases every open host once the campaign is stopping, goes on stopping the
 hosts it asked to terminate, proves each one's cleanup as it stops at its idle
@@ -1423,7 +1431,7 @@ the Trino harness. A measuring host records those packages as `not-installed`.
 Every worker runs under one permanent instance profile,
 `regulator-benchmark-worker`, whose role may read any campaign's inputs and
 shared archives, and write its results and lease claims, in the
-`regulator-benchmark-938463256137-*` buckets; `worker-policy.json` is its
+`regulator-benchmark-<account-id>-*` buckets; `worker-policy.json` is its
 policy. Preflight checks that the profile exists, with one IAM read, and the
 controller never writes IAM. The [account setup](#account-setup) creates it.
 
@@ -1874,7 +1882,7 @@ no launch and no lease extension for any phase, refusing each with reason
 `spending_stop`, but stops no controller. A host finishes the leases it holds
 only within its current reservation: a lease that needs a renewal ends at its
 host's stop time, lost to it, and spends an attempt. The stop stands until
-Dain clears it, once the instance is gone, with
+The operator clears it, once the instance is gone, with
 `control ... --actor dain clear-spending-stop`. An
 instance or Spot request AWS lists with no instance type, or whose vCPUs AWS
 omits, sets the stop in the same way, since the fleet cannot account for it.

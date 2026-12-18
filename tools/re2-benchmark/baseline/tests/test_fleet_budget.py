@@ -17,7 +17,7 @@ import test_offline  # noqa: E402
 from campaign_settings import CampaignSettings
 import fleet_budget
 
-# The settings a campaign's first execution names, which the tests change as Dain would.
+# The settings a campaign's first execution names, which the tests change as the operator would.
 SETTINGS = {"max_hosts": 368, "max_hosts_per_platform": 368, "max_usd": 150, "max_machine_hours": 1500,
             "regions": {"us-west-2": {"bucket": "west", "max_vcpus": 736}},
             "platform_regions": {"r8i": ["us-west-2"]}, "purchase": {"r8i": "spot"},

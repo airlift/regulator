@@ -27,7 +27,7 @@ NETWORK = {"vpc": "vpc-router", "subnets": ["subnet-b", "subnet-a"], "ingress_ci
            "zone": "Z-test", "record": "control.test", "security_group": "sg-control",
            "load_balancer_security_group": "sg-balancer", "target_group": "arn:target-group",
            "load_balancer": "arn:balancer", "listener": "arn:listener", "certificate": "arn:certificate"}
-SSH_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest dain@mac"
+SSH_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest operator@workstation"
 # Two ssh host keys, as ssh-keyscan prints them, and the fingerprint ssh-keygen -l prints for each.
 HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDFBF9zl104NO16Oi8hhaurUGHGUSidcNN7l8xRWsjQq"
 HOST_KEY_FINGERPRINT = "SHA256:8Ry9HHJV3IjVlw/07MBlyfNNpAULlvCo3jytFqWhB+w"
@@ -267,9 +267,9 @@ class TestControlHost(unittest.TestCase):
             [volume] = aws.region_volumes["us-west-2"]
             # The host ended on its own, so only its registration is left of it.
             aws.terminate("us-west-2", [aws.region_instances["us-west-2"][0].id])
-            # Only Dain tears a host down, and says so.
+            # Only the operator tears a host down, and says so.
             calls = len(aws.calls)
-            with self.assertRaisesRegex(SystemExit, "only Dain runs it, with --confirm"):
+            with self.assertRaisesRegex(SystemExit, "only the operator runs it, with --confirm"):
                 control_host.teardown(aws, "c", confirm=False)
             self.assertEqual(calls, len(aws.calls))
             # A teardown interrupted before its snapshot, again while its snapshot completes, and again as it deletes
@@ -666,10 +666,10 @@ class TestControlHost(unittest.TestCase):
         self.assertIn("\nEnvironment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318\n", campaign)
         self.assertIn('systemctl enable --now "regulator-campaign@${CAMPAIGN}.service"', user_data)
         # sshd listens on the one port the subnet router forwards, and the console lists its keys' fingerprints for
-        # the Mac to trust them by, before the slow installs.
+        # the workstation to trust them by, before the slow installs.
         self.assertLess(user_data.index("Port 443"), user_data.index("dnf install -y docker"))
         self.assertLess(user_data.index("END SSH HOST KEY FINGERPRINTS"), user_data.index("dnf install -y docker"))
-        # The host keeps Dain's local time, which the controller's events and status over ssh print.
+        # The host keeps Pacific time, which the controller's events and status over ssh print.
         self.assertIn("\ntimedatectl set-timezone America/Los_Angeles\n", user_data)
         # The campaign root records Grafana's URL for the status command.
         self.assertIn(f'> "${{MOUNT}}/campaign/{control_host.GRAFANA_URL_FILE}"', user_data)

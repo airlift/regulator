@@ -2475,7 +2475,7 @@ def controller_lock(campaign_root, campaign):
     """Own campaign_root as its only controller, and once it does, record this process's ID and start time in its
     controller record. Refuse while another controller owns it. Refuse a campaign whose manifest shows it ended
     before changing the controller record the manifest lists, so a reboot or a replaced host neither runs an ended
-    campaign again nor changes its root. Dain reopens one with control's reopen."""
+    campaign again nor changes its root. The operator reopens one with control's reopen."""
     campaign_root.mkdir(parents=True, exist_ok=True)
     lock_path = campaign_root / CONTROLLER_LOCK
     with lock_path.open("w") as lock_file:
@@ -4872,7 +4872,7 @@ class Campaign:
             for key, state in changed.items():
                 steering = settings["phases"].setdefault(key, {"state": "pending", "share": "auto"})
                 if state == "paused":
-                    # A phase Dain paused or drained stays his to resume.
+                    # A phase the operator paused or drained is for the operator to resume.
                     steering.update(state="paused", reason=self.phases[key].fault, by=steering.get("by", "controller"))
                 elif state in ("complete", "failed") or state == "running" and steering["state"] not in (
                         "paused", "draining"):
@@ -5703,7 +5703,7 @@ def results_lines(phases, tsv=False):
 CONTROL_LIMITS = {"max-hosts": "max_hosts", "max-hosts-per-platform": "max_hosts_per_platform",
                   "max-usd": "max_usd", "max-machine-hours": "max_machine_hours"}
 # The commands the monitor runs unattended, as its runbook's authority table grants them; every other command, a
-# stop and a spending stop's clearing among them, is Dain's.
+# stop and a spending stop's clearing among them, is the operator's.
 MONITOR_COMMANDS = ("set-limit", "add-region", "resume")
 
 
@@ -6007,7 +6007,7 @@ def main():
     if sys.argv[1:2] == ["teardown"]:
         parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} teardown",
                                          description="terminate a campaign's control host and delete its volume, "
-                                                     "keeping a snapshot; only Dain runs it")
+                                                     "keeping a snapshot; only the operator runs it")
         parser.add_argument("campaign")
         parser.add_argument("--confirm", action="store_true", help="tear the control host down")
         arguments = parser.parse_args(sys.argv[2:])
