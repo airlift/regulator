@@ -7,6 +7,10 @@ replacement through the public APIs. Plans also admit runs of sets of some
 non-ASCII characters and report the ordinary engine's results on malformed
 input too, as described in [RE2 patterns](#re2-patterns).
 
+The timings here compare scan plan variants in focused experiments. Some
+of those experiments ran on R8g. The [release report](https://airlift.github.io/regulator/benchmarks/)
+covers R9g and R8i.
+
 ## Coverage
 
 The comparison target is ClickHouse `v26.8.2.7-lts`, specifically
@@ -344,7 +348,9 @@ and candidate scans as `TrinoRegexp`, so the same shapes select a plan, and
 every `Re2` operation reaches the plan through
 the same strategies with the same memory charge, runs of sets of some
 non-ASCII characters included, described below.
-`Re2.compileParsed` builds no plan. RE2 also excludes longest-match patterns,
+The `Re2.compileParsed` overload that takes `Options` uses the same plan
+selection as `Re2.compile`. The other `Re2.compileParsed` overloads (taking
+`flags` without `Options`) disable plans. RE2 excludes longest-match patterns,
 whose matches a leftmost-first plan cannot report, and, as Trino does, Latin-1
 patterns. RE2's `$` is the strict end, so the final-LF forms never arise, and
 RE2's simple case folding has no multi-character folds for the ASCII-fold proof
@@ -690,7 +696,8 @@ and `generatedNeighbors` parameters.
 The `containsWithoutScanPlan`, `capturesWithoutScanPlan`, and
 `extractWithoutScanPlan` methods run the same rows without the scan plan. Each
 pattern is parsed as Trino parses it and compiled with the RE2 compiler dialect
-through `Re2.compileParsed`, which builds no plan, and each method calls the
+through the flags-and-memory-limit overload of `Re2.compileParsed`, which
+builds no plan, and each method calls the
 `Re2` route the base `TrinoRegexp` takes for its operation when a pattern has no
 plan. For these patterns, which all have capturing groups and no nullable loops,
 both dialects compile the same program, so the methods measure the current
