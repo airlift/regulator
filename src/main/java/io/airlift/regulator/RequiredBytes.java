@@ -159,7 +159,9 @@ final class RequiredBytes
     /// match consumes, where there is one, or else up to three bytes of which every match holds
     /// one. `minimumMatchLength` counts any required prefix. A pattern whose matches span at
     /// least [#SHORT_WINDOW_LIMIT] bytes keeps only an exact literal, for the long-window check
-    /// alone; see [#isLongWindowsOnly].
+    /// alone; see [#isLongWindowsOnly]. Where neither finds anything, a one-of set that only a
+    /// small ASCII class supplies, such as `x` or `y` for `.*(x|y).*`, serves the long-window
+    /// check alone.
     static RequiredBytes analyze(Regexp normalized, int minimumMatchLength)
     {
         RequiredBytes literal = analyzeLiteral(normalized);
@@ -169,7 +171,18 @@ final class RequiredBytes
         if (literal != null) {
             return literal;
         }
-        return analyzeOneOf(normalized);
+        RequiredBytes oneOf = analyzeOneOf(normalized, false);
+        if (oneOf != null) {
+            return oneOf;
+        }
+        // A second walk, which runs only where both analyses above found nothing. It is bounded by
+        // the same recursion depth, and a class leaves it at its first range past ASCII. A class
+        // can stand in a concatenation beside elements the first walk already judged, so letting
+        // the first walk take classes could trade the set it chose for a class it rates rarer in
+        // English text, as `[\);]` would displace the `Z` and `P` of `(Zune|BeyondPod) (\d+)[\);]`,
+        // although user-agent strings hold a parenthesis or semicolon far more often.
+        RequiredBytes classOneOf = analyzeOneOf(normalized, true);
+        return classOneOf == null ? null : classOneOf.forLongWindowsOnly();
     }
 
     /// Returns a literal of at least two bytes that every match of the normalized `regexp`
@@ -385,10 +398,11 @@ final class RequiredBytes
     /// least one, or null. An alternation takes the union of its branches' bytes; a concatenation
     /// takes its rarest element's in English text. A case-insensitive letter gives no byte: one
     /// byte cannot cover both cases, and some letters, such as `k` with the Kelvin sign, also
-    /// match a non-ASCII form.
-    private static RequiredBytes analyzeOneOf(Regexp regexp)
+    /// match a non-ASCII form. With `classes`, a small ASCII class gives its members; see
+    /// [#classBytes].
+    private static RequiredBytes analyzeOneOf(Regexp regexp, boolean classes)
     {
-        byte[] bytes = oneOfBytes(regexp, 0);
+        byte[] bytes = oneOfBytes(regexp, 0, classes);
         if (bytes == null) {
             return null;
         }
@@ -400,7 +414,7 @@ final class RequiredBytes
         return new RequiredBytes(true, padded, null);
     }
 
-    private static byte[] oneOfBytes(Regexp regexp, int depth)
+    private static byte[] oneOfBytes(Regexp regexp, int depth, boolean classes)
     {
         if (depth > MAX_RECURSIVE_DEPTH) {
             return null;
@@ -408,6 +422,7 @@ final class RequiredBytes
         boolean foldCase = (regexp.parseFlags() & Regexp.FOLD_CASE) != 0;
         return switch (regexp.op()) {
             case LITERAL -> asciiByte(regexp.rune(), foldCase);
+            case CHAR_CLASS -> classes && !foldCase ? classBytes(regexp.charClass()) : null;
             case LITERAL_STRING -> {
                 byte[] rarest = null;
                 for (int rune : regexp.runes()) {
@@ -415,19 +430,19 @@ final class RequiredBytes
                 }
                 yield rarest;
             }
-            case CAPTURE, PLUS -> oneOfBytes(regexp.child(0), depth + 1);
-            case REPEAT -> regexp.min() >= 1 ? oneOfBytes(regexp.child(0), depth + 1) : null;
+            case CAPTURE, PLUS -> oneOfBytes(regexp.child(0), depth + 1, classes);
+            case REPEAT -> regexp.min() >= 1 ? oneOfBytes(regexp.child(0), depth + 1, classes) : null;
             case CONCAT -> {
                 byte[] rarest = null;
                 for (Regexp child : regexp.children()) {
-                    rarest = rarer(rarest, oneOfBytes(child, depth + 1));
+                    rarest = rarer(rarest, oneOfBytes(child, depth + 1, classes));
                 }
                 yield rarest;
             }
             case ALTERNATE -> {
                 byte[] union = new byte[0];
                 for (Regexp child : regexp.children()) {
-                    byte[] bytes = oneOfBytes(child, depth + 1);
+                    byte[] bytes = oneOfBytes(child, depth + 1, classes);
                     if (bytes == null) {
                         yield null;
                     }
@@ -440,6 +455,32 @@ final class RequiredBytes
             }
             default -> null;
         };
+    }
+
+    /// Returns every member of `charClass`, a class of the normalized expression, which matches
+    /// one of them, or null: for a class of more than [#ONE_OF_BYTES] members, one holding a member
+    /// outside ASCII, which no ASCII byte stands for, and one whose ASCII letters, like a folded
+    /// class's, come in both cases, since a folded letter may also match a non-ASCII form, such as
+    /// `k` with the Kelvin sign. That test also declines a class with no letters, such as `[01]`,
+    /// which no change has yet checked for this use. Like an alternation, the class gives all its
+    /// members, never the rarest of them.
+    private static byte[] classBytes(CharClass charClass)
+    {
+        int count = charClass.runeCount();
+        if (charClass.foldsAscii() || count < 1 || count > ONE_OF_BYTES) {
+            return null;
+        }
+        byte[] members = new byte[count];
+        int index = 0;
+        for (RuneRange range : charClass.rangeView()) {
+            if (range.low() < 0 || range.high() > 0x7F) {
+                return null;
+            }
+            for (int rune = range.low(); rune <= range.high(); rune++) {
+                members[index++] = (byte) rune;
+            }
+        }
+        return members;
     }
 
     private static byte[] asciiByte(int rune, boolean foldCase)
@@ -533,7 +574,7 @@ final class RequiredBytes
             throw new IllegalStateException("not an exact literal: " + this);
         }
         if (oneOf) {
-            return new RequiredBytes(true, bytes, masks, null, true, false, windowLimit);
+            return new RequiredBytes(true, bytes, masks, null, true, longWindowsOnly, windowLimit);
         }
         return new RequiredBytes(false, bytes, masks, LiteralSearchKernel.sharing(Slices.wrappedBuffer(bytes)), false, longWindowsOnly, SHORT_WINDOW_LIMIT);
     }
@@ -552,15 +593,25 @@ final class RequiredBytes
         return new RequiredBytes(oneOf, bytes, masks, null, false, false, windowLimit);
     }
 
-    /// Whether the literal serves the long-window check alone: every match of its pattern spans
-    /// at least [#SHORT_WINDOW_LIMIT] bytes, so no short window holds one, and the pattern keeps
-    /// the literal only where compilation chooses the long-window check. Every short-window hook
-    /// rejects a window shorter than the pattern's fewest match bytes before it scans for the
-    /// bytes, so the short-window check never runs for it. Without a required prefix, which the
-    /// long-window check excludes, those fewest bytes are the ones the analysis counted.
+    /// Whether the bytes serve the long-window check alone, so the pattern keeps them only where
+    /// compilation chooses that check. For a literal, every match of its pattern spans at least
+    /// [#SHORT_WINDOW_LIMIT] bytes, so no short window holds one. Every short-window hook rejects
+    /// a window shorter than the pattern's fewest match bytes before it scans for the bytes, so
+    /// the short-window check never runs for it. Without a required prefix, which the long-window
+    /// check excludes, those fewest bytes are the ones the analysis counted. For a one-of set that
+    /// only a small class supplies, see [#forLongWindowsOnly], a window limit of 0 keeps every
+    /// short-window hook from running it.
     boolean isLongWindowsOnly()
     {
         return longWindowsOnly;
+    }
+
+    /// Whether this is a one-of set that only a small class supplies; see [#forLongWindowsOnly].
+    /// A pattern whose matches span at least [#SHORT_WINDOW_LIMIT] bytes keeps only an exact
+    /// literal, so no other one-of set serves long windows alone.
+    boolean isClassOnly()
+    {
+        return oneOf && longWindowsOnly;
     }
 
     /// Whether the compile chose the long-window check for these bytes; see [#indexIn].
@@ -618,12 +669,23 @@ final class RequiredBytes
         return singleByte ? bytes[0] & 0xFF : -1;
     }
 
-    /// The length below which the short-window check reads a window: [#SHORT_WINDOW_LIMIT], or
-    /// less for a one-of set of two or three distinct bytes beside an inner literal search; see
-    /// [#withWindowLimit].
+    /// The length below which the short-window check reads a window: [#SHORT_WINDOW_LIMIT], less
+    /// for a one-of set of two or three distinct bytes beside an inner literal search, see
+    /// [#withWindowLimit], or 0 for a set that serves long windows only, see
+    /// [#forLongWindowsOnly].
     int windowLimit()
     {
         return windowLimit;
+    }
+
+    /// Returns this one-of set for the long-window check alone, with a window limit of 0, so no
+    /// short-window hook runs it. Only a small class supplies such a set: the check of short
+    /// windows was measured with the sets the first walk finds, and a small class shows up in
+    /// everyday patterns, such as a quote, space or slash class, whose short windows hold the byte
+    /// often enough that the scan would rarely reject one.
+    private RequiredBytes forLongWindowsOnly()
+    {
+        return new RequiredBytes(true, bytes, null, null, false, true, 0);
     }
 
     /// Returns this one-of set of two or three distinct bytes with the short-window check limited

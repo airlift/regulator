@@ -87,8 +87,9 @@ match before a search starts.
   windows below its minimum, the 4 KiB engine cutoff, the gated one-byte inner
   literal check, which full-Slice find runs first in place of a check of the
   same required byte, the scan plan's one check after its first failed
-  attempt, and a matcher's reuse of the long-window literal it found ([#10],
-  [#103], [#138], [#147], [#154], [#188], [#193],
+  attempt, a matcher's reuse of the long-window literal it found, and the
+  small-class set for long windows only ([#10], [#103], [#138], [#147],
+  [#154], [#188], [#193], [#332],
   [design][d-required-absence], [design][d-required-bytes],
   [design][d-min-inner-window]).
 - **Where:** `RequiredBytes.analyze`,
@@ -108,7 +109,11 @@ match before a search starts.
   byte is rare, it loads the last byte's word only for a word that holds
   the first byte. A single required byte uses the inner literal scan, two
   words a step. Long windows can use vector scans for an exact literal or
-  a set of bytes. Length bounds can also rule out a match. The maximum
+  a set of bytes. Where nothing else qualifies, a class of up to three
+  ASCII members, such as the `[x-y]` of `.*(x|y).*`, supplies the set for
+  long windows alone. Counts skip that set, since their self-loop exit scan
+  already reaches its bytes at vector speed. Length bounds can also rule out
+  a match. The maximum
   span includes any trailing terminator allowed by a final-line assertion,
   up to one LF in Trino or three bytes in Java (for example U+2028).
   An anchored search can reject an impossible first byte with one table
@@ -122,9 +127,12 @@ match before a search starts.
   ([measurements][m-required-bytes]), and the long-window check takes the leipzig
   `bounded-strings-ending-z` count-spans row from 14.7–25.6 ms to 0.48–0.57
   ms, 0.021 to 0.039 of its earlier time, in all four languages on Graviton
-  and Intel ([#188]). The maximum-length reject takes rebar's
-  `opt/fixed-length` rows from 1.3 to 4.7 times the crate's time to 0.59 to
-  0.62 on Graviton and 0.72 to 0.75 on Intel.
+  and Intel ([#188]). The small-class set takes Trino `.*(x|y).*` contains
+  on 32 KiB values without x or y from 30.4 µs to 0.92 µs on Graviton and
+  from 29.8 µs to 0.29 µs on Intel, and costs at most 1.04 times on a value
+  that holds the byte only in its last 64 bytes ([#332]). The maximum-length
+  reject takes rebar's `opt/fixed-length` rows from 1.3 to 4.7 times the
+  crate's time to 0.59 to 0.62 on Graviton and 0.72 to 0.75 on Intel.
 
 ### Match starts without a reverse DFA
 
@@ -2307,6 +2315,7 @@ Regulator extends several of these mechanisms.
 [#291]: https://github.com/airlift/regulator/pull/291
 [#292]: https://github.com/airlift/regulator/pull/292
 [#298]: https://github.com/airlift/regulator/pull/298
+[#332]: https://github.com/airlift/regulator/pull/332
 [d-boolean]: ../../REGULATOR_DECISIONS.md#boolean-partial-match-specializations
 [m-byte-gates]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#inner-literal-byte-gates
 [m-class-pairs]: https://github.com/airlift/regulator/blob/08dddc90129112d8ecaa71c0edc7f1159d2cca99/REGULATOR_DECISIONS.md#inner-literal-class-pairs

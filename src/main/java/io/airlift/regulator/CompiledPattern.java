@@ -1208,7 +1208,9 @@ abstract sealed class CompiledPattern
         // single-byte scan, and a check that changed with line length cost 4 to 6% on naturally
         // mixed line lengths, although each length range alone tied: on lh3lh3's lines under 128
         // bytes, 1.06 times the time without required bytes on r9g and 1.04 to 1.06 times on r8i.
-        if (requiredBytes != null && requiredBytes.isOneOf() && !requiredBytes.isSingleByte() && booleanPlans.innerLiteralSearch() != null) {
+        // A set that serves long windows only checks no short window to narrow, and the inner
+        // search keeps the pattern from the long-window check, so it keeps no check.
+        if (requiredBytes != null && requiredBytes.isOneOf() && !requiredBytes.isSingleByte() && !requiredBytes.isLongWindowsOnly() && booleanPlans.innerLiteralSearch() != null) {
             int searchMinimum = booleanPlans.innerLiteralSearch().minimumSearchBytes();
             requiredBytes = requiredBytes.withWindowLimit(Math.min(searchMinimum, RequiredBytes.SHORT_WINDOW_LIMIT));
         }
@@ -3682,12 +3684,12 @@ abstract sealed class CompiledPattern
 
     /// Counts the matches of an unanchored pattern on the DFA, starting from the inner or window
     /// literal where one is required and the text is long enough. A long text that lacks the
-    /// pattern's long-window literal or one-of bytes counts none before any of them runs. It is out
-    /// of line so that the count route methods stay small enough for C2 to inline into their
-    /// callers.
+    /// pattern's long-window literal or one-of bytes counts none before any of them runs; see
+    /// [#countLacksRequiredLiteral]. It is out of line so that the count route methods stay small
+    /// enough for C2 to inline into their callers.
     private long countDfaMatches(Slice text)
     {
-        if (longWindowLacksRequiredLiteral(text, 0, text.length())) {
+        if (countLacksRequiredLiteral(text)) {
             return 0;
         }
         if (searchesInnerLiteralCount(text.length())) {
@@ -3695,6 +3697,18 @@ abstract sealed class CompiledPattern
         }
         Prog.MatchKind matchKind = longestMatch ? Prog.MatchKind.LONGEST_MATCH : Prog.MatchKind.FIRST_MATCH;
         return Dfa.countMatches(partialProg, text, matchKind);
+    }
+
+    /// Whether a long `text` lacks the long-window literal or one-of bytes, so that a count holds
+    /// none. A set that only a small class supplies is left to the DFA, as for a pattern without
+    /// required bytes: the count self-loop exit scan already skips a `.*` loop to those bytes at
+    /// vector speed, and checking first added a second pass up to a late match, so that a count
+    /// of `.*(x|y).*` over 32 KiB ending in a match took 1.22 to 1.24 times as long on r9g and
+    /// 1.44 to 1.46 times on r8i.
+    private boolean countLacksRequiredLiteral(Slice text)
+    {
+        RequiredBytes literal = longWindowRequiredLiteral();
+        return literal != null && !literal.isClassOnly() && longWindowLacksRequiredLiteral(text, 0, text.length());
     }
 
     /// Counts the matches found through the pattern's inner or window literal. It is out of line,

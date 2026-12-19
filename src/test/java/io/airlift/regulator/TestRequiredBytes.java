@@ -127,6 +127,26 @@ public class TestRequiredBytes
         assertThat(requiredBytes(URI_OR_EMAIL)).isEqualTo("one of /@");
         assertThat(requiredBytes("ab|cd|ef")).isEqualTo("one of bcf");
         assertThat(requiredBytes("ab|cd|ef|gh")).isNull();
+        // Where nothing else gives a byte, a class of up to three ASCII members, which `x|y`
+        // normalizes to, gives all of them, for the long-window check alone, and joins the bytes
+        // of the other alternatives. A larger class, a case-insensitive one, and an optional one
+        // give none.
+        for (String pattern : List.of(".*(x|y).*", ".*[xy].*")) {
+            RequiredBytes bytes = Re2.compile(utf8Slice(pattern)).requiredBytesForDiagnostics();
+            assertThat(bytes).as(pattern).hasToString("one of xy");
+            assertThat(bytes.isLongWindowsOnly()).as(pattern).isTrue();
+            assertThat(bytes.windowLimit()).as(pattern).isZero();
+        }
+        assertThat(requiredBytes("ab|[xy]")).isEqualTo("one of bxy");
+        // Beside an inner literal search, which keeps the pattern from the long-window check,
+        // such a set is not kept for short windows either.
+        CompiledPattern besideInnerSearch = Re2.compile(utf8Slice("[xy]=*(abc|def|ghi|jkl)"));
+        assertThat(besideInnerSearch.innerLiteralSearchForDiagnostics()).isNotNull();
+        assertThat(besideInnerSearch.requiredBytesForDiagnostics()).isNull();
+        assertThat(requiredBytes(".*[wxyz].*")).isNull();
+        assertThat(requiredBytes("(?i)k")).isNull();
+        assertThat(requiredBytes("(?i)[xy]")).isNull();
+        assertThat(requiredBytes("[xy]?")).isNull();
         // A pattern with an inner literal search keeps its bytes too, since a find window shorter
         // than that search's minimum skips it.
         assertThat(Re2.compile(utf8Slice("[^=]*=.*")).innerLiteralSearchForDiagnostics()).isNotNull();
@@ -626,6 +646,32 @@ public class TestRequiredBytes
             matcher.reset(wideFilterMatch);
             assertThat(spans(matcher)).as(language).containsExactly(new Span(LONG_FILLER.length() + 4, LONG_FILLER.length() + 11));
             assertThat(dfa.startLiteralFilterScanCount() > 0).as(language).isEqualTo(VectorSupport.isAvailable());
+        }
+
+        // A set that only a class supplies checks long windows alone: `.*(x|y).*` rejects a long
+        // window without x or y before any engine runs, under and over the vector scan minimum,
+        // while a short window, which the set does not check, and a window that holds a y run
+        // the engine. Count leaves the set to its DFA's self-loop exit scan, which
+        // TestDfaCountMatches covers, so the shared assertion runs on a range one byte in, which
+        // leaves out the whole-input count, and the whole-input find is checked here.
+        String dotStarClass = ".*(x|y).*";
+        for (String filler : List.of(SHORT_FILLER, LONG_FILLER)) {
+            Slice input = utf8Slice(filler.replace('x', '_').replace('y', '_'));
+            assertRejectsBeforeAnyEngine(dotStarClass, input, 1, input.length());
+            Slice match = utf8Slice(filler.replace('x', '_'));
+            for (Map.Entry<String, CompiledPattern> entry : compile(dotStarClass).entrySet()) {
+                String language = entry.getKey() + " " + filler.length();
+                CompiledPattern pattern = entry.getValue();
+                assertThat(pattern.longWindowRequiredLiteral()).as(language).hasToString("one of xy");
+                assertThat(pattern.find(input)).as(language).isFalse();
+                assertNoForwardDfa(pattern, language + " find");
+                assertThat(pattern.count(input)).as(language).isZero();
+                RegexpMatcher matcher = pattern.matcher(input);
+                matcher.reset(input, 0, RequiredBytes.SHORT_WINDOW_LIMIT - 1);
+                assertThat(matcher.find()).as(language).isFalse();
+                assertThat(matcher.requiredLiteralScanCountForDiagnostics()).as(language).isZero();
+                assertThat(pattern.find(match)).as(language).isTrue();
+            }
         }
     }
 
