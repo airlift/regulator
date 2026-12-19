@@ -158,7 +158,7 @@ alternation can rule out the fixed-width matcher before the memory check.
 | 18 | [Literal alternation](#literal-alternation) | Find plan general, no scan plan, not longest-match, `LiteralAlternationSpanMatcher.analyze` | fits |
 | 19 | [Fixed-width byte span](#fixed-width-byte-span) | Find plan general, no scan plan, no literal-alternation candidate analyzed, no captures, bounded length up to 1,024 bytes, no inner literal of 2 or more bytes, `FixedWidthByteSpanMatcher.analyze`, and the matcher does not step aside for the engine's scans (`CompiledPattern.yieldsToEngineRoute`) | fits |
 | 20 | [Byte run](#single-byte-table-and-byte-run) | Find plan general, no scan plan, no literal-alternation candidate analyzed, no fixed-width candidate left after the step-aside check, no captures, `SingleByteMatcher.analyzeRun` | fits |
-| 21 | Required-bytes narrowing | A [one-of set](#required-bytes) of several distinct bytes beside an inner search gets the lesser of that search's minimum and 256 bytes as its window limit; a single required byte keeps 256, and one the gated one-byte inner search already scans is dropped | — |
+| 21 | Required-bytes narrowing | A [one-of set](#required-bytes) of several distinct bytes, other than a class-only set, beside an inner search gets the lesser of that search's minimum and 256 bytes as its window limit; a single required byte keeps 256, and one the gated one-byte inner search already scans is dropped | — |
 | 22 | [Position automaton](#position-automaton) candidate | `PositionNfa.build` accepts the program | charged in `selectRoutes` |
 
 The tagged alternation program compiles in the program's DFA allowance; a
@@ -1416,7 +1416,10 @@ table, and long-window required literal.
 
 `RequiredBytes.analyze` looks for an ASCII literal of at least two bytes
 (a folded tail needs at least two exact leading bytes), or up to three
-bytes of which every match contains at least one (a one-of set).
+bytes of which every match contains at least one (a one-of set). Where
+neither exists, a second walk lets a class of up to three ASCII members with
+a letter in one case only supply them, as for `.*(x|y).*`; that set serves
+long windows only, and DFA counts skip it.
 A single-byte table replaces the check. A gated one-byte inner search can
 also replace the same required byte when it runs first. The remaining
 checks yield to the forward DFAs. If the full charge does not fit, try the
@@ -1430,7 +1433,8 @@ short check alone, then drop both.
   to that search's minimum if lower.
 - **Long windows.** From 256 bytes, only exact literals and one-of sets
   qualify. If the minimum match length is at least 256 bytes, only exact
-  literals qualify.
+  literals qualify. A class-only set (window limit 0) is dropped unless the
+  long-window check is chosen.
   The general find plan must have no required prefix, anchor, counter, scan
   plan, pre-engine matcher, literal kernel, literal set, alternation,
   fixed-width matcher or byte run. A transparent start literal, a prefix scan
@@ -1440,7 +1444,8 @@ short check alone, then drop both.
   (`CompiledPattern.checksRequiredLiteralOnLongWindows`). Vector pair and
   byte-set scans start at 1 KiB.
 - **Callers.** Full-input engine `find`, DFA counts, unanchored one-shot
-  calls and `RegexpMatcher.findGeneral` check long windows. Where available,
+  calls and `RegexpMatcher.findGeneral` check long windows. DFA counts skip a
+  class-only set (`CompiledPattern.countLacksRequiredLiteral`). Where available,
   a [final-line reverse search](#the-ordinary-engine) ending at the context
   end defers the check until DFA failure. A matcher reuses the occurrence
   until it passes it. RE2 `replaceAll` runs its own loop check. Both stop

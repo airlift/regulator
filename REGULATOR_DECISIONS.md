@@ -2089,6 +2089,26 @@ a rarer joined run.
    least one, such as `/` or `@` in `[a-z]+://\S+|[^ @]+@[^ @]+`. Union
    alternatives and choose the rarest possibility in a concatenation. A folded
    letter supplies none. Even two cases may miss a Kelvin sign for `k`.
+4. Otherwise repeat rule 3 letting a class of one to three ASCII members,
+   with a letter whose other case it lacks, supply all of them, such as the
+   `[x-y]` that `x|y` normalizes to in Trino's `.*(x|y).*`. A folded class
+   holds both cases, and a letter may also match a non-ASCII form. The same
+   test declines classes with no letters, such as `[01]`, which have not been
+   checked for this use. Keep the set for the long-window check alone.
+   Admitting classes to rule 3 itself would trade sets it already finds for
+   classes it rates rarer in English: `[\);]` would displace the `Z` and `P`
+   of a uap-core user-agent rule, whose input holds parentheses and
+   semicolons far more often. The short-window check was measured on rule
+   3's sets only, and everyday classes such as quotes, spaces or slashes
+   fill short windows. The second walk runs only where rules 1 to 3 find
+   nothing, under the same depth limit, and leaves a class at its first range
+   past ASCII. On 32 KiB Trino rows without x or y, `.*(x|y).*` contains took
+   0.92 µs instead of 30.4 µs on r9g and 0.29 µs instead of 29.8 µs on r8i.
+   Extract and replace gained alike, and a hit in the last 64 bytes cost them
+   at most 1.04 times as long. Count does not check the set: its self-loop
+   exit scan already skips the `.*` loop to those bytes at vector speed, and
+   checking first made a count ending in such a hit take 1.22 to 1.46 times
+   as long.
 
 An in-DFA prefix scan still costs setup, so `(?:ASIA|AKIA|AROA|AIDA)[A-Z0-7]{16}`
 can keep `A`. If the whole pattern needs at least 256 bytes,
@@ -2149,8 +2169,9 @@ On `leipzig/bounded-strings-ending-z`, one search for `,z` can reject
 16 MB without running `(.*?,){13}z`. Adapt PCRE2's required code unit
 and Hyperscan's reverse vermicelli idea to windows of at least 256 bytes.
 Search for an exact required literal or any of up to three required
-bytes. The latter uses vector byte-set search from 1 KiB when available,
-otherwise a word scan. Every match lies inside the window even when assertions
+bytes, including a set that only [a small
+class](#short-window-required-bytes-reject) supplies. The latter uses vector
+byte-set search from 1 KiB when available, otherwise a word scan. Every match lies inside the window even when assertions
 read outside it, so its required bytes do too. This preserves captures and
 both match priorities.
 
@@ -2190,7 +2211,8 @@ rescanning to the first occurrence.
   hit less than 256 bytes away, stop scanning until reset. This saves setup on
   dense text but misses later empty stretches.
 - Ordinary full-Slice find checks in place of the short scan.
-- Count checks before DFA counting, outside class and anchored shortcuts.
+- Count checks before DFA counting, outside class and anchored shortcuts,
+  except for a set that only a small class supplies.
 - One-shot unanchored searches share a check, including ranges, `findInto`,
   `findResult`, RE2 `replaceFirst` and `extract` and Rust retries after
   empty matches splitting characters.
