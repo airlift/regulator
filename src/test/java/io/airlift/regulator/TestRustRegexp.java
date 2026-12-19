@@ -235,6 +235,13 @@ public class TestRustRegexp
         assertThat(retrying.find(2)).isFalse();
         assertThat(retrying.find()).isTrue();
         assertThat(retrying.start() + "-" + retrying.end()).isEqualTo("1-1");
+
+        // The empty match find(1) skips leaves the retry position alone too: (?m)^ holds after the
+        // LF of 0A 80, but before a continuation byte, so find() then searches from the start.
+        retrying = RustRegexp.compile(utf8Slice("(?m)^")).matcher(Slices.wrappedBuffer((byte) 0x0A, (byte) 0x80));
+        assertThat(retrying.find(1)).isFalse();
+        assertThat(retrying.find()).isTrue();
+        assertThat(retrying.start() + "-" + retrying.end()).isEqualTo("0-0");
     }
 
     @Test

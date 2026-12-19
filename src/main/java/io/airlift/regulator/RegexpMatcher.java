@@ -404,9 +404,11 @@ public final class RegexpMatcher
     }
 
     /// The Rust crate skips an empty match that ends where the previous match ended or, except in
-    /// its bytes API, that splits a UTF-8 character.
+    /// its bytes API, that splits a UTF-8 character. A failed find keeps the retry position of the
+    /// last match it returned, not of a skipped empty match.
     private boolean findRust()
     {
+        int savedRetryStart = retryStart;
         while (findGeneral()) {
             int matchEnd = groups[1];
             if (groups[0] != matchEnd || (matchEnd != previousMatchEnd && (latin1 || Utf8.isCharacterBoundary(input, regionStart + matchEnd)))) {
@@ -414,7 +416,7 @@ public final class RegexpMatcher
                 return true;
             }
         }
-        return false;
+        return failAfterSkippedEmptyMatches(savedRetryStart);
     }
 
     /// Skips the empty matches an RE2 pattern's options filter: one that ends where the previous
@@ -436,6 +438,13 @@ public final class RegexpMatcher
                 return true;
             }
         }
+        return failAfterSkippedEmptyMatches(savedRetryStart);
+    }
+
+    /// Ends a find that failed after skipping empty matches: restores the retry position the find
+    /// started with, which each skipped match moved.
+    private boolean failAfterSkippedEmptyMatches(int savedRetryStart)
+    {
         retryStart = savedRetryStart;
         // An empty match at the region end, returned earlier or skipped here, leaves nextFindStart
         // past the region, which ends the operation; keep that, so the next find fails without
