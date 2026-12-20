@@ -1,8 +1,14 @@
 {
   "schemaVersion": 1,
   "reportSchemaVersion": 2,
-  "current": "regulator-d8bbbdd90e0f91f5592311176e5c325fc3ad01de-45d839e59f8e7b30.json.gz",
+  "current": "regulator-e7639b37d60f3f4bf87a94c9a9ffe012dd358955-acfa426bab8339be.json.gz",
   "releases": [
+    {
+      "schemaVersion": 2,
+      "candidate": "e7639b37d60f3f4bf87a94c9a9ffe012dd358955",
+      "label": "Regulator 2.4 preliminary results",
+      "file": "regulator-e7639b37d60f3f4bf87a94c9a9ffe012dd358955-acfa426bab8339be.json.gz"
+    },
     {
       "schemaVersion": 2,
       "candidate": "d8bbbdd90e0f91f5592311176e5c325fc3ad01de",

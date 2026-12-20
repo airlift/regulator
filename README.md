@@ -68,11 +68,11 @@ text-processing workloads:
 |---|---:|---:|
 | Rust regex crate | 2.5× faster | 1.8× faster |
 | Native RE2 | 5.5× faster | 6.9× faster |
-| Java regex | 6.7× faster | 38.1× faster |
-| Trino regex (Joni) | 5.7× faster | 33.2× faster |
+| Java regex | 6.7× faster | 38.0× faster |
+| Trino regex (Joni) | 5.7× faster | 33.3× faster |
 | Trino LIKE | 6.0× faster | — |
 
-_Source: Regulator 2.3 preliminary results `d8bbbdd90e0f91f5592311176e5c325fc3ad01de`. R9g with native access enabled and patterns reused. Geometric mean of per-workload time ratios; input conversion excluded._
+_Source: Regulator 2.4 preliminary results. Development builds with targeted updates; per-row sources are in the report. R9g with native access enabled and patterns reused. Geometric mean of per-workload time ratios; input conversion excluded._
 <!-- benchmark-summary:end -->
 
 See the [interactive benchmark report](https://airlift.github.io/regulator/benchmarks/)
@@ -94,11 +94,11 @@ about 2% of each other:
 | Time relative to Rust | R9g | R8i |
 |---|---:|---:|
 | Rust regex | 1.00× | 1.00× |
-| RE2 | 1.00× (0.99–1.00) | 1.00× (1.00–1.01) |
-| Java regex | 1.00× (0.99–1.01) | 1.00× (0.99–1.01) |
-| Trino regex | 1.01× (0.95–1.07) | 1.02× (0.97–1.08) |
+| RE2 | 1.00× (1.00–1.01) | 1.00× (1.00–1.01) |
+| Java regex | 1.00× (1.00–1.01) | 1.00× (1.00–1.01) |
+| Trino regex | 1.01× (0.95–1.07) | 1.02× (0.97–1.07) |
 
-_Regulator's own time for each language, relative to its Rust language: geometric mean of per-workload ratios, with the 10th–90th percentile range, over reused contains and count. Native access enabled. Source: Regulator 2.3 preliminary results `d8bbbdd90e0f91f5592311176e5c325fc3ad01de`._
+_Regulator's own time for each language, relative to its Rust language: geometric mean of per-workload ratios, with the 10th–90th percentile range, over reused contains and count. Native access enabled. Source: Regulator 2.4 preliminary results. Development builds with targeted updates; per-row sources are in the report._
 
 Text processing shows larger differences: Java takes about 1.03× and Trino about
 1.04× Rust's time (geometric mean), though the median workload takes the same
