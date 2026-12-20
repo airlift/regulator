@@ -45,14 +45,19 @@ FAR_STOP_BY = 4102444800
 # lands to puts.log as its key. Each completion marker that lands logs the
 # host's stop time as it lands to stop-by-at-markers.log.
 FAKE_AWS = r'''#!/usr/bin/env python3
-import base64, hashlib, json, os, sys
+import base64, fcntl, hashlib, json, os, sys
 from pathlib import Path
 root = Path(os.environ['FAKE_S3'])
-def set_clock(clock, now):
-    # Replace the clock whole, so a concurrent reader never sees it empty.
-    temporary = clock.with_name(f'{clock.name}.{os.getpid()}')
-    temporary.write_text(str(now))
-    os.replace(temporary, clock)
+def advance_clock(clock, seconds):
+    # Advance the clock under the lock the fake sleep takes, so a running group's sleep loses none of its seconds,
+    # and return its start and end. Replace the clock whole, so a concurrent reader never sees it empty.
+    with open(clock.with_name(f'{clock.name}.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start = float(clock.read_text())
+        temporary = clock.with_name(f'{clock.name}.{os.getpid()}')
+        temporary.write_text(str(start + seconds))
+        os.replace(temporary, clock)
+    return start, start + seconds
 arguments = sys.argv[1:]
 options, positional = {}, []
 while arguments:
@@ -73,16 +78,13 @@ if any(fragment in target for fragment in json.loads(os.environ.get('FAKE_DENIED
     sys.exit(f'An error occurred (AccessDenied) when calling the {operation} operation: Access Denied')
 if os.environ.get('FAKE_CLOCK') and any(
         fragment in target for fragment in json.loads(os.environ.get('FAKE_STALLED_CALLS', '[]'))):
-    clock = Path(os.environ['FAKE_CLOCK'])
-    start = float(clock.read_text())
+    start, end = advance_clock(Path(os.environ['FAKE_CLOCK']), float(os.environ.get('FAKE_TIMEOUT_SECONDS', 3600)) - 1)
     trigger = os.environ.get('FAKE_NOTICE_DURING_STALLED_CALL')
     body = Path(options['--body']).read_bytes() if '--body' in options else b''
     with (root / 'stalled-calls.log').open('a') as log:
         if trigger and not notice.exists() and (trigger == operation or trigger in target or trigger.encode() in body):
             notice.write_text('{"action": "terminate", "time": "2026-10-24T12:02:00Z"}')
             log.write(f'notice {target} {start} {start}\n')
-        end = start + float(os.environ.get('FAKE_TIMEOUT_SECONDS', 3600)) - 1
-        set_clock(clock, end)
         log.write(f'{operation} {target} {start} {end}\n')
 failures = root / 'failed-calls.log'
 failing = any(fragment in target for fragment in json.loads(os.environ.get('FAKE_FAILED_CALLS', '[]')))
@@ -92,10 +94,7 @@ if failing and failure <= int(os.environ.get('FAKE_FAILED_CALL_LIMIT', failure))
         notice.write_text('{"action": "terminate", "time": "2026-10-24T12:02:00Z"}')
     line = target
     if os.environ.get('FAKE_CLOCK'):
-        clock = Path(os.environ['FAKE_CLOCK'])
-        start = float(clock.read_text())
-        end = start + float(os.environ.get('FAKE_TIMEOUT_SECONDS', 3600))
-        set_clock(clock, end)
+        start, end = advance_clock(Path(os.environ['FAKE_CLOCK']), float(os.environ.get('FAKE_TIMEOUT_SECONDS', 3600)))
         line += f' {start} {end}'
     with failures.open('a') as log:
         log.write(line + '\n')
@@ -157,7 +156,7 @@ if sys.argv[1:] != ['+%s']:
 print(int(float(Path(os.environ['FAKE_CLOCK']).read_text())))
 '''
 FAKE_SLEEP = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import fcntl, json, os, sys, time
 from pathlib import Path
 clock = Path(os.environ['FAKE_CLOCK'])
 runs = Path(os.environ['FAKE_RUNS'])
@@ -192,10 +191,13 @@ if os.environ.get('FAKE_SLEEP_AFTER_GROUPS') and runs.is_file():
             except (FileNotFoundError, ProcessLookupError):
                 break
             time.sleep(0.01)
-# Replace the clock whole, so a concurrent reader never sees it empty.
-temporary = clock.with_name(f'{clock.name}.{os.getpid()}')
-temporary.write_text(str(float(clock.read_text()) + float(sys.argv[1])))
-os.replace(temporary, clock)
+# A group's sleep and the worker's poll advance the clock at once, so each reads and replaces it under its lock, and
+# neither loses the other's seconds. Replace the clock whole, so a concurrent reader never sees it empty.
+with open(clock.with_name(f'{clock.name}.lock'), 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    temporary = clock.with_name(f'{clock.name}.{os.getpid()}')
+    temporary.write_text(str(float(clock.read_text()) + float(sys.argv[1])))
+    os.replace(temporary, clock)
 '''
 # coreutils timeout on the virtual clock: it tells the command when it would be killed.
 FAKE_TIMEOUT = r'''#!/usr/bin/env python3
