@@ -728,7 +728,7 @@ public class TestTrinoRegexpLanguage
         for (Map.Entry<String, Integer> entry : Map.of("(a+)\\b( *)", 6, "\\B(.)", 4).entrySet()) {
             Prog program = compileTrinoProgram(entry.getKey(), false);
             assertThat(program.isOnePass()).as(entry.getKey()).isTrue();
-            TestingEngineAgreement.assertOnePassAgreesWithBitState(entry.getKey(), program, entry.getValue(), texts, "Trino");
+            TestingEngineAgreement.assertOnePassAgreesWithBitStateOrNfa(entry.getKey(), program, entry.getValue(), texts, "Trino");
         }
 
         // Each pattern, compiled once, finds what Joni finds beside characters outside ASCII, and
@@ -764,7 +764,7 @@ public class TestTrinoRegexpLanguage
         for (Map.Entry<String, Integer> entry : Map.of("^(a+)$", 4, "^([A-Z]+);([^;]*)$", 6, "^(a*)(\\n??)$", 6, "^(a*?)(\\n?)$", 6).entrySet()) {
             Prog program = compileTrinoProgram(entry.getKey(), false);
             assertThat(program.isOnePass()).as(entry.getKey()).isTrue();
-            TestingEngineAgreement.assertOnePassAgreesWithBitState(entry.getKey(), program, entry.getValue(), texts, "Trino");
+            TestingEngineAgreement.assertOnePassAgreesWithBitStateOrNfa(entry.getKey(), program, entry.getValue(), texts, "Trino");
         }
 
         // The capture search of the Unicode character data line benchmark runs on OnePass, not

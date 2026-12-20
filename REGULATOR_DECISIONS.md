@@ -368,8 +368,10 @@ rule, because the rule would let `\C` match where a skipped empty
 alternative shadows it. A UTF-8 `Re2Set` takes the rule unless its program
 contains `\C`.
 
-- **Engines.** The NFA, BitState, OnePass and the DFA's state construction
-  apply the rule where they compute assertion flags. The forward DFA reads the
+- **Engines.** The NFA, OnePass and the DFA's state construction apply the
+  rule where they compute assertion flags. A program with the rule has no
+  BitState lists, so BitState never runs it and its loop carries nothing for
+  the rule. The forward DFA reads the
   byte it consumes next. A reverse DFA's position follows the last byte it
   consumed, so it records a continuation byte in state bit 17, which marks a
   non-ASCII byte only in a DFA that quits on one and is unused otherwise. A
@@ -419,6 +421,17 @@ the slower of the two code states the JIT produces. OnePass patterns with the
 rule pay more, for the check itself, and an everyday RE2 OnePass row on
 Graviton reaches the faster code state less often. A one-pass program whose
 split adds a class also retains its separate 272-byte OnePass map.
+
+A program with the rule that is not one-pass captures on the Pike NFA instead
+of BitState, so BitState's loop stays as it was before the rule. A rule check
+in that loop, never true for Trino and Java patterns, changed how the JIT
+compiled it and slowed everyday Trino and Java capture extraction, most on
+x86. The cost moves to the patterns with the rule: their captures that are not
+one-pass run on the NFA, which is slower than BitState on short spans, such as
+find-all with groups for `([a-zA-Z]+)(?-u:\B)(ing|ed|ly)(?-u:\b)`. We accept
+that, because a program takes the rule only for an ASCII `\B` or ASCII end
+boundary, in Rust outside byte mode or RE2 with the option. The change also
+shifts the code layout of a Rust OnePass row on Graviton slightly.
 
 The extra DFA class and the reverse start states move a few small-budget
 thresholds. A search that loses a DFA there runs another engine with the same

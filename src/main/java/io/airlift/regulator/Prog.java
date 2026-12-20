@@ -884,7 +884,9 @@ final class Prog
     /// [Re2.Options#setUtf8EmptyMatchBoundaries(boolean)] and no `\C`, have the rule; it is
     /// recorded only when the program holds one of the assertions. Set by the compiler before
     /// [#computeByteMap(boolean)], which then keeps the continuation bytes out of every class of
-    /// the bytemap that holds another byte, but not out of the classes OnePass uses.
+    /// the bytemap that holds another byte, but not out of the classes OnePass uses, and drops
+    /// the program's BitState lists, so [#canBitState()] is false and BitState's loop carries
+    /// nothing for the rule; the NFA and OnePass apply it.
     public boolean emptyAssertionsStayOnCharacterBoundaries()
     {
         return emptyAssertionsStayOnCharacterBoundaries;
@@ -3620,6 +3622,11 @@ final class Prog
         if ((emptyAssertions & characterBoundaryAssertions) == 0) {
             emptyAssertionsStayOnCharacterBoundaries = false;
         }
+        else if (emptyAssertionsStayOnCharacterBoundaries) {
+            // BitState's loop does not apply the rule, so a program that keeps it captures on
+            // OnePass or the NFA, which do.
+            dropBitStateLists();
+        }
 
         // A forward DFA that decides a decoding word assertion caches one transition for each byte
         // class, read from the kind of byte the class holds: a continuation, a lead of a given
@@ -3941,11 +3948,7 @@ final class Prog
         words = flattenedInstructions.retainedInstructions();
         instructionCount = flattenedInstructions.size();
 
-        this.outputLists = null;
-        startList = -1;
-        anchoredBitStateTextMaxSize = 0;
-        unanchoredBitStateTextMaxSize = 0;
-        bitStateJobsPerPosition = 0;
+        dropBitStateLists();
         if (outputLists != null) {
             this.outputLists = outputLists;
             startList = startRootId;
@@ -3958,6 +3961,16 @@ final class Prog
         }
 
         return emitted.structure();
+    }
+
+    // Leaves the program without the lists BitState searches, so canBitState() is false.
+    private void dropBitStateLists()
+    {
+        outputLists = null;
+        startList = -1;
+        anchoredBitStateTextMaxSize = 0;
+        unanchoredBitStateTextMaxSize = 0;
+        bitStateJobsPerPosition = 0;
     }
 
     /// The lists the first three passes of flattening emit, the map from each list's root id to

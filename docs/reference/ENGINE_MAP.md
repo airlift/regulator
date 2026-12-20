@@ -1207,7 +1207,10 @@ anchored searches only.
 RE2's bounded backtracker with a visited bitmap of one bit per output list of
 the program and text position.
 
-- **Available:** `Prog.canBitState`, at most 32,767 output lists.
+- **Available:** `Prog.canBitState`, at most 32,767 output lists, in a
+  program without the rule of
+  [Empty Assertions On Character Boundaries](../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries),
+  whose captures OnePass or the Pike NFA take.
 - **Bounds:** the anchored text limit comes from a 256 KiB bitmap and the
   unanchored one from RE2's 256 Kibit, each lowered at compile time until the
   bitmap, slots, and job stack fit the program's share

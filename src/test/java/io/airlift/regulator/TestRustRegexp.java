@@ -576,9 +576,10 @@ public class TestRustRegexp
     {
         // Anchored capture patterns with CRLF anchors, Unicode and ASCII word boundaries, and
         // start, end, and end-half boundaries are one-pass. Over every short text, as a view
-        // between bytes outside ASCII, and every range, OnePass reports what BitState reports, for
-        // a boolean search, group zero, every group, and, in the last pattern, more groups than a
-        // condition's capture bits hold.
+        // between bytes outside ASCII, and every range, OnePass reports what BitState reports, or
+        // the NFA for a program with the character-boundary rule, for a boolean search, group
+        // zero, every group, and, in the last pattern, more groups than a condition's capture bits
+        // hold.
         List<String> patterns = List.of(
                 "(a+)\\b( *)",
                 "\\B(.)",
@@ -597,7 +598,7 @@ public class TestRustRegexp
                 assertThat(program.hasTextDependentAssertions()).as(pattern).isTrue();
                 assertThat(program.isOnePass()).as(pattern).isTrue();
                 int captureSlotCount = 2 * (RustRegexp.parse(utf8Slice(pattern), options).capturingGroupCount() + 1);
-                TestingEngineAgreement.assertOnePassAgreesWithBitState(pattern, program, captureSlotCount, SHORT_TEXTS, "bytes " + bytes);
+                TestingEngineAgreement.assertOnePassAgreesWithBitStateOrNfa(pattern, program, captureSlotCount, SHORT_TEXTS, "bytes " + bytes);
             }
 
             // Alternatives that read the same byte under different word assertions are not

@@ -26,7 +26,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/// Exhaustive checks that the DFA and OnePass agree with the NFA and BitState on short texts, for
+/// Exhaustive checks that the DFA and OnePass agree with the NFA or BitState on short texts, for
 /// programs whose text-dependent assertions those engines evaluate.
 final class TestingEngineAgreement
 {
@@ -63,9 +63,9 @@ final class TestingEngineAgreement
     }
 
     /// Searches every text, as a view between bytes outside ASCII, over every range: OnePass
-    /// reports what BitState reports, for a boolean search, group zero, and `captureSlotCount`
-    /// slots.
-    static void assertOnePassAgreesWithBitState(String pattern, Prog program, int captureSlotCount, List<byte[]> texts, String label)
+    /// reports what BitState reports, or the NFA for a program that cannot run BitState, for a
+    /// boolean search, group zero, and `captureSlotCount` slots.
+    static void assertOnePassAgreesWithBitStateOrNfa(String pattern, Prog program, int captureSlotCount, List<byte[]> texts, String label)
     {
         for (byte[] text : texts) {
             Slice context = paddedView(text);
@@ -75,12 +75,12 @@ final class TestingEngineAgreement
                     for (Prog.MatchKind matchKind : List.of(Prog.MatchKind.FIRST_MATCH, Prog.MatchKind.LONGEST_MATCH, Prog.MatchKind.FULL_MATCH)) {
                         for (int slots : new int[] {0, 2, captureSlotCount}) {
                             int[] onePass = slots == 0 ? null : new int[slots];
-                            int[] bitState = slots == 0 ? null : new int[slots];
-                            boolean expected = BitState.search(program, context, start, end, true, matchKind, bitState);
+                            int[] reference = slots == 0 ? null : new int[slots];
+                            boolean expected = program.canBitState() ? BitState.search(program, context, start, end, true, matchKind, reference) : Nfa.search(program, context, start, end, true, matchKind, reference);
                             String description = "%s on %s [%s, %s) %s, %s slots, %s".formatted(pattern, hex, start, end, matchKind, slots, label);
                             assertThat(OnePass.search(program, context, start, end, true, matchKind, onePass)).as(description).isEqualTo(expected);
                             if (expected && slots != 0) {
-                                assertThat(onePass).as(description).containsExactly(bitState);
+                                assertThat(onePass).as(description).containsExactly(reference);
                             }
                         }
                     }

@@ -247,7 +247,7 @@ public class TestJavaRegexp
         for (Map.Entry<String, Integer> entry : Map.of("(a+)\\b( *)", 6, "\\B(.)", 4, "(?U)\\b(.)\\b", 4).entrySet()) {
             Prog program = compileJavaProgram(entry.getKey(), false);
             assertThat(program.isOnePass()).as(entry.getKey()).isTrue();
-            TestingEngineAgreement.assertOnePassAgreesWithBitState(entry.getKey(), program, entry.getValue(), WORD_BOUNDARY_TEXTS, "Java");
+            TestingEngineAgreement.assertOnePassAgreesWithBitStateOrNfa(entry.getKey(), program, entry.getValue(), WORD_BOUNDARY_TEXTS, "Java");
         }
 
         // Each pattern, compiled once, finds what the JDK finds beside characters outside ASCII,
@@ -307,7 +307,7 @@ public class TestJavaRegexp
         for (Map.Entry<String, Integer> entry : Map.of("^(a+)$", 4, "^([A-Z]+);([^;]*)$", 6, "^(a*)(\\n??)$", 6, "^(a+)(\\r??)(\\n??)$", 8, "^(a*?)\\Z", 4).entrySet()) {
             Prog program = compileJavaProgram(entry.getKey(), false);
             assertThat(program.isOnePass()).as(entry.getKey()).isTrue();
-            TestingEngineAgreement.assertOnePassAgreesWithBitState(entry.getKey(), program, entry.getValue(), texts, "Java");
+            TestingEngineAgreement.assertOnePassAgreesWithBitStateOrNfa(entry.getKey(), program, entry.getValue(), texts, "Java");
         }
 
         // The capture search of the Unicode character data line benchmark runs on OnePass, not
