@@ -280,7 +280,7 @@ class TestFleet(unittest.TestCase):
                  "warmupTime": "1 s", "measurementTime": "1 s", "threads": 1, "mode": "avgt",
                  "primaryMetric": {"scoreUnit": "ns/op", "rawData": [[100] * 10 for _ in range(5)]},
                  "secondaryMetrics": {"gc.alloc.rate.norm": {
-                     "scoreUnit": "B/op", "rawData": [[0] * 10 for _ in range(5)]}}}]
+                     "score": 0, "scoreUnit": "B/op", "rawData": [[0] * 10 for _ in range(5)]}}}]
 
     @staticmethod
     def write_partition_results(partition, result, inputs, platform, instance_type, instance_id, jdk="JDK25",
@@ -611,11 +611,12 @@ class TestFleet(unittest.TestCase):
         self.assertEqual(sorted([bundle, changed]), sorted(bundles.iterdir()))
 
     def run_campaign(self, measured=lambda platform, partition: {}, directories=None,
-                     classes=lambda platform, replica: "c" * 64 if platform == "r9g" else "d" * 64):
+                     classes=lambda platform, replica: "c" * 64 if platform == "r9g" else "d" * 64,
+                     campaign="language"):
         """Accept every unit of the plans of one suite, by default a two-language plan, at replicas 1 to 3 on both
         platforms, as a primary campaign does, with one synthetic worker per replica and platform running all
-        its units, each unit's groups in one lease. classes names the SHA-256 of the classes archive each host
-        installed, by default one per platform."""
+        its units, each unit's groups in one lease, in a result root of its own for each campaign ID. classes names
+        the SHA-256 of the classes archive each host installed, by default one per platform."""
         if directories is None:
             manifest = collection.load(self.source / "manifest.json")
             fleet.prepare(self.source, self.directory, selection=[(manifest["cases"][0]["id"], "java"),
@@ -624,13 +625,14 @@ class TestFleet(unittest.TestCase):
         plan = collection.load(directories[0] / "plan.json")
         units = sorted((unit_id, directory)
                        for directory in directories for unit_id in fleet.work_units.load(directory))
-        result_root = self.root / "campaign"
+        result_root = self.root / "campaign" / campaign
         receipts = []
         for platform, architecture in (("r9g", "arm"), ("r8i", "intel")):
             allocation = plan["platform_allocations"][platform]
             for replica in ("1", "2", "3"):
                 host = f"{platform}-{replica}"
-                environment = {"platform": platform, "campaign_architecture": architecture,
+                environment = {"baseline_campaign": campaign, "platform": platform,
+                               "campaign_architecture": architecture,
                                "instance_type": allocation["instance_type"],
                                "logical_cpu_count": str(allocation["vcpus"]), "instance_id": f"i-{host}",
                                "host_epoch": str(len(receipts) + 1)}

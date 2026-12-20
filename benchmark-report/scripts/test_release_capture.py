@@ -244,6 +244,10 @@ class TestReleaseCapture(unittest.TestCase):
                                               release_capture.BASELINE)
             lifecycle = collection.prepare(root / 'lifecycle')
             rows = release_capture.baseline_rows(reduction, lifecycle)
+            # Two lifecycle exports' definitions of a case its Trino-operations rows read must agree.
+            changed = [{**case, 'family': 'changed'} for case in lifecycle['cases']]
+            with self.assertRaisesRegex(ValueError, 'define the family or input size of everyday/.* differently'):
+                release_capture.baseline_rows(reduction, {'cases': lifecycle['cases'] + changed})
             # Every population imports on both platforms, though each worker ran several units of a shard.
             populations = ('trino-operations', 'like', 'specialized-patterns', 'applications', 'diagnostics-and-stress')
             self.assertEqual({(platform, population) for platform in ('r8i', 'r9g') for population in populations},
@@ -334,6 +338,37 @@ class TestReleaseCapture(unittest.TestCase):
                 plan.write_text(json.dumps({'release_version': version, 'baseline': {'reduction': str(reduction)}}))
                 with self.subTest(version=version, proven=proven), self.assertRaisesRegex(ValueError, message):
                     release_capture.build(plan)
+
+    def test_targeted_remeasure_takes_each_comparison_from_one_export(self):
+        collector = {'candidate_ref': 'refs/benchmarks/r1/release', 'candidate_commit': 'c' * 40,
+                     'archive_sha256': 'e' * 64}
+        manifest = {'suite': 'language-bulk', 'cases': [{'id': 'a'}, {'id': 'b'}]}
+        first = ('r1', collector, manifest, [('a', 'java'), ('b', 'java')])
+        # Another campaign froze the same collector build under its own ref, and its manifest, which measured only
+        # Rust's a, defines the b it did not measure otherwise.
+        second = ('r2', {**collector, 'candidate_ref': 'refs/benchmarks/r2/release'},
+                  {**manifest, 'cases': [{'id': 'a'}, {'id': 'b', 'reason': 'changed'}]}, [('a', 'rust')])
+        self.assertEqual(({('language-bulk', 'a', 'java'): 'r1', ('language-bulk', 'b', 'java'): 'r1',
+                           ('language-bulk', 'a', 'rust'): 'r2'},
+                          [manifest, {'suite': 'language-bulk', 'cases': [{'id': 'a'}]}]),
+                         release_capture.combine_exports([first, second]))
+        cases = (
+            (second[2], [('b', 'java')], {},
+             'language-bulk/b rows of java come from two exports, of campaigns r1 and r2'),
+            (second[2], second[3], {'archive_sha256': '0' * 64}, 'pins two collectors for language-bulk'),
+        )
+        for other, pairs, pin, message in cases:
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                release_capture.combine_exports([first, ('r2', {**second[1], **pin}, other, pairs)])
+
+    def test_baseline_reads_lifecycle_cases_from_every_lifecycle_export(self):
+        first = {'suite': 'language-lifecycle', 'cases': [{'id': 'a', 'family': 'f', 'input_bytes_per_operation': 1}]}
+        # Another export's manifest defines b too, and a otherwise; only a Trino-operations row reading a refuses it.
+        second = {'suite': 'language-lifecycle', 'cases': [{**first['cases'][0], 'family': 'g'},
+                                                            {'id': 'b', 'family': 'g', 'input_bytes_per_operation': 2}]}
+        bulk = {'suite': 'language-bulk', 'cases': [{'id': 'c'}]}
+        self.assertEqual({'cases': first['cases'] + second['cases']},
+                         release_capture.lifecycle_cases([bulk, first, second]))
 
     def test_import_requires_every_case_and_lifecycle_operation(self):
         bulk = {'suite': 'language-bulk', 'cases': [{'id': f'bulk-{index}'} for index in range(238)]}
@@ -432,6 +467,42 @@ class TestReleaseCapture(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, message):
                         imported(imported_items, change)
+
+    def test_targeted_capture_names_each_rows_ledger_campaign(self):
+        fixture = test_fleet.TestFleet()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        root = fixture.root
+        case = collection.load(fixture.source / 'manifest.json')['cases'][0]['id']
+        # Two campaigns of a candidate build each re-measured another language of the suite's case.
+        items, receipts = [], []
+        for campaign, language in (('remeasure.java', 'java'), ('remeasure.trino', 'trino')):
+            directory = root / campaign
+            release_capture.fleet.prepare(fixture.source, directory, selection=[(case, language)])
+            result_root, accepted = fixture.run_campaign(directories=[directory], campaign=campaign)
+            export = result_root / 'language-lifecycle-results.json'
+            release_capture.fleet.aggregate(directory, result_root, export)
+            items.append({'plan': str(directory), 'export': str(export)})
+            receipts.extend(accepted)
+        pin = root / 'candidate/provenance.tsv'
+        pin.parent.mkdir()
+        identity = release_capture.load(items[0]['export'])['candidate']
+        pin.write_text('candidate_commit\troot_tree\tengine_tree\tarchive_sha256\n' + '\t'.join(
+            (identity['source_commit'], identity['source_tree'], receipts[0]['engine_tree'],
+             receipts[0]['candidate_archive_sha256'])) + '\n')
+        reduction = root / 'reduction'
+        reduction.mkdir()
+        (reduction / 'summary.json').write_text(json.dumps({'release_version': ''}))
+        (reduction / 'output-checksums.tsv').write_text('')
+        paths = root / 'campaign-paths.json'
+        paths.write_text(json.dumps({'release_version': '2.4', 'candidate_provenance': str(pin), 'language': items,
+                                     'baseline': {'reduction': str(reduction), 'campaign_id': 'remeasure.release'}}))
+        # The baseline's own checks have tests of their own; this capture re-measured no baseline row.
+        with patch.object(release_capture, 'archived_tables'), patch.object(release_capture, 'validate_baseline'), \
+                patch.object(release_capture, 'baseline_rows', return_value=[]):
+            report = release_capture.build(paths, targeted=True)
+        self.assertEqual({('java', 'remeasure.java'), ('trino', 'remeasure.trino')},
+                         {(row['language'], row['measurementSource']['campaign_id']) for row in report['rows']})
 
     def test_rejects_missing_hosts_or_acceptance_receipts(self):
         self.data['hosts'].pop()

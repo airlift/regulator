@@ -186,7 +186,7 @@ for the same release. Add these options to the capture command.
 
 | Option | Input |
 |---|---|
-| `--targeted-remeasure` | Second paths file. Include at least one language plan. It may select cases. `baseline.shards` selects baseline shards and defaults to all. Include lifecycle inputs for Trino operations. |
+| `--targeted-remeasure` | Second paths file. Include at least one language plan. It may select cases. Several exports of one suite, each from its own campaign, may share the work if each comparison comes from one export. `baseline.shards` selects baseline shards and defaults to all. Include lifecycle inputs for Trino operations. |
 | `--replaced-rows` | TSV with `id`, `language`, `platform` and `memoryMode`. Each key must occur in both campaigns. |
 | `--control-rows` | Optional TSV with the same columns for measured controls whose base results stay in place. |
 
@@ -199,7 +199,9 @@ and paired single-use and reused operations.
 
 Require three independent hosts per row. Replacements use different hosts
 from their originals. `sources` keeps the base identity. Each replacement
-records `measurementSource` and `originalResult`. The published
+records `measurementSource`, naming the campaign that measured it, and
+`originalResult`. Rows the report compares come from one campaign.
+`provenance.targetedRemeasure.campaignIds` lists the replacements' campaigns. The published
 `provenance.targetedRemeasure.replacedRowKeys` lists only visible replacements.
 If all replacements are hidden, the publication identifies the base build alone.
 

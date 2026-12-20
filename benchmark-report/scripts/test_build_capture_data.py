@@ -136,6 +136,20 @@ class TestBuildCaptureData(unittest.TestCase):
         self.assertEqual(sorted(map(list, replaced)), publication['provenance']['targetedRemeasure']['replacedRowKeys'])
         report_data.validate_report(publication)
         report_data.validate_publication_scope(publication, [])
+        # A second language export of the suite, from a campaign of its own, measured Rust's rows: each replaced row
+        # names the campaign that measured it.
+        rust = [{**row, 'measurementSource': {'campaign_id': 'remeasure.rust'}}
+                for row in candidate_campaign('c' * 40, 'd' * 40, 'remeasure.main')['rows']
+                if row_key(row)[:2] == ('fixture/execute', 'rust')]
+        exports = replace_remeasured_rows(base, {**remeasure, 'rows': remeasure['rows'] + rust},
+                                          [*replaced, *map(row_key, rust)], [control])
+        self.assertEqual({row_key(row): 'remeasure.rust' if row['language'] == 'rust' else 'remeasure.main'
+                          for row in [*remeasure['rows'], *rust] if row_key(row) != control},
+                         {row_key(row): row['measurementSource']['campaign_id']
+                          for row in exports['rows'] if 'measurementSource' in row})
+        publication = publication_data(exports)
+        self.assertEqual(['remeasure.main', 'remeasure.rust'], publication['provenance']['targetedRemeasure']['campaignIds'])
+        report_data.validate_report(publication)
 
         def without(campaign, key):
             return {**campaign, 'rows': [row for row in campaign['rows'] if row_key(row) != key]}
@@ -153,6 +167,11 @@ class TestBuildCaptureData(unittest.TestCase):
                     row['population'] = 'specialized-patterns'
         specialized[0]['rows'] += [{**row, 'id': row['id'] + '/generated', 'caseId': row['caseId'] + '/generated'}
                                    for row in specialized[0]['rows'] if row_key(row) in replaced]
+        # Both variants are replaced, each measured by another campaign.
+        variants = copy.deepcopy(specialized)
+        generated = [{**row, 'measurementSource': {'campaign_id': 'remeasure.generated'}}
+                     for row in variants[0]['rows'] if row['id'].endswith('/generated')]
+        variants[1]['rows'] += generated
         # The replaced rows measure a literal probe's uniform distribution, whose tuned one stays in the base campaign.
         probe = copy.deepcopy(base), copy.deepcopy(remeasure)
         for campaign in probe:
@@ -199,6 +218,8 @@ class TestBuildCaptureData(unittest.TestCase):
             ('released-artifact re-measure', base, released_artifact(remeasure), replaced, [control],
              "another candidate build's"),
             ('specialized variant split', *specialized, replaced, [control], 'leave 4 base rows the report compares'),
+            ('specialized variants from two campaigns', *variants, [*replaced, *map(row_key, generated)], [control],
+             'take 4 comparisons from two campaigns'),
             ('literal-probe pair split', *probe, replaced, [control], 'leave 4 base rows the report compares'),
             ('application control split', *filtered, replaced, [control], 'leave 4 base rows the report compares'),
             ('application filtered split', *loop, loop_replaced, [control], 'leave 4 base rows the report compares'),

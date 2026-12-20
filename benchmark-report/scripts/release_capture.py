@@ -246,6 +246,37 @@ def language_receipts(items, plans):
              if receipt['shard_id'] == plans[Path(item['plan'])]['shard_id']] for item in items]
 
 
+def combine_exports(exports):
+    """The campaign that measured each (suite, case, language) comparison, and each export's manifest with only the
+    cases it measured, from each language export's campaign, collector, manifest, and measured (case, language)
+    pairs. A targeted re-measure may split a suite's comparisons among exports of several campaigns, each pinning
+    one collector build under its own campaign's ref, but no comparison may come from two."""
+    exports = list(exports)
+    owners, builds, manifests = {}, {}, []
+    for index, (campaign, collector, manifest, pairs) in enumerate(exports):
+        suite = manifest['suite']
+        build = {key: value for key, value in collector.items() if key != 'candidate_ref'}
+        if builds.setdefault(suite, build) != build:
+            raise ValueError(f'the targeted re-measure pins two collectors for {suite}')
+        for case, language in pairs:
+            other = owners.setdefault((suite, case, language), index)
+            if other != index:
+                raise ValueError(f'the {suite}/{case} rows of {language} come from two exports, of campaigns '
+                                 f'{exports[other][0]} and {campaign}')
+        # Another export's definition of a case this one did not measure never replaces this one's.
+        measured = {case for case, _ in pairs}
+        manifests.append({**manifest, 'cases': [case for case in manifest['cases'] if case['id'] in measured]})
+    return {comparison: exports[index][0] for comparison, index in owners.items()}, manifests
+
+
+def lifecycle_cases(manifests):
+    """Every lifecycle export's lifecycle cases, for the Trino-operations baseline rows. A targeted re-measure's
+    lifecycle exports may define a case otherwise; baseline_rows refuses a row whose case they define with two
+    families or input sizes."""
+    return {'cases': [case for manifest in manifests if manifest['suite'] == 'language-lifecycle'
+                      for case in manifest['cases']]}
+
+
 def build(plan_path, targeted=False):
     """Import a campaign of the plan's release JAR, or, when its baseline reduction proved no release, of the
     candidate build its baseline collector names.
@@ -272,6 +303,8 @@ def build(plan_path, targeted=False):
     collectors = {}
     combined = {'hosts': [], 'observations': [], 'comparisons': [], 'harness_overhead': []}
     manifests, exports, selection = [], [], []
+    # Each export's campaign, collector, manifest, and the comparisons it measured.
+    sources = []
     # Each plan's capture ran at the memory budgets its manifest recorded.
     plans = {Path(item['plan']): fleet.validate(Path(item['plan']), recorded_budgets=True) for item in plan['language']}
     for item, receipts in zip(plan['language'], language_receipts(plan['language'], plans)):
@@ -282,14 +315,16 @@ def build(plan_path, targeted=False):
             raise ValueError('language export changed the frozen plan')
         manifest = load(directory / 'source/manifest.json')
         collector = load_collector(item, plan, engine_tree)
-        if manifest['suite'] in collectors:
+        suite = manifest['suite']
+        if suite in collectors and not targeted:
             raise ValueError('release capture repeats a language suite')
-        collectors[manifest['suite']] = collector
+        collectors.setdefault(suite, collector)
         normalized = normalize_language(data, manifest, release, engine_tree, collector, receipts,
                                         work_units.load(directory), targeted)
         pairs = (frozen['selection'] if 'selection' in frozen else
                  [(case['id'], language) for case in manifest['cases'] for language in case['mappings']])
-        selection.extend((manifest['suite'], case, language) for case, language in pairs)
+        selection.extend((suite, case, language) for case, language in pairs)
+        sources.append((receipts[0]['campaign_id'], collector, manifest, pairs))
         for key in combined:
             combined[key].extend(normalized[key])
         manifests.append(manifest)
@@ -306,10 +341,15 @@ def build(plan_path, targeted=False):
                           archived_tables(collector_pin(baseline, plan), collector, Path(tables)),
                           baseline.get('shards') if targeted else None)
     reduction = Path(baseline['reduction'])
-    rows = language_rows(combined, manifests, selection=selection, platforms=CURRENT_PLATFORMS)
+    campaigns, measured = combine_exports(sources)
+    rows = language_rows(combined, measured, selection=selection, platforms=CURRENT_PLATFORMS)
+    if targeted:
+        # A replaced row names the campaign that measured it.
+        for row in rows:
+            row['measurementSource'] = {
+                'campaign_id': campaigns[row['id'].split('/', 1)[0], row['caseId'], row['language']]}
     # Only Trino-operations baseline rows read the lifecycle cases, and refuse to import without them.
-    lifecycle = next((manifest for manifest in manifests if manifest['suite'] == 'language-lifecycle'),
-                     {'cases': []})
+    lifecycle = lifecycle_cases(manifests)
     # The current baseline already includes all LIKE lifecycle shards.
     rows.extend(baseline_rows(reduction, lifecycle))
     report = {'schemaVersion': 2,

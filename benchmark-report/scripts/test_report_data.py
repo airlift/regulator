@@ -13,7 +13,7 @@ from pathlib import Path
 
 from test_language_data import report_fixture
 from build_capture_data import write_report
-from language_data import CURRENT_PLATFORMS, LANGUAGES, RELEASE_1_0_LANGUAGES, RELEASE_1_0_PLATFORMS
+from language_data import CURRENT_PLATFORMS, LANGUAGES, RELEASE_1_0_LANGUAGES, RELEASE_1_0_PLATFORMS, comparison_group
 
 
 MODULE_PATH = Path(__file__).with_name("report_data.py")
@@ -370,6 +370,25 @@ class TestReportData(unittest.TestCase):
         def unreleased(report):
             del report['sources']['releaseVersion'], report['publicationScope']
 
+        def replaced_from(*campaigns, rows=lambda report: compared(report)):
+            # Rows the re-measure replaced, each from its campaign, by default a compared lifecycle pair's.
+            def change(report):
+                remeasure = report['provenance']['targetedRemeasure']
+                for row, campaign in zip(rows(report), campaigns):
+                    original = copy.deepcopy(row['result'])
+                    for host in original['hosts']:
+                        host['instanceId'] = f"base-{host['instanceId']}"
+                    row.update(measurementSource={**build, 'campaign_id': campaign}, originalResult=original)
+                    remeasure['replacedRowKeys'].append(list(report_data.publication_data.row_key(row)))
+                remeasure['campaignIds'] = sorted({build['campaign_id'], *campaigns})
+            return change
+
+        def compared(report):
+            groups = {}
+            for row in report['rows']:
+                groups.setdefault(comparison_group(row), []).append(row)
+            return next(rows for group, rows in groups.items() if group is not None)
+
         cases = (
             ('final publication', final, lambda report: report.update(publication=preliminary['publication']),
              'must not carry publication metadata'),
@@ -408,6 +427,25 @@ class TestReportData(unittest.TestCase):
              lambda report: report['rows'][1].update({field: report['rows'][0][field]
                                                       for field in ('measurementSource', 'originalResult')}),
              'outside the replaced-row inventory'),
+            ('mixed comparison from two campaigns', mixed, replaced_from('remeasure.main', 'remeasure.other'),
+             'the replaced rows take 1 comparison from two campaigns'),
+            ('mixed comparison keeping a base row', mixed, replaced_from('remeasure.main'),
+             'the replaced rows take 1 comparison from two campaigns'),
+            # Another memory mode or platform of the replaced row's case and language, which no comparison pairs.
+            ('mixed case and language from two campaigns', mixed,
+             replaced_from('remeasure.other', rows=lambda report: [next(
+                 row for row in report['rows'][1:] if comparison_group(row) is None and
+                 (row['caseId'], row['language']) == (report['rows'][0]['caseId'], report['rows'][0]['language']))]),
+             'rows of 1 case and language pair come from two campaigns'),
+            ('mixed inventory naming an unused campaign', mixed,
+             lambda report: report['provenance']['targetedRemeasure'].update(
+                 campaignIds=['remeasure.main', 'remeasure.unused']),
+             'campaign inventory differs from its replaced rows'),
+            # Baseline rows come from the re-measure's own campaign, whatever its language exports' campaigns.
+            ('mixed baseline row from a language campaign', mixed,
+             replaced_from('remeasure.other', rows=lambda report: [row for row in report['rows']
+                                                                    if row['source'] == 'baseline']),
+             r'replaced row \d+ must name the targeted re-measure build'),
             ('mixed original copies the new result', mixed,
              lambda report: report['rows'][0].update(originalResult=copy.deepcopy(report['rows'][0]['result'])),
              'not the base campaign evidence'),
