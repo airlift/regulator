@@ -958,7 +958,8 @@ and kind, shared by every thread searching the pattern.
   boundaries (Rust outside byte mode, RE2 UTF-8 with
   `setUtf8EmptyMatchBoundaries` and no `\C`) gives the continuation bytes a
   byte class of their own, at most one more class, which its state rows and DFA
-  admission pay for. Its reverse DFA
+  admission pay for. A reverse DFA that can quit on a non-ASCII byte skips
+  that class, since it quits or reads the text there. Its reverse DFA
   marks a consumed continuation byte in a state bit, except a reverse DFA with
   decoding word assertions, which reads that byte from the text. See
   [Empty Assertions On Character Boundaries](../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries).

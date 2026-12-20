@@ -379,6 +379,11 @@ public class TestRustRegexp
                 TestingEngineAgreement.assertDfaAgreesWithNfa(pattern, forward, reverse, LEAD_TEXTS, "bytes " + bytes);
             }
         }
+        // Its reverse DFA reads the text beside every byte outside ASCII, so the ASCII \B adds no
+        // class there for the continuation bytes.
+        Prog reverseBoundaries = compileRustProgram("\\b|(?-u:\\B)", RustRegexp.Options.defaults(), true);
+        assertThat(reverseBoundaries.emptyAssertionsStayOnCharacterBoundaries()).isTrue();
+        assertThat(reverseBoundaries.dumpByteMap()).isEqualTo(compileRustProgram("\\b", RustRegexp.Options.defaults(), true).dumpByteMap());
     }
 
     @Test

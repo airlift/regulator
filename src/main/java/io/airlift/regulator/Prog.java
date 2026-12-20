@@ -884,9 +884,10 @@ final class Prog
     /// [Re2.Options#setUtf8EmptyMatchBoundaries(boolean)] and no `\C`, have the rule; it is
     /// recorded only when the program holds one of the assertions. Set by the compiler before
     /// [#computeByteMap(boolean)], which then keeps the continuation bytes out of every class of
-    /// the bytemap that holds another byte, but not out of the classes OnePass uses, and drops
-    /// the program's BitState lists, so [#canBitState()] is false and BitState's loop carries
-    /// nothing for the rule; the NFA and OnePass apply it.
+    /// the bytemap that holds another byte, except in the classes OnePass uses and in a reversed
+    /// program that [#dfaQuitsOnNonAscii()], whose DFA quits or reads the text there instead. It
+    /// also drops the program's BitState lists, so [#canBitState()] is false and BitState's loop
+    /// carries nothing for the rule; the NFA and OnePass apply it.
     public boolean emptyAssertionsStayOnCharacterBoundaries()
     {
         return emptyAssertionsStayOnCharacterBoundaries;
@@ -3673,7 +3674,10 @@ final class Prog
         // same one, and this adds at most one class. OnePass reads the rule from the text and
         // keeps the classes without that split, so the split costs its tables nothing. Classes
         // are numbered by first appearance, so when the split adds no class both maps are equal.
-        if (emptyAssertionsStayOnCharacterBoundaries) {
+        // A reverse DFA that can quit on a byte outside ASCII, when a state needs an assertion,
+        // quits or reads the text beside such a byte (see Dfa.FLAG_LAST_CONTINUATION), so its
+        // classes need no split either.
+        if (emptyAssertionsStayOnCharacterBoundaries && !(reversed && dfaQuitsOnNonAscii())) {
             if (runsOnePass && !reversed) {
                 onePassBytemap = new byte[256];
                 builder.build(onePassBytemap, outRange);
