@@ -240,7 +240,7 @@ The [README summary](../README.md#performance) puts Regulator ahead of every
 comparator on Graviton with native access and reused patterns. Those are
 geometric means, and the
 [benchmark report](https://airlift.github.io/regulator/benchmarks/) shows the
-rows where a comparator is faster. In the Regulator 2.3 preliminary results
+rows where a comparator is faster. In the Regulator 2.4 preliminary results
 below, ratios give Regulator's time divided by the comparator's time, with
 native access enabled.
 
@@ -249,9 +249,9 @@ native access enabled.
   row against the crate is a Regulator win or a tie. A single `find` on a short
   everyday row is the clearest everyday loss. On Graviton the crate is clearly
   faster on 4 of the 14 everyday patterns (`delimiter`, `email`, `logLevel`,
-  and `whitespace`), where Regulator takes 1.4 to 3.5× as long, the most on
+  and `whitespace`), where Regulator takes 1.4 to 3.6× as long, the most on
   `logLevel` and `delimiter`. On Intel the crate is clearly faster on the same
-  four and on `keyValue` (1.25×). The benchmark asks for the first match's
+  four and on `keyValue` (1.27×). The benchmark asks for the first match's
   bounds with `findInto`. On those four patterns this can run a forward DFA
   and sometimes a reverse DFA. The benchmark's `contains` and `count`
   operations and matcher iteration can use specialized paths, such as a
@@ -267,15 +267,15 @@ native access enabled.
   as the report's harness overhead table shows, so they explain little of
   these gaps.
 - **Text processing against the Rust crate.** Of 104 text-processing rows on
-  Graviton, the crate is clearly faster on 2 and Regulator on 32; most of the
+  Graviton, the crate is clearly faster on 2 and Regulator on 31; most of the
   rest are ties. On Intel the crate is clearly faster on those same two rows
   and on `wild/bibleref/line`. On each platform the 104 rows exclude the two
   incompatible Sherlock workloads.
-  - `wild/bibleref/short` (1.50× on Graviton, 1.90× on Intel) and
-    `curated/11-unstructured-to-json/extract` (1.37×, 1.35×) involve
+  - `wild/bibleref/short` (1.50× on Graviton, 1.95× on Intel) and
+    `curated/11-unstructured-to-json/extract` (1.35× on both) involve
     capture searches on the bounded backtracker (BitState), which steps
     through character-class runs one byte at a time.
-  - `wild/bibleref/line` (a modest 1.24× on Graviton, 1.41× on Intel) runs
+  - `wild/bibleref/line` (a modest 1.25× on Graviton, 1.41× on Intel) runs
     a capture search on each line. The matcher is reused, but each line
     requires a reset and a new search.
 - **Other comparators.** On the report's everyday, text and stress rows
@@ -285,13 +285,13 @@ native access enabled.
   capture-heavy text workloads, such as
   `curated/11-unstructured-to-json/extract` (2.7 to 3.4×) and
   `wild/bibleref/short` (1.6 to 2.3×). It is also faster on a greedy `.*` over
-  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.7×) and on a
+  a whole book (`imported/sherlock/everything-greedy`, 3.2 to 4.8×) and on a
   single `find` with `delimiter` or with `whitespace`. Joni is clearly faster
   on `imported/rsc/no-exponential` and, on Intel, `wild/bibleref/short`.
 - **Adversarial patterns.** Rows built to stress backtracking engines are
   mostly large Regulator wins, but `imported/rsc/no-exponential` runs faster
   on the crate (2.1× on Graviton, 2.4× on Intel), native RE2 (1.8×, 1.9×), and
-  Joni (3.6×, 2.9×). Regulator's candidate search verifies, falls back, and
+  Joni (3.6×, 3.0×). Regulator's candidate search verifies, falls back, and
   reads the input forward again. Summing the spans in its 25-byte input also
   builds a Regulator matcher for each call. The Joni harness does too.
   These timings include matcher setup without isolating its cost.
@@ -307,7 +307,7 @@ native access enabled.
   The report also builds uap-core's user-agent parsers, each compiling all the
   browser rules or all the OS rules. Excluding the Regulator loop rows
   (a control that tries the rules in order without the prefilter),
-  a build takes 66 to 560× as long as with the JDK, 11 to 63× as long as
+  a build takes 66 to 600× as long as with the JDK, 11 to 64× as long as
   with Joni, and 1.1 to 1.4× as long as with native RE2. Once built,
   Regulator parses a whole uap-core test file faster than all three.
 - **Warm-up.** The report measures steady-state performance after JIT
