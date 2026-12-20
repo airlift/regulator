@@ -18,6 +18,11 @@ import com.sun.management.ThreadMXBean;
 import io.airlift.slice.Slice;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
+import org.openjdk.jol.datamodel.Model64;
+import org.openjdk.jol.info.ClassLayout;
+import org.openjdk.jol.info.GraphLayout;
+import org.openjdk.jol.layouters.HotSpotLayouter;
+import org.openjdk.jol.util.Multiset;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
@@ -192,6 +197,25 @@ public class TestCompilerAllocations
         assertThat(Compiler.maxFlattenedInstructions(Long.MAX_VALUE)).isEqualTo((1 << 28) - 1);
         assertThat(Compiler.maxFlattenedInstructions(0)).isEqualTo((1 << 28) - 1);
         assertThat(Compiler.maxFlattenedInstructions(96L << 20)).isEqualTo(((96L << 20) - Compiler.PROGRAM_OVERHEAD_BYTES) / Compiler.FLATTENED_INSTRUCTION_BYTES);
+    }
+
+    @Test
+    public void testProgramOverheadCoversTheProgramWithoutCompressedReferences()
+    {
+        // The fixed overhead is sized without compressed references, which hold the most, so
+        // whatever layout this JVM uses, the program object and its atomic fields are measured as
+        // a JVM lays them out without compressed references and with compressed class pointers.
+        // The other 2,160 bytes of the overhead are arrays and flattening's scratch, so a field
+        // that grows these objects must raise the overhead by as much.
+        HotSpotLayouter uncompressedReferences = new HotSpotLayouter(new Model64(false, true), Runtime.version().feature());
+        ParseResult parsed = RegexpParser.parse(utf8Slice("a"), Regexp.LIKE_PERL);
+        Prog program = Compiler.compileNormalizedForBenchmark(parsed.regexp(), false, 64 << 20, Compiler.CompileStage.OPTIMIZED, Compiler.Dialect.RE2, parsed.caseFolding());
+        Multiset<Class<?>> types = GraphLayout.parseInstance(program).getClassCounts();
+        long objectBytes = types.keys().stream()
+                .filter(type -> !type.isArray())
+                .mapToLong(type -> types.count(type) * ClassLayout.parseClass(type, uncompressedReferences).instanceSize())
+                .sum();
+        assertThat(objectBytes).isEqualTo(Compiler.PROGRAM_OVERHEAD_BYTES - 2_160);
     }
 
     @Test

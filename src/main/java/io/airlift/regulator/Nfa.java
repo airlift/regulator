@@ -597,13 +597,13 @@ final class Nfa
         int boundedPassSlots = largestSlotCount(prog, boundedPassBytes(prog, true), allowance);
         if (boundedPassSlots < 4) {
             // The compiler admits a flattened program of P instructions only when the forward
-            // share, which is the allowance, holds 2,688 + 49P bytes. Instruction 0 is FAIL, so
+            // share, which is the allowance, holds 2,728 + 49P bytes. Instruction 0 is FAIL, so
             // the thread bound is at most P and the stack at most max(8, 2P - 1) slots, and an
             // int[n] takes at most 20 + 4n bytes. A pass of four slots then takes at most
             // max(96P + 720, 80P + 784) bytes: 32P + 32 of slots, 448 of objects, 24P + 120 of
             // queues, max(96, 16P + 32) of stacks, 16P + 72 of thread tables, and 8P + 16 of
-            // rewritten words. That fits the share for P <= 41, so no program the compiler admits
-            // of at most 41 instructions reaches this rejection. A program of two slots needs one
+            // rewritten words. That fits the share for P <= 42, so no program the compiler admits
+            // of at most 42 instructions reaches this rejection. A program of two slots needs one
             // pass of them without rewritten words, which is smaller still, so it reaches this
             // rejection only when that pass does not fit. A larger program's pass can outgrow the
             // share, as the slots, queues and stacks take more per instruction than the flatten
