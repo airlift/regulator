@@ -650,9 +650,6 @@ final class BitState
                         }
                         case OP_EMPTY_WIDTH -> {
                             int empty = EmptyOp.contextFlags(context, position, payload);
-                            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
-                                empty &= ~EmptyOp.assertionsFailingInsideCharacter(context, position);
-                            }
                             if ((payload & ~empty) != 0) {
                                 id = nextInList(last, id);
                                 break;

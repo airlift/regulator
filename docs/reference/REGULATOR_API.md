@@ -910,7 +910,9 @@ default), compilation and matching enforce these limits and thresholds.
   visited bitmap up to 256 KiB (upstream RE2 caps at 256 Kibit); unanchored
   searches keep RE2's 256 Kibit bitmap. Compilation lowers BitState's text limit
   until its bitmap, capture slots, job stack, and objects fit within the forward
-  share.
+  share. A program with the rule of
+  [Empty Assertions On Character Boundaries](../../REGULATOR_DECISIONS.md#empty-assertions-on-character-boundaries)
+  is not eligible; OnePass or the Pike NFA captures it.
 - **Bit-parallel position automaton.** Admits bounded, assertion-free, non-empty
   forward programs without an end anchor and with 1 to 512 byte positions.
   Each fan-in group tests every word of state. Together the groups must

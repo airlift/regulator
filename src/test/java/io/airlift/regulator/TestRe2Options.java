@@ -482,7 +482,8 @@ public class TestRe2Options
         // \B is the one assertion that holds inside a character while failing at the boundaries
         // around it, so only a program with \B keeps its empty matches on character boundaries.
         // The others hold inside a character only where they also hold at the boundary after it,
-        // where the search that skipped the split finds its next match.
+        // where the search that skipped the split finds its next match. BitState does not apply
+        // the rule, so a program with it cannot run BitState.
         Re2.Options options = Re2.Options.defaults().setUtf8EmptyMatchBoundaries(true);
         Slice text = utf8("a\u2603\n\u2603b");
         List<BoundaryRuleCase> cases = List.of(
@@ -498,13 +499,17 @@ public class TestRe2Options
                 new BoundaryRuleCase("x*|.+z", false, List.of("0:0", "1:1", "4:4", "5:5", "8:8", "9:9")));
         for (BoundaryRuleCase testCase : cases) {
             Re2 pattern = Re2.compile(utf8(testCase.pattern()), options);
-            assertThat(pattern.forwardProgramForDiagnostics().emptyAssertionsStayOnCharacterBoundaries()).as(testCase.pattern()).isEqualTo(testCase.ruled());
+            Prog program = pattern.forwardProgramForDiagnostics();
+            assertThat(program.emptyAssertionsStayOnCharacterBoundaries()).as(testCase.pattern()).isEqualTo(testCase.ruled());
+            assertThat(program.canBitState()).as(testCase.pattern()).isEqualTo(!testCase.ruled());
             assertThat(forEachMatchSpans(pattern, text)).as(testCase.pattern()).isEqualTo(testCase.spans());
         }
         // The DFA ends no match of \B|.+z inside ☃, so no search skips one and rescans what .+z
         // reads.
         Prog noBoundaryOrZ = Re2.compile(utf8("\\B|.+z"), options).forwardProgramForDiagnostics();
         assertThat(Dfa.search(noBoundaryOrZ, utf8("a\u2603"), false, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(4);
+        // Without the option, the same program runs BitState.
+        assertThat(Re2.compile(utf8("\\B|.+z")).forwardProgramForDiagnostics().canBitState()).isTrue();
 
         // With \C, the filter alone skips the split, so the empty match still shadows \C there
         RegexpMatcher anyByte = Re2.compile(utf8("\\B|\\C"), options).matcher(utf8("\u00E9"));
