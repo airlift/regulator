@@ -1112,12 +1112,12 @@ public class TestFixedWidthByteSpanMatcher
         // Each pattern compiles from the least maxMemory at which the route without a program
         // fits; below it neither the matcher nor a program fits. Up to 8 KiB the inner literal
         // search of a shing pattern does not fit, so the matcher is the route. The last pattern
-        // compiles a program only from a maxMemory beyond the 8 KiB checked here, so from 4921 it
+        // compiles a program only from a maxMemory beyond the 8 KiB checked here, so from 4981 it
         // compiles only on the route without one.
         Map<String, Long> minimumMaxMemory = Map.of(
-                "[a-z]shing", 4465L,
-                "\\d{4}-\\d{2}-\\d{2}", 4561L,
-                "[0-9a-fA-F]{8}shing[0-9a-fA-F]{12}", 4921L);
+                "[a-z]shing", 4525L,
+                "\\d{4}-\\d{2}-\\d{2}", 4621L,
+                "[0-9a-fA-F]{8}shing[0-9a-fA-F]{12}", 4981L);
         for (Map.Entry<String, Long> entry : minimumMaxMemory.entrySet()) {
             Slice expression = utf8Slice(entry.getKey());
             for (long maxMemory = 256; maxMemory <= 8192; maxMemory++) {
@@ -1131,7 +1131,7 @@ public class TestFixedWidthByteSpanMatcher
                 }
             }
         }
-        TrinoRegexp fallback = TrinoRegexp.compile(utf8Slice("[0-9a-fA-F]{8}shing[0-9a-fA-F]{12}"), TrinoRegexp.Options.defaults().setMaxMemory(4921));
+        TrinoRegexp fallback = TrinoRegexp.compile(utf8Slice("[0-9a-fA-F]{8}shing[0-9a-fA-F]{12}"), TrinoRegexp.Options.defaults().setMaxMemory(4981));
         assertThat(fallback.re2().forwardProgramForDiagnostics().start()).isZero();
 
         // The repetitions of a repeated group share its positions' ranges, so the matcher charges

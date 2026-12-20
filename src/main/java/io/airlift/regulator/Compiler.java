@@ -62,10 +62,11 @@ final class Compiler
     // fields, the 256-entry bytemap, the word array's least capacity of 16 words, and, while
     // flattening, the 256 hint colors, the first block of emitted words and the block directory,
     // and the scratch objects and their array headers. A program of three instructions peaks at
-    // 2,904 bytes while flattening, 2,688 past the per-instruction charge below, against 2,448
-    // with compressed references. A compiled program keeps less, as the scratch, the hint colors
-    // and the blocks go once it is flattened.
-    static final int PROGRAM_OVERHEAD_BYTES = 2688;
+    // 2,944 bytes while flattening, 2,728 past the per-instruction charge below, against 2,472
+    // with compressed references. The program object and its atomic fields take 568 of those
+    // bytes, so a field that grows them grows this too. A compiled program keeps less, as the
+    // scratch, the hint colors and the blocks go once it is flattened.
+    static final int PROGRAM_OVERHEAD_BYTES = 2728;
     private static final int DEFAULT_DFA_MEMORY = 1 << 20;
     // The heap a program holds per instruction until it is flattened. The compiler writes each
     // instruction as one packed word and keeps no instruction object, so references do not count:

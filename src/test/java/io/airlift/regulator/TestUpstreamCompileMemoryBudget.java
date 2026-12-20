@@ -57,9 +57,9 @@ public class TestUpstreamCompileMemoryBudget
                     .as("budget %s", budget)
                     .isInstanceOf(RegexpCompileMemoryLimitException.class);
         }
-        // The public option keeps two thirds of the budget for the forward program, so 4,032 reaches
-        // the overhead-only window and 4,033 through 4,138 the zero-instruction window.
-        for (long maxMemory = 4032; maxMemory - (maxMemory / 3) < oneInstruction; maxMemory++) {
+        // The public option keeps two thirds of the budget for the forward program, so 4,092 reaches
+        // the overhead-only window and 4,093 through 4,198 the zero-instruction window.
+        for (long maxMemory = 4092; maxMemory - (maxMemory / 3) < oneInstruction; maxMemory++) {
             long budget = maxMemory;
             assertThatThrownBy(() -> Re2.compile(Slices.utf8Slice("a"), Re2.Options.defaults().setMaxMemory(budget)))
                     .as("public budget %s", budget)
@@ -156,14 +156,14 @@ public class TestUpstreamCompileMemoryBudget
     public void testPrefixShiftsStayWithinForwardShare()
     {
         // A long leading literal whose first byte recurs keeps a shift table, configured after
-        // flattening from what the flatten charge left. At 187,384 bytes the flattened program
+        // flattening from what the flatten charge left. At 187,444 bytes the flattened program
         // fits its share but leaves too little for the table, so the compile fails rather than
-        // retain more than the share. At 187,385 bytes the share holds both.
+        // retain more than the share. At 187,445 bytes the share holds both.
         String literal = "a".repeat(320);
         Slice pattern = Slices.utf8Slice(literal + "(?:(?:(?:(?:b?)*?){32})*?)+");
-        assertThatThrownBy(() -> Re2.compile(pattern, Re2.Options.defaults().setMaxMemory(187_384)))
+        assertThatThrownBy(() -> Re2.compile(pattern, Re2.Options.defaults().setMaxMemory(187_444)))
                 .isInstanceOf(RegexpCompileMemoryLimitException.class);
-        long maxMemory = 187_385;
+        long maxMemory = 187_445;
         Re2 compiled = Re2.compile(pattern, Re2.Options.defaults().setMaxMemory(maxMemory));
         Prog program = compiled.forwardProgramForDiagnostics();
         assertThat(program.prefixScanMemory()).isPositive();
@@ -294,19 +294,19 @@ public class TestUpstreamCompileMemoryBudget
         assertLargestGroupsPlanBoundedPasses(96L << 20, 349_520, groups -> "^" + "(".repeat(groups) + ")".repeat(groups));
         // At the least budget that admits them, sixteen groups plan bounded passes, and seventeen
         // are rejected.
-        assertLargestGroupsPlanBoundedPasses(7_919, 16, groups -> "^" + "(".repeat(groups) + ")".repeat(groups));
+        assertLargestGroupsPlanBoundedPasses(7_979, 16, groups -> "^" + "(".repeat(groups) + ")".repeat(groups));
 
         // The smallest budget that admits any pattern with groups leaves no CAPTURE in the program,
         // and the program's fixed charge holds a single pass of group zero's two slots.
-        assertThatThrownBy(() -> Re2.compile(Slices.utf8Slice("(()){0}^"), Re2.Options.defaults().setMaxMemory(4_354)))
+        assertThatThrownBy(() -> Re2.compile(Slices.utf8Slice("(()){0}^"), Re2.Options.defaults().setMaxMemory(4_414)))
                 .isInstanceOf(RegexpCompileMemoryLimitException.class);
-        Prog empty = Re2.compile(Slices.utf8Slice("(()){0}^"), Re2.Options.defaults().setMaxMemory(4_355)).forwardProgramForDiagnostics();
+        Prog empty = Re2.compile(Slices.utf8Slice("(()){0}^"), Re2.Options.defaults().setMaxMemory(4_415)).forwardProgramForDiagnostics();
         assertThat(empty.captureSlotCount()).isEqualTo(2);
         assertThat(empty.singlePassCaptureSlots()).isEqualTo(Integer.MAX_VALUE);
 
         // At the least budget that compiles it, this program's removed first group leaves the
         // second group in slots 4 and 5, and the single pass tracks all six slots.
-        Prog tightest = Re2.compile(Slices.utf8Slice("(b){0}(^)"), Re2.Options.defaults().setMaxMemory(4_571)).forwardProgramForDiagnostics();
+        Prog tightest = Re2.compile(Slices.utf8Slice("(b){0}(^)"), Re2.Options.defaults().setMaxMemory(4_631)).forwardProgramForDiagnostics();
         assertThat(tightest.captureSlotCount()).isEqualTo(6);
         assertThat(tightest.singlePassCaptureSlots()).isEqualTo(Integer.MAX_VALUE);
     }
@@ -332,70 +332,70 @@ public class TestUpstreamCompileMemoryBudget
                 // The instruction limit, estimated from the program the pattern compiles to: past
                 // a required prefix and the anchor that drops the search loop, through branches
                 // that collapse to nothing, and through repetitions the simplifier squashes.
-                new RejectedPattern("anchored prefix", Language.RE2, anchoredPrefix, 5_219, 5_219, 1, 1_500),
-                new RejectedPattern("anchored prefix", Language.JAVA, anchoredPrefix, 5_327, 5_543, 1, 1_500),
-                new RejectedPattern("anchored prefix", Language.TRINO, anchoredPrefix, 5_327, 5_543, 1, 1_500),
-                new RejectedPattern("empty repetitions", Language.RE2, "(?:" + "a{0}b{0}".repeat(9000) + "){1000}", 4_571, 4_571, 1, 1_200, 4_000),
-                new RejectedPattern(Language.JAVA, "(?:a{0}){1000}", 4_571, 4_571, 1, 1_000),
-                new RejectedPattern(Language.JAVA, "(?:a|)*", 5_111, 5_111, 1, 1_500),
-                new RejectedPattern(Language.JAVA, "^(?:a|)*$", 5_111, 5_111, 1, 1_500),
-                new RejectedPattern(Language.RE2, "(?:ab[ab]+)?", 5_003, 5_003, 1, 1_600),
-                new RejectedPattern(Language.RUST, "(?:a+){2,4}", 5_435, 5_435, 1, 2_000),
-                new RejectedPattern(Language.RE2, "(?:abc){1000}", 328_463, 328_463, 1, 65_536),
-                new RejectedPattern(Language.RE2, "((((a))))|(b)(c)", 6_191, 6_191, 1, 2_000),
+                new RejectedPattern("anchored prefix", Language.RE2, anchoredPrefix, 5_279, 5_279, 1, 1_500),
+                new RejectedPattern("anchored prefix", Language.JAVA, anchoredPrefix, 5_387, 5_603, 1, 1_500),
+                new RejectedPattern("anchored prefix", Language.TRINO, anchoredPrefix, 5_387, 5_603, 1, 1_500),
+                new RejectedPattern("empty repetitions", Language.RE2, "(?:" + "a{0}b{0}".repeat(9000) + "){1000}", 4_631, 4_631, 1, 1_200, 4_000),
+                new RejectedPattern(Language.JAVA, "(?:a{0}){1000}", 4_631, 4_631, 1, 1_000),
+                new RejectedPattern(Language.JAVA, "(?:a|)*", 5_171, 5_171, 1, 1_500),
+                new RejectedPattern(Language.JAVA, "^(?:a|)*$", 5_171, 5_171, 1, 1_500),
+                new RejectedPattern(Language.RE2, "(?:ab[ab]+)?", 5_063, 5_063, 1, 1_600),
+                new RejectedPattern(Language.RUST, "(?:a+){2,4}", 5_495, 5_495, 1, 2_000),
+                new RejectedPattern(Language.RE2, "(?:abc){1000}", 328_523, 328_523, 1, 65_536),
+                new RejectedPattern(Language.RE2, "((((a))))|(b)(c)", 6_251, 6_251, 1, 2_000),
                 // Java compiles a repetition of a body that can match empty with more than its
                 // copies.
-                new RejectedPattern(Language.JAVA, "(?:(?:a?){10}b){100}", 350_063, 350_063, 2_000, 65_536),
+                new RejectedPattern(Language.JAVA, "(?:(?:a?){10}b){100}", 350_123, 350_123, 2_000, 65_536),
                 // A larger budget gets further and learns more: the instruction limit, then the
                 // flattened program, which measures exactly what it needs.
-                new RejectedPattern(Language.RE2, nestedOptional, 32_435, 620_549, 2_000),
-                new RejectedPattern(Language.RE2, nestedOptional, 467_375, 620_549, 33_000),
-                new RejectedPattern(Language.RE2, nestedOptional, 620_549, 620_549, 100_000),
+                new RejectedPattern(Language.RE2, nestedOptional, 32_495, 620_609, 2_000),
+                new RejectedPattern(Language.RE2, nestedOptional, 466_259, 620_609, 33_000),
+                new RejectedPattern(Language.RE2, nestedOptional, 620_609, 620_609, 100_000),
                 // The flattened program fits but leaves too little for a long prefix's shift table.
-                new RejectedPattern("long prefix", Language.RE2, "a".repeat(320) + "(?:(?:(?:(?:b?)*?){32})*?)+", 187_385, 187_385, 185_429, 187_384),
+                new RejectedPattern("long prefix", Language.RE2, "a".repeat(320) + "(?:(?:(?:(?:b?)*?){32})*?)+", 187_445, 187_445, 185_429, 187_444),
                 // Alternatives that share a prefix byte and the underscore past it, beside nested
                 // lazy loops, need the same budget with the Vector API and without it.
-                new RejectedPattern("prefix pair", Language.RE2, prefixPair, 12_779, 27_257, 1),
-                new RejectedPattern("prefix pair", Language.RE2, prefixPair, 27_257, 27_257, 27_256),
-                new RejectedPattern("prefix pair", Language.RUST, prefixPair, 12_779, 12_779, 1, 12_778),
+                new RejectedPattern("prefix pair", Language.RE2, prefixPair, 12_839, 27_317, 1),
+                new RejectedPattern("prefix pair", Language.RE2, prefixPair, 27_317, 27_317, 27_316),
+                new RejectedPattern("prefix pair", Language.RUST, prefixPair, 12_839, 12_839, 1, 12_838),
                 // A compact counter in place of a program measures exactly what it needs. A
                 // budget too small for the counter compiles the program, so a sparse class whose
                 // counter's bitset reaches U+100000 reports what its smaller program needs.
-                new RejectedPattern(Language.RE2, "\\p{L}{100,200}", 53_963, 53_963, 1, 8_000),
-                new RejectedPattern(Language.RE2, "(\\pL){150}", 53_963, 53_963, 1, 8_000),
-                new RejectedPattern("sparse high class", Language.RE2, sparseHighClass, 13_211, 13_211, 1, 2_000),
-                new RejectedPattern("sparse high class", Language.JAVA, sparseHighClass, 13_211, 13_211, 1, 2_000),
-                new RejectedPattern("sparse high class", Language.RUST, sparseHighClass, 13_211, 13_211, 1, 2_000),
-                new RejectedPattern("sparse high class", Language.TRINO, sparseHighClass, 13_211, 13_211, 1, 2_000),
+                new RejectedPattern(Language.RE2, "\\p{L}{100,200}", 54_023, 54_023, 1, 8_000),
+                new RejectedPattern(Language.RE2, "(\\pL){150}", 54_023, 54_023, 1, 8_000),
+                new RejectedPattern("sparse high class", Language.RE2, sparseHighClass, 13_271, 13_271, 1, 2_000),
+                new RejectedPattern("sparse high class", Language.JAVA, sparseHighClass, 13_271, 13_271, 1, 2_000),
+                new RejectedPattern("sparse high class", Language.RUST, sparseHighClass, 13_271, 13_271, 1, 2_000),
+                new RejectedPattern("sparse high class", Language.TRINO, sparseHighClass, 13_271, 13_271, 1, 2_000),
                 // The figure covers every route: the literal set that compiles without a program,
                 // and Trino's literal alternation, literal set and fixed-width matcher.
-                new RejectedPattern(Language.RE2, fruits, 8_459, 8_459, 1, 2_000),
-                new RejectedPattern("65 words", Language.RE2, words, 13_417, 13_417, 1, 2_000),
-                new RejectedPattern("65 words", Language.JAVA, words, 13_417, 13_417, 1, 2_000),
-                new RejectedPattern("65 words", Language.RUST, words, 13_417, 13_417, 1, 2_000),
-                new RejectedPattern("3,000 words", Language.RUST, dictionary, 275_149, 275_149, 1_000, 200_000),
+                new RejectedPattern(Language.RE2, fruits, 8_519, 8_519, 1, 2_000),
+                new RejectedPattern("65 words", Language.RE2, words, 13_477, 13_477, 1, 2_000),
+                new RejectedPattern("65 words", Language.JAVA, words, 13_477, 13_477, 1, 2_000),
+                new RejectedPattern("65 words", Language.RUST, words, 13_477, 13_477, 1, 2_000),
+                new RejectedPattern("3,000 words", Language.RUST, dictionary, 275_209, 275_209, 1_000, 200_000),
                 // Trino's literal alternation builds its start filter only with vector support.
                 new RejectedPattern(Language.TRINO, fruits, VectorSupport.isAvailable() ? 4_151 : 1_487, VectorSupport.isAvailable() ? 4_151 : 1_487, 1, 1_000),
                 new RejectedPattern("65 words", Language.TRINO, words, 9_227, 9_227, 1, 2_000),
                 new RejectedPattern("3,000 words", Language.TRINO, dictionary, 269_843, 269_843, 1_000, 200_000),
-                new RejectedPattern(Language.TRINO, fixedWidth, 12_793, 12_793, 1, 2_000),
-                new RejectedPattern(Language.RE2, fixedWidth, 100_691, 100_691, 1, 2_000),
+                new RejectedPattern(Language.TRINO, fixedWidth, 12_853, 12_853, 1, 2_000),
+                new RejectedPattern(Language.RE2, fixedWidth, 100_751, 100_751, 1, 2_000),
                 // A fixed-width pattern with no position rare enough to scan for, such as Trino's
                 // ASCII words and spaces, keeps no matcher and needs its program's budget.
-                new RejectedPattern("words and spaces", Language.TRINO, "\\w{5}\\s\\w{6}\\s\\w{7}", 14_831, 14_831, 1, 14_830),
+                new RejectedPattern("words and spaces", Language.TRINO, "\\w{5}\\s\\w{6}\\s\\w{7}", 14_891, 14_891, 1, 14_890),
                 // 255 copies of a class of supplementary code points need more instructions than
                 // any program holds, but Trino's fixed-width matcher compiles them.
-                new RejectedPattern("supplementary class run", Language.TRINO, supplementaryClassRun(), 796_705, 796_705, 2_000),
+                new RejectedPattern("supplementary class run", Language.TRINO, supplementaryClassRun(), 796_765, 796_765, 2_000),
                 // A set reports its many-match DFA's start only after its program compiled.
-                new RejectedPattern(Language.SET, List.of("foo"), 3_192, 6_638, 1),
-                new RejectedPattern(Language.SET, List.of("foo"), 6_638, 6_638, 4_000),
-                new RejectedPattern(Language.SET, List.of("foo", "ba[rz]+"), 3_768, 7_820, 1),
-                new RejectedPattern(Language.SET, List.of("foo", "ba[rz]+"), 7_820, 7_820, 5_000),
+                new RejectedPattern(Language.SET, List.of("foo"), 3_232, 6_678, 1),
+                new RejectedPattern(Language.SET, List.of("foo"), 6_678, 6_678, 4_000),
+                new RejectedPattern(Language.SET, List.of("foo", "ba[rz]+"), 3_808, 7_860, 1),
+                new RejectedPattern(Language.SET, List.of("foo", "ba[rz]+"), 7_860, 7_860, 5_000),
                 // The many-match initialization gate omits match IDs; allocated states still charge
                 // them.
-                new RejectedPattern("100 words", Language.SET, List.of(randomWords(100, 7).split("\\|")), 123_291, 123_291, 110_000),
-                new RejectedPattern(Language.SET, List.of("[a-z]{5,500}"), 74_616, 122_622, 2_000, 50_000),
-                new RejectedPattern(Language.SET, List.of("(a?)(?:(?:(?:(?:a?)*?){16})*?)+(b)"), 30_422, 51_038, 20_000));
+                new RejectedPattern("100 words", Language.SET, List.of(randomWords(100, 7).split("\\|")), 123_331, 123_331, 110_000),
+                new RejectedPattern(Language.SET, List.of("[a-z]{5,500}"), 74_656, 122_662, 2_000, 50_000),
+                new RejectedPattern(Language.SET, List.of("(a?)(?:(?:(?:(?:a?)*?){16})*?)+(b)"), 30_462, 51_078, 20_000));
         for (RejectedPattern rejection : rejections) {
             for (long maxMemory : rejection.maxMemories()) {
                 assertThatThrownBy(() -> rejection.compile(maxMemory))

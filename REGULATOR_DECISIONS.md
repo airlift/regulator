@@ -978,7 +978,7 @@ program that does not fit. A forward program that cannot fit fails compilation
 unless a specialized matcher can answer without it, as for
 [large literal sets](#large-literal-alternations).
 
-Each program pays 2,688 bytes for fixed storage, including the program,
+Each program pays 2,728 bytes for fixed storage, including the program,
 bytemap, minimum word array and flattening setup, sized with uncompressed
 references. Instructions are packed 8-byte words throughout. Each stage
 divides the remaining share by its charge per instruction, up to its limit.
