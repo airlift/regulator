@@ -663,6 +663,30 @@ public class TestHotMethodSize
                 .doesNotContain("isHeldByCurrentThread");
     }
 
+    /// Keeps the Pike NFA's per-position assertion flags free of the character-boundary rule and
+    /// the Java check for a CR before the region, which a search applies only when one flag set
+    /// at its start says it needs them, and caps each helper at the size it was measured at. With
+    /// both checks in the helper, Java captures on the NFA, whose programs never have the rule,
+    /// ran about 3% slower on r8i and r9g.
+    @Test
+    public void testNfaEmptyFlagsStayOffBoundaryRule()
+            throws ClassNotFoundException
+    {
+        for (String impl : List.of("NoSubmatchNfaImpl", "NfaImpl")) {
+            Class<?> type = Class.forName(Nfa.class.getName() + "$" + impl);
+            assertThat(codeLength(type, "emptyFlags"))
+                    .as("Nfa.%s.emptyFlags bytecode bytes", impl)
+                    .isPositive()
+                    .isLessThanOrEqualTo(43);
+            assertThat(calledMethods(type, "emptyFlags", Prog.class))
+                    .as("Prog methods Nfa.%s.emptyFlags calls", impl)
+                    .doesNotContain("emptyAssertionsStayOnCharacterBoundaries");
+            assertThat(calledMethods(type, "emptyFlags", EmptyOp.class))
+                    .as("EmptyOp methods Nfa.%s.emptyFlags calls", impl)
+                    .doesNotContain("assertionsFailingInsideCharacter", "javaEndFlagsRefusedAfterCarriageReturn");
+        }
+    }
+
     /// Caps the exact literal alternation's root-table loop, which inlines the trie walk, at the
     /// size it was measured at, and keeps the folded matcher's stop compare, byte compare, and
     /// root-table loop within C2's inline size, so each inlines into the route loop that calls it.

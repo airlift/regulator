@@ -773,6 +773,14 @@ final class Nfa
         }
     }
 
+    /// Whether a search of `prog` refuses any assertion flags at a position: the Java $ flags
+    /// after a CR before the context, or the flags a program with the character-boundary rule
+    /// refuses inside a character.
+    static boolean refusesEmptyFlags(Prog prog, boolean carriageReturnBeforeContext)
+    {
+        return carriageReturnBeforeContext || prog.emptyAssertionsStayOnCharacterBoundaries();
+    }
+
     private static final class NoSubmatchNfaImpl
     {
         // InstOp ordinals encoded as literals so they can be used in switch labels.
@@ -799,6 +807,9 @@ final class Nfa
         private final boolean longest;
         private final boolean endMatch;
         private final boolean carriageReturnBeforeContext;
+        // Whether emptyFlags refuses flags after a CR or inside a character. One field for both
+        // keeps that per-position helper's compiled code the same with or without the rule.
+        private final boolean refusesEmptyFlags;
 
         private final NfaThreadQueue q0;
         private final NfaThreadQueue q1;
@@ -849,6 +860,7 @@ final class Nfa
             this.longest = longest;
             this.endMatch = endMatch;
             this.carriageReturnBeforeContext = carriageReturnBeforeContext;
+            this.refusesEmptyFlags = refusesEmptyFlags(prog, carriageReturnBeforeContext);
 
             this.matched = false;
             this.matchStart = -1;
@@ -1267,13 +1279,22 @@ final class Nfa
         private int emptyFlags(int position)
         {
             int flags = EmptyOp.contextFlags(bytes, ctxBegin, ctxEnd, position, prog.textDependentAssertions());
-            if (carriageReturnBeforeContext) {
-                flags &= ~EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
-            }
-            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
-                flags &= ~EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
+            if (refusesEmptyFlags) {
+                flags &= ~refusedEmptyFlags(position);
             }
             return flags;
+        }
+
+        private int refusedEmptyFlags(int position)
+        {
+            int refused = 0;
+            if (carriageReturnBeforeContext) {
+                refused |= EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
+            }
+            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
+                refused |= EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
+            }
+            return refused;
         }
     }
 
@@ -1725,6 +1746,9 @@ final class Nfa
         private final boolean longest;
         private final boolean endMatch;
         private final boolean carriageReturnBeforeContext;
+        // Whether emptyFlags refuses flags after a CR or inside a character. One field for both
+        // keeps that per-position helper's compiled code the same with or without the rule.
+        private final boolean refusesEmptyFlags;
 
         private final CaptureThreadQueue q0;
         private final CaptureThreadQueue q1;
@@ -1775,6 +1799,7 @@ final class Nfa
             this.longest = longest;
             this.endMatch = endMatch;
             this.carriageReturnBeforeContext = carriageReturnBeforeContext;
+            this.refusesEmptyFlags = refusesEmptyFlags(prog, carriageReturnBeforeContext);
 
             // We always track at least $0 (two slots), even if the caller requested no submatches.
             this.ncapture = (submatchCount == 0) ? 2 : 2 * submatchCount;
@@ -2241,13 +2266,22 @@ final class Nfa
         private int emptyFlags(int position)
         {
             int flags = EmptyOp.contextFlags(bytes, ctxBegin, ctxEnd, position, prog.textDependentAssertions());
-            if (carriageReturnBeforeContext) {
-                flags &= ~EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
-            }
-            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
-                flags &= ~EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
+            if (refusesEmptyFlags) {
+                flags &= ~refusedEmptyFlags(position);
             }
             return flags;
+        }
+
+        private int refusedEmptyFlags(int position)
+        {
+            int refused = 0;
+            if (carriageReturnBeforeContext) {
+                refused |= EmptyOp.javaEndFlagsRefusedAfterCarriageReturn(bytes, ctxBegin, ctxEnd, position);
+            }
+            if (prog.emptyAssertionsStayOnCharacterBoundaries()) {
+                refused |= EmptyOp.assertionsFailingInsideCharacter(bytes, ctxBegin, ctxEnd, position);
+            }
+            return refused;
         }
     }
 }
