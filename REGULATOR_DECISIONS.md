@@ -380,7 +380,9 @@ contains `\C`.
   the byte from the text instead. The DFA's byte map keeps 0x80–0xBF out of
   every other class. The UTF-8 compiler splits no byte range across those
   edges, so this adds at most one class, and only to a program with one of
-  these assertions.
+  these assertions. A reverse DFA that can quit on a non-ASCII byte keeps no
+  such class: where a state needs an assertion, it quits or reads the text
+  beside that byte, so it never reads the class.
 - **OnePass.** OnePass builds its tables from the byte classes before that
   split. It marks each condition that needs the rule, and its empty-width
   check tests a marked condition against the byte in the text. Its tables
