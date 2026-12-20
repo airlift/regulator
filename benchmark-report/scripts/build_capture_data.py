@@ -9,12 +9,13 @@ from pathlib import Path
 import sys
 
 from baseline_data import read_rows
-from language_data import comparison_group, digest
+from language_data import comparison_group, digest, mixed_campaign_comparisons
 from publication_data import publication_data, row_key
 from report_data import validate_publication_scope, validate_report, validate_targeted_remeasure
 
-# A replaced row brings its own measurements; its other fields must describe the base row's work.
-MEASUREMENTS = {'result', 'variantGainWarnings'}
+# A replaced row brings its own measurements and names the campaign that measured them; its other fields must
+# describe the base row's work.
+MEASUREMENTS = {'result', 'variantGainWarnings', 'measurementSource'}
 
 
 def load(path):
@@ -110,27 +111,26 @@ def read_row_keys(path):
     return keys
 
 
-def language_cases(paths):
-    """A campaign's language case definitions, by suite and case ID, from its plans' frozen manifests, and the suite
-    and case of each case its plans measured."""
-    cases, measured = {}, set()
+def plan_cases(paths):
+    """Each language plan of a campaign: its suite, its frozen manifest's case definitions by case ID, and the IDs
+    of the cases it measured."""
     for item in load(paths)['language']:
         directory = Path(item['plan'])
         manifest = load(directory / 'source/manifest.json')
-        cases[manifest['suite']] = {case['id']: case for case in manifest['cases']}
-        measured |= {(manifest['suite'], part['case']) for part in load(directory / 'plan.json')['partitions']}
-    return cases, measured
+        yield (manifest['suite'], {case['id']: case for case in manifest['cases']},
+               {part['case'] for part in load(directory / 'plan.json')['partitions']})
 
 
 def validate_remeasured_cases(base_paths, remeasure_paths):
-    """Require the targeted re-measure's language manifests to define each case it measured as the base campaign's
-    do. A report row keeps only a pattern preview and the mean input size, which cannot show the same inputs."""
-    base, _ = language_cases(base_paths)
-    remeasure, measured = language_cases(remeasure_paths)
+    """Require each of the targeted re-measure's language manifests to define each case its plan measured as the
+    base campaign's do. A report row keeps only a pattern preview and the mean input size, which cannot show the
+    same inputs."""
+    base = {suite: cases for suite, cases, _ in plan_cases(base_paths)}
     changed = defaultdict(list)
-    for suite, case in sorted(measured):
-        if remeasure[suite][case] != base.get(suite, {}).get(case):
-            changed[suite].append(case)
+    for suite, cases, measured in plan_cases(remeasure_paths):
+        for case in sorted(measured):
+            if cases[case] != base.get(suite, {}).get(case):
+                changed[suite].append(case)
     if changed:
         suite, cases = min(changed.items())
         raise ValueError(f"the targeted re-measure's {suite} manifest defines {counted(len(cases), 'measured case')} "
@@ -140,8 +140,9 @@ def validate_remeasured_cases(base_paths, remeasure_paths):
 def replace_remeasured_rows(base, remeasure, replaced, controls):
     """Replace a candidate-build campaign's rows with a later candidate's targeted re-measure of them.
 
-    Each replaced row keeps the base result as its original result and names the re-measure's build. Every row the
-    re-measure measured is either replaced or a named control, a stability check that keeps its base row. Rows the
+    Each replaced row keeps the base result as its original result and names the re-measure's build and the campaign
+    that measured it: its language export's, or the re-measure's own for a baseline row. Every row the re-measure
+    measured is either replaced or a named control, a stability check that keeps its base row. Rows the
     report compares with each other are replaced together, so no comparison spans two campaigns."""
     if 'releasedArtifact' in base['provenance'] or 'releasedArtifact' in remeasure['provenance']:
         raise ValueError("a targeted re-measure replaces a candidate build's rows with another candidate build's")
@@ -177,6 +178,12 @@ def replace_remeasured_rows(base, remeasure, replaced, controls):
         raise ValueError(f'the replaced rows leave {counted(len(split), "base row")} the report compares with them, '
                          f'e.g. {split[:3]}')
     sources, provenance = remeasure['sources'], remeasure['provenance']
+    campaigns = {key: measured[key].get('measurementSource', {}).get('campaign_id', provenance['campaignId'])
+                 for key in replaced}
+    mixed = mixed_campaign_comparisons([measured[key] for key in replaced], lambda row: campaigns[row_key(row)])
+    if mixed:
+        raise ValueError(f'the replaced rows take {counted(len(mixed), "comparison")} from two campaigns, '
+                         f'e.g. {mixed[:3]}')
     build = {'campaign_id': provenance['campaignId'], 'candidate_commit': sources['currentCandidate'],
              'engine_tree': sources['engineTree']}
     label = f"{base['provenance']['campaignId']} on candidate {base['sources']['currentCandidate'][:12]}"
@@ -191,9 +198,11 @@ def replace_remeasured_rows(base, remeasure, replaced, controls):
         if changed:
             raise ValueError(f"the targeted re-measure changed the {', '.join(changed)} of row {key}")
         merged['rows'][index] = {**copy.deepcopy(new), 'originalResult': row['result'], 'originalResultLabel': label,
-                                 'measurementSource': dict(build)}
+                                 'measurementSource': {**build, 'campaign_id': campaigns[key]}}
     merged['provenance']['targetedRemeasure'] = {
         **copy.deepcopy(provenance), 'candidateCommit': build['candidate_commit'], 'engineTree': build['engine_tree'],
+        'campaignIds': sorted({row['measurementSource']['campaign_id'] for row in merged['rows']
+                               if row_key(row) in replaced}),
         'replacedRowKeys': [list(key) for key in sorted(replaced)]}
     validate_targeted_remeasure(merged)
     return merged

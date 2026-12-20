@@ -60,6 +60,10 @@ def publication_data(campaign):
             # replaced only hidden rows leaves one candidate build's results.
             published = {row_key(row) for row in result['rows']}
             remeasure['replacedRowKeys'] = [key for key in remeasure['replacedRowKeys'] if tuple(key) in published]
+            if 'campaignIds' in remeasure:
+                replaced = set(map(tuple, remeasure['replacedRowKeys']))
+                remeasure['campaignIds'] = sorted({row['measurementSource']['campaign_id'] for row in result['rows']
+                                                   if row_key(row) in replaced})
             if not remeasure['replacedRowKeys']:
                 del result['provenance']['targetedRemeasure']
                 remeasure = None
@@ -73,8 +77,10 @@ def publication_data(campaign):
                         f"{remeasure['candidateCommit'][:12]} after later fixes; each names its source in the "
                         "download.",
             }
+            campaigns = remeasure.get('campaignIds', [remeasure['campaignId']])
             result['methodology'].append(
-                f"Rows re-measured in the targeted campaign {remeasure['campaignId']} on candidate "
+                f"Rows re-measured in the targeted {'campaign' if len(campaigns) == 1 else 'campaigns'} "
+                f"{', '.join(campaigns)} on candidate "
                 f"{remeasure['candidateCommit'][:12]}, comparators included, replace the base campaign's rows; each "
                 'keeps the base result as its original result.')
     result['publicationScope'] = {

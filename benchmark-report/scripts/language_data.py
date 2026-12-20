@@ -69,6 +69,20 @@ def comparison_group(row):
     return None if pair is None else (*view, 'lifecycle', pair, row['caseId'])
 
 
+def mixed_campaign_comparisons(rows, campaign):
+    """The comparisons whose rows came from more than one campaign, each by its first row's identity. campaign gives
+    the campaign that measured a row."""
+    campaigns, first = defaultdict(set), {}
+    for row in rows:
+        group = comparison_group(row)
+        if group is None:
+            continue
+        campaigns[group].add(campaign(row))
+        key = row['id'], row['language'], row['platform'], row['memoryMode']
+        first[group] = min(first.get(group, key), key)
+    return sorted(first[group] for group, sources in campaigns.items() if len(sources) > 1)
+
+
 def digest(path):
     with Path(path).open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()

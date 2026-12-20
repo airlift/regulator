@@ -176,8 +176,10 @@ def baseline_rows(directory, lifecycle_manifest):
     # The reducer leaves a flagged host's samples out of every aggregate, so its comparisons do too.
     excluded = {(row['platform'], row['host_epoch'])
                 for row in read_rows(directory / 'host-checks.tsv') if row['flagged'] == 'true'}
-    sizes = {case['id']: case['input_bytes_per_operation'] for case in lifecycle_manifest['cases']}
-    cases = {case['id']: case for case in lifecycle_manifest['cases']}
+    # Each case's family and input size, from each lifecycle manifest that defines it.
+    cases = defaultdict(set)
+    for case in lifecycle_manifest['cases']:
+        cases[case['id']].add((case['family'], case['input_bytes_per_operation']))
     # Only specialized-pattern rows read the live catalogs, so captures without them never depend on those files.
     catalog = columns = None
     grouped = defaultdict(list)
@@ -277,8 +279,9 @@ def baseline_rows(directory, lifecycle_manifest):
             if case_id not in cases:
                 raise ValueError(f"Trino-operations baseline row {row['logical_row_id']} needs the language-lifecycle "
                                  f"plan's case {case_id}")
-            size = sizes[case_id]
-            family = cases[case_id]['family']
+            if len(cases[case_id]) > 1:
+                raise ValueError(f'the lifecycle exports define the family or input size of {case_id} differently')
+            (family, size), = cases[case_id]
             name = workload
         elif suite in UAP_CORE_COMPARATORS:
             # Row IDs name the rule set and the operation after the shard.

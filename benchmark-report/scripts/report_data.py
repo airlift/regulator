@@ -19,7 +19,7 @@ REPOSITORY_ROOT = REPORT_ROOT.parent
 sys.path.insert(0, str(REPOSITORY_ROOT / 'tools/re2-benchmark/language'))
 import publication_data
 import released_artifact
-from language_data import CURRENT_PLATFORMS, RELEASE_1_0_PLATFORMS
+from language_data import CURRENT_PLATFORMS, RELEASE_1_0_PLATFORMS, mixed_campaign_comparisons
 DATA_DIRECTORY = REPORT_ROOT / "data"
 MANIFEST_FILE = DATA_DIRECTORY / "manifest.json"
 README_FILE = REPOSITORY_ROOT / "README.md"
@@ -309,6 +309,12 @@ def validate_targeted_remeasure(data: dict) -> None:
         raise ValueError('mixed-revision report requires targeted re-measure collector provenance')
     build = {'campaign_id': remeasure.get('campaignId'), 'candidate_commit': remeasure.get('candidateCommit'),
              'engine_tree': remeasure.get('engineTree')}
+    # A replaced row names the campaign that measured it; a report from before the inventory names only the
+    # re-measure's own.
+    campaigns = remeasure.get('campaignIds', [build['campaign_id']])
+    if (not isinstance(campaigns, list) or not campaigns
+            or any(not isinstance(campaign, str) or not campaign for campaign in campaigns)):
+        raise ValueError('targeted re-measure requires its campaign inventory')
     if (not all(isinstance(value, str) and value for value in build.values()) or build['candidate_commit'] in base
             or any(collector.get('candidate_commit') != build['candidate_commit']
                    or collector.get('engine_tree') != build['engine_tree'] for collector in collectors.values())):
@@ -331,7 +337,11 @@ def validate_targeted_remeasure(data: dict) -> None:
                 raise ValueError(f'row {index} carries replacement evidence outside the replaced-row inventory')
             continue
         source, original = row.get('measurementSource'), row.get('originalResult')
-        if (not isinstance(source, dict) or any(source.get(field) != value for field, value in build.items())
+        # A language row names its own export's campaign; a baseline row is always the re-measure's own.
+        if (not isinstance(source, dict)
+                or source.get('campaign_id') not in (campaigns if row['source'] == 'language' else
+                                                     [build['campaign_id']])
+                or any(source.get(field) != build[field] for field in ('candidate_commit', 'engine_tree'))
                 or not isinstance(original, dict) or not builds <= {build['candidate_commit'], None}):
             raise ValueError(
                 f'replaced row {index} must name the targeted re-measure build and keep its original result')
@@ -343,6 +353,30 @@ def validate_targeted_remeasure(data: dict) -> None:
                 or not (original_builds == {None} if builds <= {None} else original_builds <= base - {None})
                 or any(host.get('instanceId') in instances for host in original_hosts)):
             raise ValueError(f'replaced row {index} original result is not the base campaign evidence')
+    # The inventory lists exactly the campaigns its replaced rows name.
+    if 'campaignIds' in remeasure and campaigns != sorted({row['measurementSource']['campaign_id']
+                                                           for row in data['rows']
+                                                           if publication_data.row_key(row) in replaced}):
+        raise ValueError("targeted re-measure campaign inventory differs from its replaced rows' campaigns")
+    # Rows the report compares with each other came from one campaign, as the merge requires: a comparison holds no
+    # rows of two re-measure campaigns, and no replaced row beside one the base campaign measured.
+    base_campaign = ('base campaign',)
+    mixed = mixed_campaign_comparisons(data['rows'], lambda row: row['measurementSource']['campaign_id']
+                                       if publication_data.row_key(row) in replaced else base_campaign)
+    if mixed:
+        raise ValueError(f"the replaced rows take {len(mixed)} {'comparison' if len(mixed) == 1 else 'comparisons'} "
+                         f"from two campaigns, e.g. {mixed[:3]}")
+    # The importer takes each suite's case and language from one export, so their replaced rows name one campaign.
+    exports = {}
+    for row in data['rows']:
+        if row['source'] == 'language' and publication_data.row_key(row) in replaced:
+            exports.setdefault((row['id'].split('/', 1)[0], row['caseId'], row['language']), set()).add(
+                row['measurementSource']['campaign_id'])
+    split = sorted(key for key, sources in exports.items() if len(sources) > 1)
+    if split:
+        pairs = 'pair' if len(split) == 1 else 'pairs'
+        raise ValueError(f'the replaced rows of {len(split)} case and language {pairs} come from two campaigns, '
+                         f'e.g. {split[:3]}')
 
 
 def validate_frozen_workloads(data: dict, scope: dict, releases: list[tuple[dict, Path, dict]]) -> None:
