@@ -1,0 +1,58 @@
+{
+  "access": "Private evidence storage. Use credentials authorized to read the benchmark archive bucket.",
+  "archives": [
+    {
+      "name": "r24-20261219a/root-912b348cdd35a16bbdc2fc6c40b0f45bd3d0036377cd2aac2720c310f85e4303.tar.zst",
+      "campaign": "r24-20261219a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24-20261219a/root-912b348cdd35a16bbdc2fc6c40b0f45bd3d0036377cd2aac2720c310f85e4303.tar.zst",
+      "bytes": 4125821821,
+      "archive_sha256": "60a2d3239e86a5cf734c45fe5b093815595ba6cf80e0b834a7670cfca4fb2a9c",
+      "manifest_sha256": "912b348cdd35a16bbdc2fc6c40b0f45bd3d0036377cd2aac2720c310f85e4303"
+    },
+    {
+      "name": "r24r-20261220a/root-0ac64f0b31fbb99b69918d81c8f00ec0bd9269f4abc424c5fad1512250084559.tar.zst",
+      "campaign": "r24r-20261220a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24r-20261220a/root-0ac64f0b31fbb99b69918d81c8f00ec0bd9269f4abc424c5fad1512250084559.tar.zst",
+      "bytes": 1435090254,
+      "archive_sha256": "7fdc25e3e36d40e34b35855529448cd693493bf85517a4d4975eabd4a3600cca",
+      "manifest_sha256": "0ac64f0b31fbb99b69918d81c8f00ec0bd9269f4abc424c5fad1512250084559"
+    },
+    {
+      "name": "r24r3-20261220a/root-b39f5c20ed07ca3e23e6c4d14bde37dab3bcc8e4f8e0cff04f5daf5a2dd74d23.tar.zst",
+      "campaign": "r24r3-20261220a",
+      "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24r3-20261220a/root-b39f5c20ed07ca3e23e6c4d14bde37dab3bcc8e4f8e0cff04f5daf5a2dd74d23.tar.zst",
+      "bytes": 1403211890,
+      "archive_sha256": "01434025f728a47eed67579c2a37eca70c02828705102754b99ffaeada3adc07",
+      "manifest_sha256": "b39f5c20ed07ca3e23e6c4d14bde37dab3bcc8e4f8e0cff04f5daf5a2dd74d23"
+    }
+  ],
+  "complete_capture": {
+    "name": "r24-20261219a/composed/complete-campaign-dbffb9eba7357cd7.json.zst",
+    "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24-20261219a/composed/complete-campaign-dbffb9eba7357cd7.json.zst",
+    "bytes": 3522891,
+    "archive_sha256": "dbffb9eba7357cd7735cf6ccafcb461eea23b8bd7f267e7a15f4b4a7f219cd35",
+    "json_sha256": "8a44f2960bc67a237e7def8fcbd5ff10e271e3c48552278a70a16c6817ff8415",
+    "composition": "benchmark-report/scripts/build_capture_data.py at 1c910a888 with --released-campaign r24-20261219a, --targeted-remeasure r24r-20261220a (baseline) + r24r3-20261220a (language), --replaced-rows (1,076 re-measured rows) and --control-rows (264 LIKE and lifecycle control rows)"
+  },
+  "superseded": {
+    "description": "Other campaigns of the 2.4 candidate. The report uses no rows from them: r24s-20261219a is the smoke campaign before r24-20261219a, and r24r2-20261220a is a targeted re-measure superseded by r24r3-20261220a, kept as a repeatability check.",
+    "archives": [
+      {
+        "name": "r24s-20261219a/root-79a9c26c1d8768e6bc008fc21f5d1872b31a0b14c34503f948daf6c0acadb5d2.tar.zst",
+        "campaign": "r24s-20261219a",
+        "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24s-20261219a/root-79a9c26c1d8768e6bc008fc21f5d1872b31a0b14c34503f948daf6c0acadb5d2.tar.zst",
+        "bytes": 1406124417,
+        "archive_sha256": "f91973f0134e745bb54d6db6cc4430343916e223ef28636e1da5146bf0c34300",
+        "manifest_sha256": "79a9c26c1d8768e6bc008fc21f5d1872b31a0b14c34503f948daf6c0acadb5d2"
+      },
+      {
+        "name": "r24r2-20261220a/root-1b24d4322ffcf1395632b992ac671ad9da9e330a01ae088f26116fccd41c4e6a.tar.zst",
+        "campaign": "r24r2-20261220a",
+        "s3_uri": "s3://regulator-benchmark-archive-938463256137-us-west-2/campaigns/r24r2-20261220a/root-1b24d4322ffcf1395632b992ac671ad9da9e330a01ae088f26116fccd41c4e6a.tar.zst",
+        "bytes": 1403064323,
+        "archive_sha256": "5ef6ab6cb79e35839b004afd29b4d10380dd10c5832850519ed381090e884876",
+        "manifest_sha256": "1b24d4322ffcf1395632b992ac671ad9da9e330a01ae088f26116fccd41c4e6a"
+      }
+    ]
+  }
+}

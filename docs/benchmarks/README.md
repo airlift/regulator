@@ -35,5 +35,5 @@
   [supporting files](results-1.0/README.md).
 - Private archive indexes list checksums and retrieval locations for
   [1.0](results-1.0/raw-archives.json), [2.0](results-2.0/raw-archives.json),
-  [2.1](results-2.1/raw-archives.json), [2.2](results-2.2/raw-archives.json)
-  and [2.3](results-2.3/raw-archives.json).
+  [2.1](results-2.1/raw-archives.json), [2.2](results-2.2/raw-archives.json),
+  [2.3](results-2.3/raw-archives.json) and [2.4](results-2.4/raw-archives.json).
