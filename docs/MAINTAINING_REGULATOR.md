@@ -142,7 +142,7 @@ leaves out of line.
    evidence, and verify cloud cleanup.
 
 Keep campaign files outside `target/`. Use the
-[measurement protocol](benchmarks/METHODOLOGY.md) and
+[measurement protocol](benchmarks/METHODOLOGY.md#measurement-protocol) and
 [AWS campaign guide](../tools/re2-benchmark/aws/README.md#run-a-campaign)
 for execution and recovery. Select baseline shards with repeated `--shard`
 arguments. For language runs, select case and language pairs with

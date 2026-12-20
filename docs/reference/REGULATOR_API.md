@@ -648,6 +648,9 @@ outside the plan keep their usual routes. Results are identical whether
 bytecode is generated or not.
 `usesGeneratedBytecode()` reports whether the pattern has a generated class;
 ineligible patterns or patterns whose class cannot be generated compile normally.
+A pattern without a generated class runs in the **default interpreted form**:
+Regulator's shared engine code runs the pattern's compiled program and plans
+as data.
 `Re2`, `TrinoRegexp`, `JavaRegexp`, `RustRegexp`, and `TrinoLikePattern` are
 sealed classes that callers cannot extend, and `compile` may return a generated
 or specialized subclass.

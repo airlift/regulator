@@ -234,7 +234,7 @@ accepted group it ran, so a route's weight is its length.
 
 A host is flagged when it measured at least 20 such rows and is more than 2%
 slow or 3% noisy, or when its steal share is above 1% however few rows it ran.
-The [methodology](../../../docs/benchmarks/METHODOLOGY.md#host-check) grounds
+The [host check](../../../docs/benchmarks/METHODOLOGY.md#host-check) grounds
 these limits.
 
 A flagged host's samples stay in `host-rows.tsv` and the comparison and scaling

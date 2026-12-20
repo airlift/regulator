@@ -20,7 +20,7 @@ regular expressions, and Trino SQL LIKE.
 - `docs/reference/REGULATOR_API.md` -- Public API, ownership, matching, captures, and resources
 - `docs/reference/ENGINE_MAP.md` -- Every engine and kernel, how one is chosen for each operation, and what runs when it declines
 - `docs/integrations/TRINO.md` -- Trino compatibility boundary and adoption requirements
-- `docs/benchmarks/METHODOLOGY.md` -- Benchmarking and performance-analysis guide
+- `docs/benchmarks/METHODOLOGY.md` -- Investigating performance gaps, checking equivalent work and profiling
 - `docs/benchmarks/QUALIFICATION_PLAN.md` -- Final candidate benchmark plan
 
 ## References

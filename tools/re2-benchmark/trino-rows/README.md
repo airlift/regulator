@@ -3,8 +3,8 @@
 `trino_rows.py` generates the workloads of `BenchmarkTrinoRows`, which calls each
 Trino function once per row over 4,096 real corpus rows, and of
 `BenchmarkTrinoLikeRows`, which matches a Trino LIKE pattern once per row over
-the same rows. The
-[methodology](../../../docs/benchmarks/METHODOLOGY.md#normative-trino-rows)
+the same rows.
+[Normative Trino rows](../../../docs/benchmarks/METHODOLOGY.md#normative-trino-rows)
 explains what the suite is for, the
 [maintenance guide](../../../docs/MAINTAINING_REGULATOR.md#normative-trino-rows-gate)
 defines how its results gate a change, and this file defines the rows and

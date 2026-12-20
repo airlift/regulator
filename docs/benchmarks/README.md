@@ -13,8 +13,8 @@
 
 ## Maintaining the benchmarks
 
-- [Methodology](METHODOLOGY.md) covers comparison contracts, target hosts,
-  profiling and performance investigations.
+- [Investigating Regulator performance](METHODOLOGY.md) covers comparison
+  contracts, target hosts, profiling and performance investigations.
 - See [workload organization](WORKLOAD_ORGANIZATION.md) to add cases and
   [language comparisons](LANGUAGE_COMPARISON_PLAN.md) to verify them.
 - [Benchmark inventory](../../tools/re2-benchmark/baseline/BENCHMARK_INVENTORY.md)
