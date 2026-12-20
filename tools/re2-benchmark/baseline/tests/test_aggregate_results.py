@@ -523,7 +523,7 @@ class TestUnitCampaignReduction(unittest.TestCase):
             _, unstable, _, aggregate = self.reduction(root)
             summary = aggregate([])
             output = root / "output"
-            self.assertEqual(36, summary["primary_sessions"])
+            self.assertEqual(48, summary["primary_sessions"])
             aggregates = {(row["platform"], row["row_id"]): row for row in read_tsv(output / "row-aggregates.tsv")}
             joni = next(row_id for row_id in unstable["owned"] if row_id.endswith("/joni"))
             self.assertEqual(("3", "100"), (
@@ -541,27 +541,6 @@ class TestUnitCampaignReduction(unittest.TestCase):
             self.assertEqual(
                 [{"platform": "r8i", "shard_id": self.SHARD, "unit_id": unstable["unit_id"]}],
                 read_tsv(output / "confirmation-jobs.tsv"))
-
-    def test_replica_gathered_from_two_attempts_reduces(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            campaign, unstable, _, aggregate = self.reduction(root)
-            # Replica 3's host was reclaimed after the unit's first group; a fresh host measured the second.
-            [moved] = [receipt for receipt in campaign.receipts
-                       if (receipt["platform"], receipt["unit_id"], receipt["replica_id"], receipt["group_id"]) ==
-                       ("r8i", unstable["unit_id"], "3", "2")]
-            shutil.rmtree(campaign.directory(moved))
-            campaign.receipts.remove(moved)
-            campaign.receipts.extend(campaign.add("r8i", unstable, 3, host=5, groups=("2",)))
-
-            self.assertEqual(36, aggregate([])["primary_sessions"])
-            aggregates = {row["row_id"]: row for row in read_tsv(root / "output" / "row-aggregates.tsv")
-                          if row["platform"] == "r8i"}
-            self.assertEqual({"3"}, {aggregates[row_id]["host_count"] for row_id in unstable["owned"]})
-            # The fresh host measured replica 3 of the second group.
-            hosts = {(row["replica_id"], row["host_epoch"]) for row in read_tsv(root / "output" / "host-rows.tsv")
-                     if (row["platform"], row["unit_id"], row["group_id"]) == ("r8i", unstable["unit_id"], "2")}
-            self.assertEqual({("1", "r8i-epoch-1"), ("2", "r8i-epoch-2"), ("3", "r8i-epoch-5")}, hosts)
 
     def test_reduction_tables_render_a_deterministic_report(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -593,7 +572,7 @@ class TestUnitCampaignReduction(unittest.TestCase):
             self.assertTrue(any(row["source"].endswith("/run-metadata.txt") and row["key"] == "candidate_commit"
                                 for row in metadata))
             capacity = read_tsv(output / "capacity.tsv")
-            self.assertEqual(36, len(capacity))
+            self.assertEqual(48, len(capacity))
             self.assertTrue(all(row["exit_status"] == "0" for row in capacity))
             events = read_tsv(output / "events.tsv")
             self.assertEqual(["interruption"], [row["event_type"] for row in events])

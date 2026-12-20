@@ -159,14 +159,17 @@ def plan_rows(manifest, partitions):
 
 def row_seconds(manifest, case, row_id, duration_policy=None):
     """Seconds to verify and measure one observation row, a per-observation estimate of its processes, at its
-    system's frozen operation seconds, when the duration policy gives them."""
+    system's frozen operation seconds, when the duration policy gives them. The cost model is fitted to R9g, so
+    JVMs start as fast as on the suite's R9g hosts."""
     _, language, engine, _, operation = row_id.rsplit("/", 4)
     operation_seconds = collection.invocation_seconds(
         manifest, case, operation, (duration_policy or {}).get("operation_seconds", {}).get(row_id))
     return unit_cost.language_seconds(collection.protocol_for(manifest),
                                       collection.runner_engine(engine) in collection.NATIVE_RUNNERS,
                                       case["mappings"][language]["status"] != "not-compatible",
-                                      collection.verification_processes(manifest), operation_seconds)
+                                      collection.verification_processes(manifest), operation_seconds,
+                                      unit_cost.startup_seconds(
+                                          platform_allocation(manifest["suite"], "r9g")["instance_type"]))
 
 
 def comparison_rows(rows):
@@ -591,7 +594,8 @@ def duration_coverage(plan, units):
 
 def validate(directory, recorded_budgets=False):
     """Validate a plan and return it. Its source manifest's memory budgets are checked against the budget list, or,
-    with recorded_budgets, as a measured plan's export does, against the budgets the manifest recorded."""
+    with recorded_budgets, as a measured plan's export does, against the budgets the manifest recorded, and its units
+    against its comparisons rather than the checkout's packing of them."""
     directory = directory.resolve()
     plan = collection.load(directory / "plan.json")
     source = directory / "source"
@@ -636,10 +640,32 @@ def validate(directory, recorded_budgets=False):
         raise ValueError("incomplete fleet coverage")
     if "duration_policy" in plan:
         validate_duration_policy(plan["duration_policy"], plan_rows(manifest, plan["partitions"]))
-    units = plan_units(manifest, plan["partitions"], plan["shard_id"], plan.get("duration_policy"))
-    if tuple((directory / name).read_text() for name in ("units.tsv", "unit-rows.tsv")) != work_units.render(units):
-        raise ValueError("work units differ from the plan's comparisons")
+    if recorded_budgets:
+        check_measured_units(directory, manifest, plan)
+    else:
+        units = plan_units(manifest, plan["partitions"], plan["shard_id"], plan.get("duration_policy"))
+        if tuple((directory / name).read_text() for name in ("units.tsv", "unit-rows.tsv")) != work_units.render(units):
+            raise ValueError("work units differ from the plan's comparisons")
     return plan
+
+
+def check_measured_units(directory, manifest, plan):
+    """Require a measured plan's frozen units, which the cost model of its preparation packed and a later one may pack
+    otherwise, to hold each of its atoms whole and every row once, each unit under the ID its rows give it, with a
+    group for each comparison."""
+    partitions = plan["partitions"]
+    atoms = {row_id: atom for atom in plan_atoms(manifest, partitions) for row_id in atom}
+    units = work_units.load(directory).values()
+    for unit in units:
+        owned = sorted(unit["owned"])
+        if (unit["shard_id"] != plan["shard_id"] or unit["representatives"]
+                or any(not set(atoms.get(row_id, [None])) <= set(owned) for row_id in owned)
+                or unit["unit_id"] != work_units.unit_id(plan["shard_id"], owned, [], unit_digest(partitions, owned),
+                                                         UNIT_ORDER)
+                or [sorted(group["owned"]) for group in unit["groups"]] != list(comparison_rows(owned).values())):
+            raise ValueError("work units differ from the plan's comparisons")
+    if sorted(row_id for unit in units for row_id in unit["owned"]) != sorted(atoms):
+        raise ValueError("work units differ from the plan's comparisons")
 
 
 def verify(directory, results, java, classpath, native_runners):

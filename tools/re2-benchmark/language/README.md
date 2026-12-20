@@ -374,8 +374,11 @@ The plan packs its comparisons into work units, written as `units.tsv`
 and `unit-rows.tsv` beside `plan.json` in the baseline unit format. An atom is
 one comparison under one operation: its comparator and both memory modes,
 which stay on one host. Atoms pack into units estimated at no more than 15
-minutes. A longer atom forms a unit by itself and requires On-Demand
-capacity unless its platform buys only Spot. A unit's identity digests the
+minutes. Each JVM a process starts is charged the startup time of the suite's
+R9g hosts, four seconds on the bulk suite's two-vCPU hosts and two on the
+lifecycle suite's eight-vCPU hosts. A longer atom forms a unit by itself and
+requires On-Demand capacity unless its platform buys only Spot. A unit's
+identity digests the
 partition manifests and operations it measures. The units belong to one
 shard, which defaults to the suite. Use `--shard-id` to name another, so a
 separate manifest of the same suite, such as the literal probe, keeps

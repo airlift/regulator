@@ -48,6 +48,11 @@ def campaign_inputs(option, path):
         for field in ('primary', 'confirmation', 'reduction', 'candidate_provenance'):
             if baseline.get(field):
                 inputs[f'{option} baseline.{field}'] = Path(baseline[field])
+        # The baseline's units and protocols come from the collector archive beside its pin.
+        pin = baseline.get('candidate_provenance', plan.get('candidate_provenance'))
+        if pin:
+            from release_capture import COLLECTOR_ARCHIVE
+            inputs[f'{option} baseline collector archive'] = Path(pin).parent / COLLECTOR_ARCHIVE
     return inputs
 
 

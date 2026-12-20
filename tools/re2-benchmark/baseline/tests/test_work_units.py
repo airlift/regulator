@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 BASELINE = Path(__file__).resolve().parents[1]
@@ -32,8 +33,8 @@ class TestWorkUnits(unittest.TestCase):
                 check=True, capture_output=True, text=True)
             self.assertEqual(sorted(work_units.TABLES), sorted(path.name for path in Path(temporary).iterdir()))
         # Each shard's unit minutes, by their smallest, median and largest unit, and its measured groups.
-        self.assertIn("like-dfa-single-use\t1\t10.6\t10.6\t10.6\t10.6\t1\n", result.stdout)
-        self.assertIn("trino-operations\t3\t13.7\t13.8\t13.9\t41.3\t6\n", result.stdout)
+        self.assertIn("like-dfa-single-use\t1\t13.0\t13.0\t13.0\t13.0\t1\n", result.stdout)
+        self.assertIn("trino-operations\t8\t12.3\t12.4\t13.3\t99.9\t8\n", result.stdout)
 
     def test_groups_partition_each_unit_and_keep_what_is_measured_together(self):
         by_id = {row["row_id"]: row for row in self.manifest_rows}
@@ -60,6 +61,17 @@ class TestWorkUnits(unittest.TestCase):
         for row_ids in together:
             self.assertEqual(1, len({group_of[row_id] for row_id in row_ids}), row_ids[0])
 
+    def test_packer_charges_each_group_its_setup(self):
+        # Two independent groups that measure for 350 seconds fit a unit's budget with one setup charge, but each
+        # group repeats its setup, so they run as two units.
+        atoms = [work_units.Atom(["a"]), work_units.Atom(["b"])]
+        self.assertLessEqual(2 * 350 + work_units.unit_cost.GROUP_OVERHEAD_SECONDS, work_units.UNIT_SECONDS)
+        with patch.object(work_units.unit_cost, "estimate", lambda rows, protocols, representative_count: 350), \
+                patch.object(work_units, "launches", lambda rows, protocols: []):
+            packed = work_units.pack(atoms, lambda unit: work_units.unit_seconds(
+                unit, atoms, {"a": {}, "b": {}}, {}, {}))
+        self.assertEqual([["a"], ["b"]], [unit.owned for unit, _ in packed])
+
     def test_a_method_holding_a_value_jmh_cannot_select_is_never_split(self):
         rows = [{"parameters": f"pattern={pattern};size={size}"} for pattern in ("a,b", "c") for size in ("1", "2")]
         self.assertIsNone(work_units.split_axis(rows, set()))
@@ -76,11 +88,23 @@ class TestWorkUnits(unittest.TestCase):
             work_units.check(units, self.manifest_rows, self.protocols)
 
     def test_check_rejects_malformed_groups(self):
+        # Baseline units hold one group each, so the comparison's unit becomes two groups that each measure for the
+        # minimum beside their setup: the comparison's own rows, then the rest.
+        units = copy.deepcopy(self.units)
+        unit = holding(units, ISO_DATE_COUNT + "joni")
+        first = [row_id for row_id in unit["owned"] if row_id.startswith(ISO_DATE_COUNT)]
+        seconds = work_units.GROUP_SECONDS + work_units.unit_cost.GROUP_OVERHEAD_SECONDS
+        unit["groups"] = [work_units.measured_group(group_id, rows, unit["representatives"], seconds)
+                          for group_id, rows in enumerate(
+                              (first, [row_id for row_id in unit["owned"] if row_id not in first]), 1)]
+        work_units.check(units, self.manifest_rows, self.protocols)
+
         def drop_row(groups):
             groups[0]["owned"].remove(ISO_DATE_COUNT + "joni")
 
         def shorten(groups):
-            groups[1]["estimated_seconds"] = work_units.GROUP_SECONDS - 1
+            # Setup is not measurement, so a group that measures for a second less is short beside it.
+            groups[1]["estimated_seconds"] = seconds - 1
 
         def split_comparison(groups):
             drop_row(groups)
@@ -89,12 +113,10 @@ class TestWorkUnits(unittest.TestCase):
         for change, message in ((drop_row, "groups do not partition its rows"),
                                 (shorten, f"group 2 is under {work_units.GROUP_SECONDS} seconds"),
                                 (split_comparison, "not measured beside its joni comparator")):
-            units = copy.deepcopy(self.units)
-            # The comparison's unit has two groups, and the first holds the comparison.
-            change(holding(units, ISO_DATE_COUNT + "joni")["groups"])
+            changed = copy.deepcopy(units)
+            change(holding(changed, ISO_DATE_COUNT + "joni")["groups"])
             with self.subTest(change.__name__), self.assertRaisesRegex(ValueError, message):
-                work_units.check(units, self.manifest_rows, self.protocols)
-
+                work_units.check(changed, self.manifest_rows, self.protocols)
 
 if __name__ == "__main__":
     unittest.main()

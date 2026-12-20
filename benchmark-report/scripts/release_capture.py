@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import re
 import sys
+import tarfile
+import tempfile
 
 from baseline_data import baseline_rows, read_rows
 from language_data import CURRENT_PLATFORMS, LANGUAGES, MEMORY_MODES, digest, harness_overhead, language_rows
@@ -18,6 +20,9 @@ BASELINE = ROOT / 'tools/re2-benchmark/baseline'
 # Run and environment metadata keys in which a host records the release it loaded: baseline/run-shard.sh writes the
 # first two and aws/run-host.sh the third.
 RELEASE_METADATA = {'release_version', 'release_artifact_sha256', 'regulator_release_version'}
+# A frozen collector's deterministic archive, beside its pin as baseline/run-campaign.py writes them: its commit, with
+# the baseline tables its own generator made beside the baseline tooling.
+COLLECTOR_ARCHIVE = 'regulator.tar.gz'
 sys.path.insert(0, str(BASELINE))
 sys.path.insert(0, str(ROOT / 'tools/re2-benchmark/language'))
 import collection
@@ -26,18 +31,26 @@ import released_artifact
 import unit_session
 import work_units
 
+# The baseline manifests and generated tables a campaign validates against, from its collector's archive.
+BASELINE_TABLES = ('rows.tsv', 'shards.tsv', 'platforms.tsv', *work_units.TABLES)
+
 
 def load(path):
     return json.loads(Path(path).read_text())
 
 
-def load_collector(item, plan, engine_tree):
-    """The collector a suite names, or the campaign's; unless engine_tree is None, it must build that production
-    tree."""
+def collector_pin(item, plan):
+    """The path of the collector pin a suite names, or the campaign's."""
     path = item.get('candidate_provenance', plan.get('candidate_provenance'))
     if not path:
         raise ValueError('each release capture requires a pinned collector')
-    with Path(path).open() as source:
+    return Path(path)
+
+
+def load_collector(item, plan, engine_tree):
+    """The collector a suite names, or the campaign's; unless engine_tree is None, it must build that production
+    tree."""
+    with collector_pin(item, plan).open() as source:
         collectors = list(csv.DictReader(source, delimiter='\t'))
     if len(collectors) != 1 or (engine_tree is not None and collectors[0]['engine_tree'] != engine_tree):
         raise ValueError('collector pin must contain exactly one row matching the expected production tree')
@@ -141,12 +154,28 @@ def validate_language_ledger(ledger, plans):
     return receipts
 
 
-def validate_baseline(baseline, release, engine_tree, collector, shards=None):
+def archived_tables(pin, collector, destination):
+    """Extract into destination the baseline tables of the collector's archive beside its pin: the rows, shards and
+    platforms its campaign measured, and the units and protocols it froze, which later tooling may define or pack
+    otherwise."""
+    archive = pin.parent / COLLECTOR_ARCHIVE
+    if not archive.is_file() or digest(archive) != collector['archive_sha256']:
+        raise ValueError(f'collector archive {archive} is missing or differs from its pin')
+    with tarfile.open(archive, 'r:gz') as source:
+        for table in BASELINE_TABLES:
+            try:
+                (destination / table).write_bytes(source.extractfile(f'tools/re2-benchmark/baseline/{table}').read())
+            except (KeyError, AttributeError):
+                raise ValueError(f'collector archive {archive} lacks the baseline {table}') from None
+    return destination
+
+
+def validate_baseline(baseline, release, engine_tree, collector, tables, shards=None):
     """Require a complete unit campaign of the collector measuring engine_tree, of every shard or the selected
-    shards, reduced from exactly its accepted unit attempts. Require it to measure release's JAR when given and a
-    candidate build otherwise."""
+    shards, against the rows, shards, platforms, units and protocols in tables, reduced from exactly its accepted
+    unit attempts. Require it to measure release's JAR when given and a candidate build otherwise."""
     from build_capture_data import validate_reduction
-    platforms = BASELINE / 'platforms.tsv'
+    platforms = tables / 'platforms.tsv'
     if digest(platforms) != collector['platform_manifest_sha256']:
         raise ValueError('platform manifest differs from the baseline collector')
     primary = Path(baseline['primary']) / 'accepted-units.tsv'
@@ -154,8 +183,9 @@ def validate_baseline(baseline, release, engine_tree, collector, shards=None):
     fields = unit_session.UNIT_RECEIPT_FIELDS
     # The confirmation ledger needs the receipt schema the primary ledger's acceptance requires.
     confirmations = unit_session.read_tsv(confirmation, fields, fields) if confirmation else []
-    unit_session.validate_unit_campaign(BASELINE / 'rows.tsv', platforms, BASELINE / 'shards.tsv', primary,
-                                        baseline['campaign_id'], selected_shards=shards, confirmations=confirmations)
+    unit_session.validate_unit_campaign(tables / 'rows.tsv', platforms, tables / 'shards.tsv', primary,
+                                        baseline['campaign_id'], selected_shards=shards, confirmations=confirmations,
+                                        tables=tables)
     # The reducer refuses a phase whose correctness stage rejected any attempt; checking again here also
     # refuses a rejection recorded after the reduction was made.
     for ledger in (primary, confirmation):
@@ -270,7 +300,11 @@ def build(plan_path, targeted=False):
     # A candidate build's measured tree is its baseline collector's own.
     collector = candidate if release is None else load_collector(baseline, plan, engine_tree)
     collectors['baseline'] = collector
-    validate_baseline(baseline, release, engine_tree, collector, baseline.get('shards') if targeted else None)
+    # The campaign's own tables, which the checkout's may have changed or packed into other units since.
+    with tempfile.TemporaryDirectory() as tables:
+        validate_baseline(baseline, release, engine_tree, collector,
+                          archived_tables(collector_pin(baseline, plan), collector, Path(tables)),
+                          baseline.get('shards') if targeted else None)
     reduction = Path(baseline['reduction'])
     rows = language_rows(combined, manifests, selection=selection, platforms=CURRENT_PLATFORMS)
     # Only Trino-operations baseline rows read the lifecycle cases, and refuse to import without them.

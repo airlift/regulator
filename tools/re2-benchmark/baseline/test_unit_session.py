@@ -35,12 +35,10 @@ def load_module(name, path):
 
 SHARD_RESULTS = load_module("host_session_shard_results", BASELINE / "shard_results.py")
 UNIT_SESSION = load_module("unit_session", BASELINE / "unit_session.py")
-# A unit whose rows span both memory routes, measured in two groups.
+# A unit whose rows span both memory routes.
 UNIT = ("trino-operations", "1")
-# A unit owning protocol representatives, all in its first group.
-REPRESENTATIVE_UNIT = ("trino-operations", "3")
-# A shard of two units, each measured in two groups.
-GROUPED_SHARD = "trino-like-specialized"
+# A unit owning protocol representatives.
+REPRESENTATIVE_UNIT = ("trino-operations", "8")
 
 
 class TestUnitSession(unittest.TestCase):
@@ -76,13 +74,13 @@ class TestUnitSession(unittest.TestCase):
 
     def testGroupAttemptIsAccepted(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
-            fixture = UnitFixture(Path(temporary_directory), *UNIT, group="2")
+            fixture = UnitFixture(Path(temporary_directory), *UNIT)
             fixture.combine()
 
             receipt = UNIT_SESSION.validate_unit_results(fixture.root)
 
-            group = work_units.unit_group(fixture.unit, "2")
-            self.assertEqual((fixture.unit["unit_id"], "2", "host-session-1/3", "us-west-2", "spot"),
+            group = work_units.unit_group(fixture.unit, "1")
+            self.assertEqual((fixture.unit["unit_id"], "1", "host-session-1/3", "us-west-2", "spot"),
                              (receipt["unit_id"], receipt["group_id"], receipt["unit_attempt_id"], receipt["region"],
                               receipt["market"]))
             self.assertEqual(str(len(group["owned"])), receipt["owned_row_count"])
@@ -195,35 +193,6 @@ class TestUnitSession(unittest.TestCase):
                 validate(campaign, [
                     *repeated, *(receipt for receipt in campaign.receipts
                                  if (receipt["platform"], receipt["replica_id"]) != ("r8i", "2"))])
-
-    def testCampaignAcceptsAReplicaSplitAcrossInstancesNoOtherReplicaUsed(self):
-        def validate(campaign, receipts):
-            return UNIT_SESSION.validate_unit_campaign(
-                BASELINE / "rows.tsv", BASELINE / "platforms.tsv", BASELINE / "shards.tsv",
-                campaign.write_ledger(campaign.root / "accepted-units.tsv", receipts), "campaign", (1, 2, 3),
-                list(campaign.shard_ids))
-
-        def without(campaign, platform, unit, replica):
-            return [receipt for receipt in campaign.receipts
-                    if (receipt["platform"], receipt["unit_id"], receipt["replica_id"]) !=
-                    (platform, unit["unit_id"], str(replica))]
-
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            campaign = UnitCampaign(Path(temporary_directory), GROUPED_SHARD)
-            unit = campaign.units[0]
-            # Replica 3 measured its first group before an interruption and its second on a fresh host.
-            split = [*campaign.add("r8i", unit, 3, host=3, groups=("1",)),
-                     *campaign.add("r8i", unit, 3, host=4, groups=("2",))]
-            summary = validate(campaign, [*without(campaign, "r8i", unit, 3), *split])
-            self.assertEqual((2, 24), (summary["unit_count"], summary["accepted_attempts"]))
-
-            missing = f"missing=[('r8i', '{unit['unit_id']}', '3', '2')]"
-            with self.assertRaisesRegex(ValueError, re.escape(missing)):
-                validate(campaign, [*without(campaign, "r8i", unit, 3), split[0]])
-            # The second part ran on the host that measured replica 1.
-            reused = campaign.add("r8i", unit, 3, host=1, groups=("2",))
-            with self.assertRaisesRegex(ValueError, "replicas of a unit share an EC2 instance"):
-                validate(campaign, [*without(campaign, "r8i", unit, 3), split[0], *reused])
 
 
 PROTOCOLS = ("smoke", "qualification")

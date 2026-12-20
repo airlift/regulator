@@ -3,9 +3,11 @@ import argparse
 import copy
 import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 import statistics
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -236,9 +238,10 @@ class TestReleaseCapture(unittest.TestCase):
             collector = {'candidate_commit': confirmed[0]['candidate_commit'],
                          'archive_sha256': confirmed[0]['candidate_archive_sha256'],
                          'platform_manifest_sha256': release_capture.digest(release_capture.BASELINE / 'platforms.tsv')}
-            release_capture.validate_baseline(baseline, release, tree, collector)
+            release_capture.validate_baseline(baseline, release, tree, collector, release_capture.BASELINE)
             # A candidate-build campaign's reduction proves no release.
-            release_capture.validate_baseline({**baseline, 'reduction': unproven}, None, tree, collector)
+            release_capture.validate_baseline({**baseline, 'reduction': unproven}, None, tree, collector,
+                                              release_capture.BASELINE)
             lifecycle = collection.prepare(root / 'lifecycle')
             rows = release_capture.baseline_rows(reduction, lifecycle)
             # Every population imports on both platforms, though each worker ran several units of a shard.
@@ -290,7 +293,26 @@ class TestReleaseCapture(unittest.TestCase):
                 with self.subTest(paths=paths, engine_tree=engine_tree, release=measured_release, pin=pin), \
                         self.assertRaisesRegex(ValueError, message):
                     release_capture.validate_baseline({**baseline, **paths}, measured_release, engine_tree,
-                                                      {**collector, **pin})
+                                                      {**collector, **pin}, release_capture.BASELINE)
+
+    def test_baseline_takes_its_tables_from_the_collector_archive(self):
+        # The campaign's rows, shards, platforms and units are those its collector froze, which the checkout may
+        # define or pack otherwise.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frozen = {table: f'frozen {table}\n'.encode() for table in release_capture.BASELINE_TABLES}
+            archive = root / release_capture.COLLECTOR_ARCHIVE
+            with tarfile.open(archive, 'w:gz') as output:
+                for table, data in frozen.items():
+                    member = tarfile.TarInfo(f'tools/re2-benchmark/baseline/{table}')
+                    member.size = len(data)
+                    output.addfile(member, io.BytesIO(data))
+            pin, tables = root / 'provenance.tsv', root / 'tables'
+            tables.mkdir()
+            release_capture.archived_tables(pin, {'archive_sha256': release_capture.digest(archive)}, tables)
+            self.assertEqual(frozen, {table: (tables / table).read_bytes() for table in frozen})
+            with self.assertRaisesRegex(ValueError, 'differs from its pin'):
+                release_capture.archived_tables(pin, {'archive_sha256': '0' * 64}, tables)
 
     def test_build_refuses_a_campaign_it_cannot_attribute(self):
         with tempfile.TemporaryDirectory() as directory:
