@@ -236,7 +236,7 @@ means on either platform, rounded to a whole percent.
 
 ## What we publish
 
-**Preliminary results** for Regulator 2.3 measure a build of the candidate
+**Preliminary results** for Regulator 2.4 measure a build of the candidate
 source before release, rather than the published Maven JAR. The label is
 intended: the report names the candidate commit, and a campaign measuring
 the published JAR would supersede those results. If a later candidate
