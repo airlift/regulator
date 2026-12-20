@@ -905,18 +905,19 @@ def check_unit_campaign(receipts, platforms, units, unit_digests, allocations, m
 
 
 def validate_unit_campaign(manifest_path, platforms_path, shards_path, receipts_path, campaign_id,
-                           expected_replica_ids=(1, 2, 3), selected_shards=None,
-                           protocol_path=DIRECTORY / "row-protocol.tsv", confirmations=()):
-    """Validate an accepted-units.tsv ledger against the frozen units of the campaign's shards.
+                           expected_replica_ids=(1, 2, 3), selected_shards=None, confirmations=(), tables=DIRECTORY):
+    """Validate an accepted-units.tsv ledger against the frozen units of the campaign's shards, in the generated
+    tables under tables, by default the checkout's.
 
     confirmations are the accepted replica 4 receipts of the campaign's confirmation phase.
     """
     manifest_rows = load_rows_manifest(manifest_path)
     shards = campaign_shards(manifest_rows, load_shards(shards_path), selected_shards)
     platforms = load_platforms(platforms_path)
-    units = {unit_id: unit for unit_id, unit in work_units.load(DIRECTORY).items() if unit["shard_id"] in shards}
+    units = {unit_id: unit for unit_id, unit in work_units.load(tables).items() if unit["shard_id"] in shards}
     receipts = read_tsv(receipts_path, UNIT_RECEIPT_FIELDS, UNIT_RECEIPT_FIELDS)
-    check_unit_campaign(receipts, platforms, units, protocol_digests(units, row_protocol.load(protocol_path)),
+    protocols = row_protocol.load(tables / "row-protocol.tsv")
+    check_unit_campaign(receipts, platforms, units, protocol_digests(units, protocols),
                         platform_allocations(platforms, units), dict.fromkeys(shards, sha256_file(manifest_path)),
                         campaign_id, expected_replica_ids, confirmations)
     return {

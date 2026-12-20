@@ -44,9 +44,9 @@ TABLES = ("row-protocol.tsv", "units.tsv", "unit-rows.tsv")
 ROLES = ("owner", "representative")
 # A unit is a 15-minute work item.
 UNIT_SECONDS = 900
-# A measured group is at least five minutes, unless its unit is smaller. Each group repeats its routes'
-# correctness stage, which unit_cost does not charge, so smaller groups would spend a growing share of
-# the unit on work no estimate accounts for.
+# A measured group measures for at least five minutes, unless its unit is smaller. Each group repeats its
+# routes' correctness stage, charged as unit_cost.GROUP_OVERHEAD_SECONDS, so smaller groups would spend a
+# growing share of the unit on it.
 GROUP_SECONDS = 300
 # A unit runs its groups in order, odd replicas forward and even replicas mirrored, and sequences each
 # group's rows as its route handler sequences a route, comparator order included.
@@ -215,6 +215,17 @@ def estimate(atom, by_id, protocols, bindings):
         representative_count=representative_count(atom.owned, bindings))
 
 
+def group_seconds(group, by_id, protocols, bindings):
+    """Seconds to run a measured group: its rows and representatives, and the fixed work each group repeats."""
+    return estimate(group, by_id, protocols, bindings) + unit_cost.GROUP_OVERHEAD_SECONDS
+
+
+def unit_seconds(unit, atoms, by_id, protocols, bindings):
+    """Seconds to run a unit, the sum of its measured groups' seconds; atoms are its shard's atoms."""
+    return sum(group_seconds(group, by_id, protocols, bindings)
+               for group in measured_groups(unit, atoms, by_id, protocols, bindings))
+
+
 def shard_atoms(rows, protocols, scaling_groups):
     partition = Partition(row["row_id"] for row in rows)
     join_shared_requirements(partition, rows, protocols, scaling_groups, scaling_axes(scaling_groups))
@@ -226,11 +237,14 @@ def merge(atoms):
 
 
 def measured_groups(unit, atoms, by_id, protocols, bindings):
-    """A unit's measured groups, in run order by first row: its atoms joined by shared JMH launches, then
-    adjacent groups merged until each is at least GROUP_SECONDS, unless the unit is smaller."""
+    """A unit's measured groups, in run order by first row: the unit's atoms, of its shard's atoms, joined by
+    shared JMH launches, then adjacent groups merged until each measures for GROUP_SECONDS, unless the unit is
+    smaller."""
+    held = set(unit.owned)
     partition = Partition(unit.owned)
     for atom in atoms:
-        partition.join(atom.owned)
+        if atom.owned[0] in held:
+            partition.join(atom.owned)
     for _, methods in launches([by_id[row_id] for row_id in unit.owned], protocols):
         partition.join(row["row_id"] for _, method_rows in methods for row in method_rows)
     groups = []
@@ -299,14 +313,13 @@ def generate(manifest_rows, representatives, protocols):
     for shard_id, rows in shard_rows.items():
         shard_scaling = {group_id: group for group_id, group in scaling_groups.items() if group[0][0] == shard_id}
         atoms = shard_atoms(rows, protocols, shard_scaling)
-        packed = pack(atoms, lambda atom: estimate(atom, by_id, protocols, bindings))
+        packed = pack(atoms, lambda unit: unit_seconds(unit, atoms, by_id, protocols, bindings))
         for index, (unit, _) in enumerate(packed, 1):
             unit_representatives = sorted(
                 (replica_id, row_id) for row_id in unit.owned for replica_id in bindings.get(row_id, ()))
-            seconds = estimate(unit, by_id, protocols, bindings)
-            held = set(unit.owned)
-            groups = measured_groups(unit, [atom for atom in atoms if atom.owned[0] in held], by_id, protocols,
-                                     bindings)
+            groups = [measured_group(group_id, group.owned, unit_representatives,
+                                     group_seconds(group, by_id, protocols, bindings))
+                      for group_id, group in enumerate(measured_groups(unit, atoms, by_id, protocols, bindings), 1)]
             units.append({
                 "unit_id": unit_id(
                     shard_id, unit.owned,
@@ -316,10 +329,8 @@ def generate(manifest_rows, representatives, protocols):
                 "unit_index": index,
                 "owned": unit.owned,
                 "representatives": unit_representatives,
-                "estimated_seconds": seconds,
-                "groups": [measured_group(group_id, group.owned, unit_representatives,
-                                         estimate(group, by_id, protocols, bindings))
-                           for group_id, group in enumerate(groups, 1)],
+                "estimated_seconds": sum(group["estimated_seconds"] for group in groups),
+                "groups": groups,
             })
     check(units, manifest_rows, protocols)
     return units
@@ -400,14 +411,16 @@ def check_selectors(manifest_rows, protocols, owner):
 
 def check_groups(units, manifest_rows, protocols):
     """Each unit's groups partition its rows, each meets the requirements and holds its JMH launches whole,
-    and each fills GROUP_SECONDS unless it is its unit's only group. A group is named <unit>/<group>."""
+    and each measures for GROUP_SECONDS, beside its setup, unless it is its unit's only group. A group is named
+    <unit>/<group>."""
     owner = {}
     for unit in units:
         if sorted(row_id for group in unit["groups"] for row_id in group["owned"]) != sorted(unit["owned"]):
             raise ValueError(f"unit {unit['unit_id']} groups do not partition its rows")
         for group in unit["groups"]:
             owner.update((row_id, f"{unit['unit_id']}/{group['group_id']}") for row_id in group["owned"])
-            if group["estimated_seconds"] < GROUP_SECONDS and len(unit["groups"]) > 1:
+            measured = group["estimated_seconds"] - unit_cost.GROUP_OVERHEAD_SECONDS
+            if measured < GROUP_SECONDS and len(unit["groups"]) > 1:
                 raise ValueError(f"unit {unit['unit_id']} group {group['group_id']} is under {GROUP_SECONDS} seconds")
     check_requirements(manifest_rows, owner)
     check_selectors(manifest_rows, protocols, owner)

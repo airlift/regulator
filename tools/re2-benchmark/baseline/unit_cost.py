@@ -1,9 +1,14 @@
 """Static measurement seconds of manifest rows under their frozen protocols.
 
 These are the per-row, per-selector, and representative costs of a unit's JMH
-runs, and the cost of a language observation's runs. Engines are prebuilt, so
-building, pinned Trino preparation, and host bootstrap are not charged; they do
-not scale with the rows a host measures.
+runs, the fixed cost of each measured group, and the cost of a language
+observation's runs. Engines are prebuilt, so building, pinned Trino
+preparation, and host bootstrap are not charged; they do not scale with the
+rows a host measures.
+
+The constants are fitted to the measured group times of the 2.3 release runs
+on R9g, the slower platform, so a typical group runs near its estimate there;
+R8i groups run under theirs.
 """
 import math
 
@@ -12,12 +17,19 @@ from shard_results import jmh_runtime_seconds
 import row_protocol
 
 
-JMH_STARTUP_SECONDS = 2
+# A JVM's start, class loading, and JMH setup, outside its measured windows, on an R9g host of each instance size:
+# a two-vCPU host starts one in about four seconds, an eight-vCPU host in about two.
+JMH_STARTUP_SECONDS_BY_SIZE = {"large": 4, "2xlarge": 2}
+# Baseline units and the language bulk suite run on large hosts.
+JMH_STARTUP_SECONDS = JMH_STARTUP_SECONDS_BY_SIZE["large"]
 # A lease's timeout is this multiple of its groups' estimate, and a language measurement process's limit this
 # multiple of its own, so a slow host outruns neither by its estimate's error alone.
 TIMEOUT_FACTOR = 2
 # A full five-fork reference and five bounded host-JVM processes for one representative.
-PROTOCOL_REPRESENTATIVE_SECONDS = 132
+PROTOCOL_REPRESENTATIVE_SECONDS = 140
+# A baseline measured group's fixed work outside its rows' runs: each route's correctness stage, setup, and
+# result checks, repeated by every group whatever rows it holds.
+GROUP_OVERHEAD_SECONDS = 110
 
 
 def measured_seconds(protocol, processes):
@@ -98,32 +110,42 @@ def iteration_seconds(protocol, operation_seconds=None):
     return math.ceil(iteration / operation_seconds) * operation_seconds
 
 
-def language_process_seconds(protocol, native, operation_seconds=None, allocation=False):
+def startup_seconds(instance_type):
+    """A JVM's startup allowance on hosts of instance_type's size."""
+    return JMH_STARTUP_SECONDS_BY_SIZE[instance_type.split(".")[1]]
+
+
+def language_process_seconds(protocol, native, operation_seconds=None, allocation=False,
+                             startup=JMH_STARTUP_SECONDS):
     """One measurement process of a language observation whose operation takes operation_seconds, when known: a
     native comparator's repetitions, each a warmup and a timed run that last at least one operation, or a JMH
-    launcher and its timed forks, or with allocation, the forks of the protocol's separate allocation pass."""
+    launcher and its timed forks, each starting in startup seconds, or with allocation, the forks of the
+    protocol's separate allocation pass."""
     if native:
         operation = operation_seconds or 0
         return protocol["native_repetitions"] * (max(protocol["native_warmup_seconds"], operation) +
                                                  max(protocol["native_min_time_seconds"], operation))
     prefix = "allocation_" if allocation else ""
     forks = protocol[f"{prefix}forks"]
-    return JMH_STARTUP_SECONDS + forks * JMH_STARTUP_SECONDS + jmh_runtime_seconds(
+    return startup + forks * startup + jmh_runtime_seconds(
         1, forks, protocol[f"{prefix}warmup_iterations"], protocol[f"{prefix}measurement_iterations"],
         iteration_seconds(protocol, operation_seconds))
 
 
-def language_seconds(protocol, native, measured, verification_processes, operation_seconds=None):
-    """Seconds to verify and measure one language observation under one of its case's operations.
+def language_seconds(protocol, native, measured, verification_processes, operation_seconds=None,
+                     startup=JMH_STARTUP_SECONDS):
+    """Seconds to verify and measure one language observation under one of its case's operations, on hosts that
+    start a JVM in startup seconds.
 
     Verification starts verification_processes processes, each charged a startup, a conservative allowance even
     for a not-compatible observation, which only verifies. A measured observation then runs its native comparator,
     or JMH and the separate allocation pass of a protocol that has one."""
-    seconds = verification_processes * JMH_STARTUP_SECONDS
+    seconds = verification_processes * startup
     if measured:
-        seconds += language_process_seconds(protocol, native, operation_seconds)
+        seconds += language_process_seconds(protocol, native, operation_seconds, startup=startup)
         if not native and "allocation_forks" in protocol:
-            seconds += language_process_seconds(protocol, False, operation_seconds, allocation=True)
+            seconds += language_process_seconds(protocol, False, operation_seconds, allocation=True,
+                                                startup=startup)
     return seconds
 
 

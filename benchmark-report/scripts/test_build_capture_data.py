@@ -99,7 +99,7 @@ class TestBuildCaptureData(unittest.TestCase):
                 # The language result root's ledgers and unit attempts, beside its export.
                 for output in (export, evidence / 'language/semantic-rejections.tsv',
                                evidence / 'language/units/r8i/unit/replica-1/host/lease-1/unit-receipt.tsv',
-                               evidence / 'primary/accepted-units.tsv'):
+                               evidence / 'primary/accepted-units.tsv', evidence / 'regulator.tar.gz'):
                     changed = self.arguments(root)
                     changed.output = output
                     with self.subTest(paths=paths, export=reference, output=output), \

@@ -22,8 +22,8 @@ class TestUnitCost(unittest.TestCase):
             (protocol("jmh-processes", 5, 10, "300ms", 10, "50ms"), 17.5),
             (protocol("jmh-processes", 5, 10, "1s", 10, "1s"), 100),
             # Every JMH fork starts its own JVM.
-            (protocol("jmh-forks", 1, 10, "50ms", 10, "50ms"), 3),
-            (protocol("jmh-forks", 5, 10, "1s", 10, "1s"), 110),
+            (protocol("jmh-forks", 1, 10, "50ms", 10, "50ms"), 5),
+            (protocol("jmh-forks", 5, 10, "1s", 10, "1s"), 120),
             # Google Benchmark's sizing runs and overshoot of each minimum time, unequal so that swapped
             # warmup and measurement charges differ.
             (protocol("native-repetitions", 1, 10, "1s", 10, "50ms"), 25.75),
@@ -41,12 +41,12 @@ class TestUnitCost(unittest.TestCase):
         ]
         protocols = {row["row_id"]: bounded for row in rows}
         # Three rows whose 50 ms windows add up to five seconds each, two selectors that each start a
-        # compiler-hints JVM and five processes at two seconds, and one representative.
-        self.assertAlmostEqual(15 + 24 + 132, unit_cost.estimate(rows, protocols, representative_count=1))
+        # compiler-hints JVM and five processes at four seconds, and one representative.
+        self.assertAlmostEqual(15 + 48 + 140, unit_cost.estimate(rows, protocols, representative_count=1))
         # A specialized-pattern or uap-core suite runs each workload in its own selector.
         for suite in ("trino-specialized-patterns", "java-uap-core"):
             alone = [{**row, "suite": suite} for row in rows]
-            self.assertAlmostEqual(15 + 36, unit_cost.estimate(alone, protocols), msg=suite)
+            self.assertAlmostEqual(15 + 72, unit_cost.estimate(alone, protocols), msg=suite)
         # Another method, or another protocol of the same method, starts a selector of its own.
         longer = protocol("jmh-processes", 5, 10, "300ms", 10, "50ms")
         for split, row, row_protocol_fields in (
@@ -54,7 +54,7 @@ class TestUnitCost(unittest.TestCase):
                 ("protocol", {**rows[0], "row_id": "d"}, longer)):
             with self.subTest(split=split):
                 self.assertAlmostEqual(
-                    15 + 24 + unit_cost.row_seconds(row_protocol_fields) + 12,
+                    15 + 48 + unit_cost.row_seconds(row_protocol_fields) + 24,
                     unit_cost.estimate([*rows, row], {**protocols, "d": row_protocol_fields}))
 
     def test_trino_like_rows_are_charged_their_one_second_windows(self):
@@ -62,7 +62,7 @@ class TestUnitCost(unittest.TestCase):
         protocols = row_protocol.load(BASELINE / "row-protocol.tsv")
         self.assertEqual(36, len(rows))
         # Each of the three systems is one selector.
-        self.assertAlmostEqual(36 * 100 + 3 * 12, unit_cost.estimate(rows, protocols))
+        self.assertAlmostEqual(36 * 100 + 3 * 24, unit_cost.estimate(rows, protocols))
 
 
 if __name__ == "__main__":

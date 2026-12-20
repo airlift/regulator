@@ -29,11 +29,13 @@ Pages entry point and loads its data over HTTP.
 ## Publish a campaign
 
 Start from [release qualification](../docs/benchmarks/QUALIFICATION_PLAN.md).
-Build the capture from a checkout of the collector commit. Validation
-checks the baseline against that checkout's rows, shards, platforms and
-work units. Restore the verified raw root with
-[finish and fetch](../tools/re2-benchmark/aws/README.md#finish-and-clean-up).
-Keep it, the frozen plans and the complete capture outside the public site.
+Build the capture with the current tooling, even for an older campaign.
+Validation checks the baseline against the rows, shards, platforms and work
+units in its collector's frozen archive, and each language plan against the
+units it froze. Restore the verified raw root with
+[finish and fetch](../tools/re2-benchmark/aws/README.md#finish-and-clean-up),
+including each collector's `regulator.tar.gz` beside its pin. Keep it, the
+frozen plans and the complete capture outside the public site.
 
 ### 1. Build the complete and public files
 
@@ -44,7 +46,6 @@ Choose fresh output paths outside the campaign inputs and result roots.
 
 ```bash
 scripts=benchmark-report/scripts
-python3 tools/re2-benchmark/baseline/generate-units.py
 target/benchmark-analysis/bin/python "$scripts/build_capture_data.py" \
   --released-campaign "$archive/campaign-paths.json" \
   --complete-output "$archive/complete-campaign.json" \
@@ -159,8 +160,8 @@ building a schema 2 report.
 
 | Input | Required evidence |
 |---|---|
-| Baseline | Complete accepted units against the collector's rows, shards, platforms and generated protocols. The reduction's `output-checksums.tsv` must verify and `host-rows.tsv` must identify exactly the accepted attempt groups. LIKE lifecycle comes from baseline. |
-| Language | Complete lifecycle and bulk plans. Each export matches its plan, accepted group receipts, instance types, row ownership and export digests. Keep `accepted-units.tsv` and `semantic-rejections.tsv` beside each export. |
+| Baseline | Complete accepted units against the rows, shards, platforms, generated units and protocols in the collector's archive, `regulator.tar.gz` beside the pin. The reduction's `output-checksums.tsv` must verify and `host-rows.tsv` must identify exactly the accepted attempt groups. LIKE lifecycle comes from baseline. |
+| Language | Complete lifecycle and bulk plans. Each export matches its plan, the units the plan froze, accepted group receipts, instance types, row ownership and export digests. Keep `accepted-units.tsv` and `semantic-rejections.tsv` beside each export. |
 | Both | No semantic rejection. Verify R8i and R9g coverage, memory modes, independent instances, paired operations, build provenance and checksums. |
 
 The baseline reduction's `summary.json` determines which source was measured.

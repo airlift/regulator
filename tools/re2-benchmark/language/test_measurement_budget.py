@@ -15,7 +15,7 @@ class TestMeasurementBudget(unittest.TestCase):
         self.assertEqual(3600, budget(collection.PROTOCOL, True))
         # The steady bulk protocol's eighty iterations do not: its launcher and forks start, then run.
         steady = collection.STEADY_PROTOCOLS["language-bulk"]
-        self.assertEqual(math.ceil(2 * (6 * 2 + 5 * 80 * 17.1)), budget(steady, False, 17.1))
+        self.assertEqual(math.ceil(2 * (6 * 4 + 5 * 80 * 17.1)), budget(steady, False, 17.1))
         self.assertEqual(3600, budget(steady, False, 17.1, allocation=True))
         # An iteration ends with the operation in progress, so a 0.3-second operation stretches it to 1.2 seconds.
         self.assertAlmostEqual(1.2, collection.unit_cost.iteration_seconds(steady, 0.3))

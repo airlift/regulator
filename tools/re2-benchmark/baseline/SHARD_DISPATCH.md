@@ -134,12 +134,18 @@ enumeration, so the process metadata records
 counterbalancing that did not occur.
 
 `unit_cost.py` estimates the measurement seconds of any set of rows from their
-frozen protocols: every warmup and measurement window, a two-second startup
+frozen protocols: every warmup and measurement window, a four-second startup
 allowance for each JVM a selector or a Joni or JDK fork starts, and every
-representative comparison. For Google Benchmark's sizing runs, it charges a
-native row 2.5 times its warmup windows and 1.5 times its measurement windows.
-It leaves out the pinned Trino preparation and host bootstrap, which do not
-grow with the rows a host measures.
+representative comparison. Each measured group is also charged 110 seconds
+for the correctness stage and setup its routes repeat. For Google Benchmark's
+sizing runs, it charges a native row 2.5 times its warmup windows and 1.5
+times its measurement windows. It leaves out the pinned Trino preparation and
+host bootstrap, which do not grow with the rows a host measures. The
+constants are fitted to the 2.3 release runs' R9g group times, so a typical
+group runs near its estimate on R9g and under it on R8i. A JVM's startup
+allowance follows the R9g host's size: four seconds on the two-vCPU hosts
+that measure baseline units, and two on the eight-vCPU hosts a language plan
+may use.
 
 Measured-shard normalization requires exactly one process sample group in each
 top-level JMH JSON file.
@@ -205,8 +211,9 @@ measures one group of a unit, and a unit worker host leases units one at a time
   smallest row ID, into the unit with the lowest estimate. When a unit holding
   several atoms exceeds the budget, the shard gets one more unit and is packed
   again; `trino-like` needs six rather than five. Costs come from
-  `unit_cost.py`, including each unit's own selector startups and, for the
-  most demanding of replicas 1 to 3, its representatives. The model counts a
+  `unit_cost.py`, including each unit's own selector startups, each of its
+  measured groups' fixed work, and, for the most demanding of replicas 1 to 3,
+  its representatives. The model counts a
   startup per method even where methods sharing one `-p` block run as one
   selector, a deliberately conservative allowance. Units are indexed by
   their smallest owned row ID.
@@ -228,8 +235,9 @@ measures one group of a unit, and a unit worker host leases units one at a time
   routes' correctness stage and JVM startups again; a short last group merges
   into the one before it, so a unit shorter than 5 minutes stays one group. A
   representative belongs to its row's group. Group IDs number the groups from 1
-  in that order. The generated tables hold 43 groups for 38 units; most units
-  are one group because one `-p` block spans their atoms.
+  in that order. Each group's fixed work is charged to its unit, so the
+  generated tables hold one group for each of their 77 units, and a reclaimed
+  Spot instance loses the whole baseline unit it was running.
 
 ### Running a Unit
 

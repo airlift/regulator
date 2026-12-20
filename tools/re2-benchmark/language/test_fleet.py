@@ -200,9 +200,10 @@ class TestFleet(unittest.TestCase):
         units = self.assert_units_keep_comparisons_whole(56)
         # Each JMH iteration of the slow comparator lasts one invocation, a pass over the case's eight inputs, its
         # processes verifying the case and each operation first; the candidate's observations keep their one-second
-        # iterations.
-        verification = (1 + len(collection.OPERATIONS)) * fleet.unit_cost.JMH_STARTUP_SECONDS
-        jmh = (1 + 5) * fleet.unit_cost.JMH_STARTUP_SECONDS
+        # iterations. The lifecycle suite's R9g hosts have eight vCPUs, so each process starts in their time.
+        startup = fleet.unit_cost.JMH_STARTUP_SECONDS_BY_SIZE["2xlarge"]
+        verification = (1 + len(collection.OPERATIONS)) * startup
+        jmh = (1 + 5) * startup
         slow, ordinary = verification + jmh + 5 * 20 * 17.1 * 8, verification + jmh + 5 * 20
         [alone] = [unit for unit in units.values() if row in unit["owned"]]
         self.assertEqual(3, len(alone["owned"]))
@@ -244,6 +245,20 @@ class TestFleet(unittest.TestCase):
         collection.save(self.directory / "plan.json", plan)
         with self.assertRaisesRegex(ValueError, "differs from its parent"):
             fleet.validate(self.directory)
+
+    def test_measured_plan_keeps_the_units_an_earlier_cost_model_packed(self):
+        # Prepared when the cost model charged a slower JVM start, the plan's units differ from today's packing.
+        with patch.object(fleet.unit_cost, "startup_seconds", lambda instance_type: 30):
+            plan = fleet.prepare(self.source, self.directory)
+        with self.assertRaisesRegex(ValueError, "work units differ"):
+            fleet.validate(self.directory)
+        self.assertEqual(plan, fleet.validate(self.directory, recorded_budgets=True))
+        # Its units must still hold every comparison of the plan.
+        dropped = next(iter(fleet.work_units.load(self.directory)))
+        for path in (self.directory / name for name in ("units.tsv", "unit-rows.tsv")):
+            path.write_text("".join(line for line in path.read_text().splitlines(True) if dropped not in line))
+        with self.assertRaisesRegex(ValueError, "work units differ"):
+            fleet.validate(self.directory, recorded_budgets=True)
 
     def write_results(self, plan):
         """Synthetic evidence exercises the real raw-data reducer, without any timing process."""
@@ -737,6 +752,29 @@ class TestFleet(unittest.TestCase):
         result_root, _ = self.run_campaign(classes=lambda platform, replica: "d" * 64 if replica == "2" else "c" * 64)
         with self.assertRaisesRegex(ValueError, "mixed candidates, candidate classes"):
             fleet.aggregate(self.directory, result_root, self.root / "export.json")
+
+    def test_campaign_accepts_a_replica_split_across_instances_no_other_replica_used(self):
+        _, receipts = self.run_campaign()
+        plans = {self.directory: fleet.validate(self.directory, recorded_budgets=True)}
+        unit_id = next(unit_id for unit_id, unit in fleet.work_units.load(self.directory).items()
+                       if len(unit["groups"]) > 1)
+
+        def replica(receipt, replica_id):
+            return (receipt["platform"], receipt["unit_id"], receipt["replica_id"]) == ("r9g", unit_id, replica_id)
+
+        # A reclaimed host's replica finishes its later groups on a replacement instance.
+        split = copy.deepcopy(receipts)
+        moved = [receipt for receipt in split if replica(receipt, "3") and receipt["group_id"] != "1"]
+        for receipt in moved:
+            receipt.update(instance_id="i-replacement", host_epoch="replacement", unit_attempt_id="replacement/1")
+        fleet.validate_unit_campaign(plans, split, receipts[0]["campaign_id"])
+        # Later groups on another replica's instance are not an independent replica.
+        first = next(receipt for receipt in split if replica(receipt, "1"))
+        for receipt in moved:
+            receipt.update(instance_id=first["instance_id"], host_epoch=first["host_epoch"],
+                           unit_attempt_id=f"{first['unit_attempt_id'].rsplit('/', 1)[0]}/999")
+        with self.assertRaisesRegex(ValueError, "replicas of a unit share an EC2 instance"):
+            fleet.validate_unit_campaign(plans, split, receipts[0]["campaign_id"])
 
     def test_local_preflight_checks_all_partitions_without_measurement(self):
         plan = self.prepare_small_plan()

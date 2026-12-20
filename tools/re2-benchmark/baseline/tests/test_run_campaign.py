@@ -77,12 +77,19 @@ def campaign_settings(root, platform_regions=None, purchase=None, buckets=None, 
 WATCHER_LINE = re.search(r'echo "([^"]*)" >&2\n *shutdown -h now', RUN_CAMPAIGN.WORKER_USER_DATA.read_text())[1]
 
 
-def synthetic_units(seconds, **counts):
-    """counts[shard] units of each shard, numbered from 1, each one group estimated at seconds."""
+def synthetic_units(seconds, groups=1, **counts):
+    """counts[shard] units of each shard, numbered from 1, each of groups groups estimated at seconds, as a language
+    unit measures each of its comparisons in a group of its own."""
     return {f"{shard}-{index}": {"unit_id": f"{shard}-{index}", "shard_id": shard, "unit_index": str(index),
-                                 "estimated_seconds": str(seconds),
-                                 "groups": [{"group_id": "1", "estimated_seconds": seconds}]}
+                                 "estimated_seconds": str(seconds * groups),
+                                 "groups": [{"group_id": str(group), "estimated_seconds": seconds}
+                                            for group in range(1, groups + 1)]}
             for shard, count in counts.items() for index in range(1, count + 1)}
+
+
+def grouped_units():
+    """Two units of the grouped shard, each of two groups; every baseline unit is one group."""
+    return synthetic_units(300, groups=2, grouped=2)
 
 
 def launch_refusals(reader):
@@ -2581,7 +2588,7 @@ class TestRunCampaign(unittest.TestCase):
 
             recover()
             # A restart revalidates the ledger against the retained attempts, one per group.
-            self.assertEqual(12, len(recover()))
+            self.assertEqual(24, len(recover()))
             self.assertEqual(
                 sorted(campaign.receipts, key=RUN_CAMPAIGN.group_identity),
                 sorted(RUN_CAMPAIGN.read_accepted_units(ledger), key=RUN_CAMPAIGN.group_identity))
@@ -2589,18 +2596,18 @@ class TestRunCampaign(unittest.TestCase):
             confirmations = Path(temporary_directory) / "confirmation-jobs.tsv"
             confirmations.write_text(
                 f"platform\tshard_id\tunit_id\nr8i\t{unit['shard_id']}\t{unit['unit_id']}\n")
-            # Replica 3 measured its second group on host 5 after an interruption; the confirmation avoids
-            # every instance of the split replica.
-            split = [receipt for receipt in campaign.receipts
-                     if (receipt["platform"], receipt["unit_id"], receipt["replica_id"], receipt["group_id"]) !=
-                     ("r8i", unit["unit_id"], "3", "2")] + campaign.add("r8i", unit, 3, host=5, groups=("2",))
+            # Replica 3 was measured again on host 5 after an interruption; the confirmation avoids every
+            # instance that measured a replica.
+            retried = [receipt for receipt in campaign.receipts
+                       if (receipt["platform"], receipt["unit_id"], receipt["replica_id"]) !=
+                       ("r8i", unit["unit_id"], "3")] + campaign.add("r8i", unit, 3, host=5)
             self.assertEqual(
-                [("r8i", unit["unit_id"], 4, frozenset({"i-r8i-1", "i-r8i-2", "i-r8i-3", "i-r8i-5"}))],
+                [("r8i", unit["unit_id"], 4, frozenset({"i-r8i-1", "i-r8i-2", "i-r8i-5"}))],
                 RUN_CAMPAIGN.read_confirmation_units(
-                    confirmations, [self.platform], {unit["unit_id"]: unit}, split))
+                    confirmations, [self.platform], {unit["unit_id"]: unit}, retried))
             with self.assertRaisesRegex(SystemExit, "needs every group of its primary replicas"):
                 RUN_CAMPAIGN.read_confirmation_units(
-                    confirmations, [self.platform], {unit["unit_id"]: unit}, split[:-1])
+                    confirmations, [self.platform], {unit["unit_id"]: unit}, retried[:-1])
             # A requeued replica's later completion is superseded: the first accepted attempt stays.
             first = {}
             for accepted in campaign.receipts:
@@ -3540,7 +3547,7 @@ class TestUnitWorkers(unittest.TestCase):
             fleet = FakeUnitFleet(Path(temporary) / "hosts")
             gate = RUN_CAMPAIGN.unit_session.validate_unit_campaign
             with patch.object(RUN_CAMPAIGN.unit_session, "validate_unit_campaign", wraps=gate) as validated:
-                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 2, 1)
             validated.assert_called_once()
             self.assertEqual(2, len(fleet.hosts))
             # Each planned worker launched; a pool at its limit plans none ahead.
@@ -3693,8 +3700,8 @@ class TestUnitWorkers(unittest.TestCase):
         for script in ("interrupt", "silent-interrupt"):
             with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary, \
                     self.dispatchers() as dispatchers:
-                fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}})
-                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=grouped_units(), scripts={1: {1: script}})
+                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2, 1)
                 interrupted, other, replacement = fleet.hosts
                 self.assertEqual(1, dispatchers[0][0].failures.get(f"r8i/{interrupted.leases[1]['unit_id']}/replica-1"))
                 self.assertEqual(("spot", "spot", "on-demand"), (interrupted.market, other.market, replacement.market))
@@ -3784,9 +3791,10 @@ class TestUnitWorkers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             # The controller stops once it settled the interruption, before it leased the rest; a restart
             # rebuilds the rest from its ledgers.
-            fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: "interrupt-progress"}}, abort_after=3)
+            fleet = FakeUnitFleet(Path(temporary) / "hosts", units=grouped_units(),
+                                  scripts={1: {1: "interrupt-progress"}}, abort_after=3)
             with self.assertRaisesRegex(SystemExit, "controller stopped"):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2, 1)
             interrupted = fleet.hosts[0]
             unit_id = interrupted.leases[1]["unit_id"]
             self.assertEqual([(interrupted.session, "interrupted-progress", "1")],
@@ -3794,7 +3802,7 @@ class TestUnitWorkers(unittest.TestCase):
                               if row["outcome"].startswith("interrupted")])
             fleet.abort_after = None
             with self.dispatchers() as dispatchers:
-                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                result_root = self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2, 1)
             [(replacement, lease)] = [(host, lease) for host in fleet.hosts[1:] for lease in host.leases.values()
                                       if (host.platform, lease.get("unit_id")) == ("r8i", unit_id)]
             self.assertEqual(("spot", ["2"]), (replacement.market, lease["groups"]))
@@ -3811,7 +3819,8 @@ class TestUnitWorkers(unittest.TestCase):
             # Host 1 is interrupted after its first group, whose gathering outlasts host 2's boot deadline. Host 2
             # boots a minute after its launch, after the listing that found host 1's interruption, so it is not
             # judged to have missed its deadline while the controller waits for host 1's completion.
-            fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: "interrupt-progress"}},
+            fleet = FakeUnitFleet(Path(temporary) / "hosts", units=grouped_units(),
+                                  scripts={1: {1: "interrupt-progress"}},
                                   setup_seconds=lambda host: 60 if host.number == 2 else 0)
             gather = RUN_CAMPAIGN.gather_group
 
@@ -3821,7 +3830,7 @@ class TestUnitWorkers(unittest.TestCase):
                 return gather(validation, result_root, staging, item, expected, *arguments)
 
             with patch.object(RUN_CAMPAIGN, "gather_group", side_effect=slow):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2, 1)
             booting = fleet.hosts[1]
             self.assertEqual([], [row["detail"] for row in self.ledger
                                   if row["host_session"] == booting.session and row["outcome"] == "released"])
@@ -3982,7 +3991,7 @@ class TestUnitWorkers(unittest.TestCase):
                 slow_cleanup=lambda host: host.number == 2,
                 unlisted=lambda host: host.number == 2 and ("complete", fleet.hosts[0].session, 1) not in fleet.log)
             with self.dispatchers() as dispatchers:
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 6, 3)
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 6, 3)
             first, silent = fleet.hosts[:2]
             failed, held = first.leases[1]["unit_id"], silent.leases[1]["unit_id"]
             # Its session's tag finds it. At its boot deadline the lease it was launched with is released without
@@ -4639,7 +4648,7 @@ class TestUnitWorkers(unittest.TestCase):
                     key.startswith(ended.result_prefix) and fleet.time() < ended.ended_at + 300)])
 
             fleet.delete = keep_results
-            self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 4, 2)
+            self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 4, 2)
             ended = fleet.hosts[0]
             self.assertEqual([], [entry for entry in fleet.log[fleet.log.index(("exit", ended.session)):]
                                   if entry[:2] == ("lease", ended.session)])
@@ -4652,7 +4661,7 @@ class TestUnitWorkers(unittest.TestCase):
             fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {2: "claim"}, 2: {1: "fail"}},
                                   setup_seconds=lambda host: 40 if host.number == 1 else 0)
             with self.dispatchers() as dispatchers:
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 4, 2)
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 4, 2)
             claimed, failed = fleet.hosts[:2]
             unit = failed.leases[1]["unit_id"]
             # The controller's lease of it loses to the claim, so the unit goes to a new host having spent only
@@ -4738,14 +4747,14 @@ class TestUnitWorkers(unittest.TestCase):
                     self.assertGreaterEqual(projected[0], 900)
 
     def test_slow_hosts_whose_groups_keep_heartbeating_keep_their_leases(self):
-        # Loaded hosts run each trino-operations group, two to a lease, for 4.3 or 4.9 times its estimate, so a lease
-        # runs past its lease timeout and the stop time its leases gave its host. Groups that keep heartbeating as
-        # their output grows all complete and are accepted, their hosts kept running by the renewals of their
-        # reservations they read, within the renewal cap. One host per platform runs each lease with the next one
-        # written ahead, whose later stop time it learns from its stop-by object. A silent one on the one slow host
-        # is judged stalled, and its replica goes to another host.
-        units = RUN_CAMPAIGN.work_units.load(SCRIPT.parent)
-        progressing = {unit_id: "progress" for unit_id, unit in units.items() if unit["shard_id"] == "trino-operations"}
+        # Loaded hosts run each group, two to a lease, for 4.3 or 4.9 times its estimate, so a lease runs past its
+        # lease timeout and the stop time its leases gave its host. Groups that keep heartbeating as their output
+        # grows all complete and are accepted, their hosts kept running by the renewals of their reservations they
+        # read, within the renewal cap. One host per platform runs each lease with the next one written ahead, whose
+        # later stop time it learns from its stop-by object. A silent one on the one slow host is judged stalled, and
+        # its replica goes to another host.
+        units = synthetic_units(400, groups=2, grouped=3)
+        progressing = dict.fromkeys(units, "progress")
         follow = RUN_CAMPAIGN.UnitDispatcher.follow
         for pace, hosts, slow, unit_scripts, lost in ((4.9, 2, lambda host: True, progressing, []),
                                                       (4.3, 1, lambda host: True, progressing, []),
@@ -4762,11 +4771,11 @@ class TestUnitWorkers(unittest.TestCase):
             with self.subTest(pace=pace, hosts=hosts, progressing=bool(unit_scripts)), \
                     tempfile.TemporaryDirectory() as temporary, \
                     patch.object(RUN_CAMPAIGN.UnitDispatcher, "follow", autospec=True, side_effect=record):
-                fleet = FakeUnitFleet(Path(temporary) / "hosts", timed=True, unit_scripts=unit_scripts)
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=units, timed=True, unit_scripts=unit_scripts)
                 group_seconds = fleet.group_seconds
                 fleet.group_seconds = lambda host, lease, group: (
                     group_seconds(host, lease, group) * (pace if slow(host) else 1))
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-operations"], 2 * hosts, hosts)
+                self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2 * hosts, hosts)
                 self.assertEqual(lost, [row["detail"] for row in self.ledger if row["outcome"] == "lost"])
                 self.assertEqual(len(lost), fleet.hosts[0].terminations)
                 if lost:
@@ -5177,14 +5186,14 @@ class TestUnitWorkers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             fleet = FakeUnitFleet(Path(temporary) / "hosts", abort_after=2)
             with self.assertRaisesRegex(SystemExit, "controller stopped"):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 2, 1)
             self.assertTrue(any(entry[0] == "complete" for entry in fleet.log))
             fleet.abort_after = None
             stopped = {int(host.epoch):
                        max([host.stop_by] + [lease.get("stop_by", 0) for lease in host.leases.values()])
                        for host in fleet.hosts}
             with self.dispatchers() as dispatchers:
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 2, 1)
             self.assertEqual(2, len(fleet.hosts))
             # An adopted worker is booked to the region it was placed in.
             self.assertEqual({int(host.epoch): host.region for host in fleet.hosts},
@@ -6066,9 +6075,9 @@ class TestUnitWorkers(unittest.TestCase):
                                ("interrupt-semantic", "semantic failure: status 44"),
                                ("budget-overrun", "measurement budget overrun: status 45")):
             with self.subTest(script=script), tempfile.TemporaryDirectory() as temporary:
-                fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={1: {1: script}})
+                fleet = FakeUnitFleet(Path(temporary) / "hosts", units=grouped_units(), scripts={1: {1: script}})
                 with self.assertRaisesRegex(SystemExit, f"unresolved units: .*{detail}"):
-                    self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 2, 1)
+                    self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 2, 1)
                 rejected = fleet.hosts[0]
                 self.assertEqual([(rejected.session, "1", detail)],
                                  [(row["host_session"], row["sequence"], row["detail"])
@@ -6147,7 +6156,7 @@ class TestUnitWorkers(unittest.TestCase):
             fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={
                 **{host: {1: "stall"} for host in range(1, attempts + 1)}, attempts + 1: {1: "fail"}})
             with self.assertRaisesRegex(SystemExit, "unresolved units"):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 1, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["trino-specialized-patterns-b"], 1, 1)
             lost, retried = fleet.hosts[0].leases[1]["unit_id"], fleet.hosts[attempts].leases[1]["unit_id"]
             self.assertEqual([("lost", lost)] * attempts + [("failed", retried), ("accepted", retried)],
                              [(row["outcome"], row["unit_id"]) for row in self.ledger
@@ -6167,11 +6176,11 @@ class TestUnitWorkers(unittest.TestCase):
             # One host at a time: the first r8i unit fails on every host but its last, which finishes a group and
             # fails.
             attempts = RUN_CAMPAIGN.MAX_UNIT_ATTEMPTS
-            fleet = FakeUnitFleet(Path(temporary) / "hosts", scripts={
+            fleet = FakeUnitFleet(Path(temporary) / "hosts", units=grouped_units(), scripts={
                 host: {1: "silent-crash" if host == attempts else "fail"} for host in range(1, attempts + 1)})
             with self.assertRaisesRegex(SystemExit, "unresolved units: r8i/.* worker exited: classification="
                                                     f"benchmark-failure; spent its {attempts} attempts"):
-                self.run_phase(Path(temporary), fleet, "smoke", ["trino-like-specialized"], 1, 1)
+                self.run_phase(Path(temporary), fleet, "smoke", ["grouped"], 1, 1)
             crashed = fleet.hosts[attempts - 1]
             self.assertEqual(attempts, self.lease_count(crashed.leases[1]))
             # The lost lease records the group it finished.
