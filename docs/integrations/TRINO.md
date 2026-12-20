@@ -105,3 +105,7 @@ A Trino-side integration using Regulator needs to meet the following contract:
 - **Explicit fallback policy.** Define explicitly how unsupported patterns and
   documented incompatibilities are handled (reject or route explicitly to
   another engine) rather than relying on implicit fallback.
+
+A proposal to adopt Regulator in Trino also carries the differential and
+performance evidence listed in
+[Trino adoption proposals](../MAINTAINING_REGULATOR.md#trino-adoption-proposals).

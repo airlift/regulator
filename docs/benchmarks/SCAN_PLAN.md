@@ -676,7 +676,8 @@ identical benchmark classes, inputs, operation arguments, JVM settings, and
 result checks. Measure dot-all and ordinary-dot separately. Include compilation
 and fallback costs, allocation, and both native-access modes. Short development
 runs are directional, not final qualification. Required architecture evidence
-and final qualification remain governed by [METHODOLOGY.md](METHODOLOGY.md).
+and final qualification remain governed by the
+[qualification plan](QUALIFICATION_PLAN.md).
 
 Do not expand coverage based solely on aggregate speedups. Preserve the URL and
 mixed-plan controls at every stage. If a richer operation increases ordinary

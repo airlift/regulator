@@ -46,8 +46,9 @@ The [README summary](../README.md#performance) reports geometric means on Gravit
 with native access and reused patterns. Regulator leads on both everyday
 expressions and text processing overall. The crate is faster on some rows,
 including a single `find` on short rows for several everyday patterns. See
-[Why Regulator is fast](WHY_FAST.md) and the
-[benchmark report](https://airlift.github.io/regulator/benchmarks/).
+[Why Regulator is fast](WHY_FAST.md), the
+[benchmark report](https://airlift.github.io/regulator/benchmarks/), and
+[How to read the README](benchmarks/HOW_WE_MEASURE.md#how-to-read-the-readme).
 
 ## Regulator is an RE2 port. Why is it faster than RE2?
 
@@ -239,7 +240,8 @@ The [benchmark report](https://airlift.github.io/regulator/benchmarks/) runs
 every regex row with and without native access, always with the Vector API on,
 so its pure-Java results include vector scans. LIKE has no native route, so
 each LIKE row is measured once and appears in both views. See
-[Runtime flags](GETTING_STARTED.md#runtime-flags) and
+[Platforms and memory modes](benchmarks/HOW_WE_MEASURE.md#platforms-and-memory-modes),
+[Runtime flags](GETTING_STARTED.md#runtime-flags), and
 [Runtime acceleration](reference/REGULATOR_API.md#runtime-acceleration).
 
 ## How many uses does a pattern need to pay back its compile time?
@@ -253,17 +255,20 @@ for fixed-width patterns. Each has its own eligibility rules.
 The figures below are from the Regulator 2.4 preliminary results with
 native access enabled.
 
-For the 14 everyday patterns in the default interpreted form, compilation alone
-takes about 80 to 85 times as long as the JDK's (geometric means on the two
-platforms; 35 to 275 times by pattern), and 5 to 6 times as long as Joni's (1.6
-to 34 times by pattern). It takes about twice as long as native RE2's, longer
-on 13 of the 14 patterns, and about half as long as the Rust crate's overall,
-though longer on 3 of them.
+For the 14 everyday patterns in the
+[default interpreted form](reference/REGULATOR_API.md#generated-bytecode),
+compilation alone takes about 80 to 85 times as long as the JDK's (geometric
+means on the two platforms; 35 to 275 times by pattern), and 5 to 6 times as
+long as Joni's (1.6 to 34 times by pattern). It takes about twice as long as
+native RE2's, longer on 13 of the 14 patterns, and about half as long as the
+Rust crate's overall, though longer on 3 of them.
 
 The [benchmark report](https://airlift.github.io/regulator/benchmarks/) estimates
 how many uses Regulator needs to catch up with each comparator, using
 single-use and reused timings. If Regulator starts behind and saves no time
 on reuse, it never catches up. The medians include only rows with an estimate.
+[Pattern lifecycle](benchmarks/HOW_WE_MEASURE.md#other-comparisons-in-the-report)
+explains the estimate and when the report withholds it.
 
 Regulator catches up with the JDK
 after about 170 uses at the median on Graviton and 160 on Intel (from the
@@ -308,9 +313,9 @@ the range of host ratios includes parity, the ratio is near one, or the gap
 is too small. The report labels an interval including parity "no clear
 difference". The README summary gives geometric means of per-workload time
 ratios. Your application's workload mix may differ.
+[How we measure](benchmarks/HOW_WE_MEASURE.md) gives the full rules.
 
 AWS benchmark run costs vary with instance prices, run time, and retries. See
-[Benchmark methodology](benchmarks/METHODOLOGY.md),
 [Workload organization](benchmarks/WORKLOAD_ORGANIZATION.md),
 [Measurement quality for 1.0](benchmarks/MEASUREMENT_QUALITY.md),
 [AWS execution](benchmarks/METHODOLOGY.md#aws-execution), and the

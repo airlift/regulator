@@ -243,6 +243,8 @@ geometric means, and the
 rows where a comparator is faster. In the Regulator 2.4 preliminary results
 below, ratios give Regulator's time divided by the comparator's time, with
 native access enabled.
+[Significance tiers](benchmarks/HOW_WE_MEASURE.md#significance-tiers) says
+when the report calls a difference clear, modest, or a tie.
 
 - **A single `find` on a short row.** The README summary covers `contains` and
   `count`, and on both platforms every reused everyday `contains` and `count`
@@ -330,4 +332,5 @@ native access enabled.
 - [Specialized scan plan](benchmarks/SCAN_PLAN.md)
 - [Reverse DFA](reference/REVERSE_DFA.md)
 - [Design decisions](../REGULATOR_DECISIONS.md)
-- [Benchmark methodology](benchmarks/METHODOLOGY.md)
+- [How we measure](benchmarks/HOW_WE_MEASURE.md)
+- [Investigating Regulator performance](benchmarks/METHODOLOGY.md)

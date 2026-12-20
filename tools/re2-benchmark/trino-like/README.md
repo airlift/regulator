@@ -137,4 +137,4 @@ java --add-modules jdk.incubator.vector -cp "$like_classpath" \
 Compare identical parameters and consumed results across candidates. Record
 source revisions, comparator provenance, JVM options, host identity, and raw
 JMH results as required by the
-[measurement methodology](../../../docs/benchmarks/METHODOLOGY.md).
+[measurement protocol](../../../docs/benchmarks/METHODOLOGY.md#measurement-protocol).

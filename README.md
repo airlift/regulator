@@ -141,7 +141,8 @@ generates a dedicated hidden JVM class at compile time. The option is off by
 default and never changes results. `usesGeneratedBytecode()` reports whether a
 class was generated. When a caller binds the compiled pattern as a constant so
 the JIT can inline it, generated patterns typically run about 1.5–2× faster than
-the default interpreted form. See
+the [default interpreted form](docs/reference/REGULATOR_API.md#generated-bytecode).
+See
 [Binding a compiled pattern](docs/reference/REGULATOR_API.md#binding-a-compiled-pattern).
 
 ## Documentation

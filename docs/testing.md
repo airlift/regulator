@@ -149,7 +149,18 @@ covers opt-in native checks.
 
 ## Benchmark setup
 
-Follow [Java benchmarks](benchmarks/METHODOLOGY.md#java-benchmarks) to
-compile the test classes, resolve the classpath, and list JMH methods with
-the Vector API enabled. Collect timings only on the
+Compile the test classes and resolve their classpath before running a
+benchmark. Matching benchmarks require the Vector API module. These commands
+list JMH methods without timing them:
+
+```bash
+./mvnw test-compile -q
+./mvnw -q dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=target/test-classpath.txt
+benchmark_classpath="target/test-classes:target/classes:$(< target/test-classpath.txt)"
+java --add-modules jdk.incubator.vector -cp "$benchmark_classpath" \
+  org.openjdk.jmh.Main -l 'io.airlift.regulator.BenchmarkRe2Search.*'
+```
+
+[Java benchmarks](benchmarks/METHODOLOGY.md#java-benchmarks) lists the
+benchmark classes. Collect timings only on the
 [designated AWS hosts](benchmarks/METHODOLOGY.md#aws-execution).

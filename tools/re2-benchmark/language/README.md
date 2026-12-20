@@ -581,8 +581,8 @@ benchmark name; both reject blank lines, duplicate rows, unknown languages, and
 a budget that is not a positive integer. For those languages the input carries
 a `max-memory` key, the budget in bytes, and the mapping records it as
 `max_memory_bytes`. Every engine with a memory limit reads it from the same
-input, through the settings in the
-[methodology](../../../docs/benchmarks/METHODOLOGY.md#memory-budgets). Every
+input, through the settings in
+[Memory budgets](../../../docs/benchmarks/METHODOLOGY.md#memory-budgets). Every
 other row runs each engine at its own default. Preparing, verifying and
 measuring a manifest check each budget against the list; exporting checks each
 mapping's input against the budget the mapping recorded, so a past capture
