@@ -1424,6 +1424,9 @@ def aggregate(arguments):
         "campaign_artifact": campaign_artifact,
         # The release whose JAR every attempt proved it measured; empty when none was required.
         "release_version": version,
+        # This reducer's own digest, so a report names the reducer that made the reduction, even one run offline with
+        # tooling newer than the campaign's.
+        "reducer_sha256": sha256_file(Path(__file__).resolve()),
         "ratio_definition": "normalized Java cost divided by comparator cost; below 1 is faster",
     }
     (arguments.output_dir / "summary.json").write_text(

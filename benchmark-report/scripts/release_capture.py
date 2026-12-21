@@ -10,7 +10,7 @@ import sys
 import tarfile
 import tempfile
 
-from baseline_data import baseline_rows, read_rows
+from baseline_data import CATALOGS, baseline_rows, read_rows
 from language_data import CURRENT_PLATFORMS, LANGUAGES, MEMORY_MODES, digest, harness_overhead, language_rows
 from publication_data import RELEASE_VERSION
 from report_data import validate_report
@@ -31,8 +31,16 @@ import released_artifact
 import unit_session
 import work_units
 
+# The benchmark tools in a collector's archive.
+ARCHIVED_TOOLS = 'tools/re2-benchmark'
 # The baseline manifests and generated tables a campaign validates against, from its collector's archive.
 BASELINE_TABLES = ('rows.tsv', 'shards.tsv', 'platforms.tsv', *work_units.TABLES)
+# The reducer, relative to the benchmark tools, whose identity a capture records when the reduction's summary names
+# no reducer.
+REDUCER = 'baseline/aggregate_results.py'
+# Every benchmark tool file a baseline import reads from its collector's archive rather than the checkout: its tables,
+# the catalogs that describe its rows and its reducer, the fallback for a reduction that names none.
+ARCHIVED_FILES = (*(f'baseline/{table}' for table in BASELINE_TABLES), *CATALOGS, REDUCER)
 
 
 def load(path):
@@ -154,19 +162,21 @@ def validate_language_ledger(ledger, plans):
     return receipts
 
 
-def archived_tables(pin, collector, destination):
-    """Extract into destination the baseline tables of the collector's archive beside its pin: the rows, shards and
-    platforms its campaign measured, and the units and protocols it froze, which later tooling may define or pack
-    otherwise."""
+def archived_tools(pin, collector, destination):
+    """Extract into destination, at their paths under the benchmark tools, the baseline files of the collector's
+    archive beside its pin: the rows, shards and platforms its campaign measured, the units and protocols it froze,
+    the catalogs that describe its rows and its reducer, which later tooling may define or pack otherwise."""
     archive = pin.parent / COLLECTOR_ARCHIVE
     if not archive.is_file() or digest(archive) != collector['archive_sha256']:
         raise ValueError(f'collector archive {archive} is missing or differs from its pin')
     with tarfile.open(archive, 'r:gz') as source:
-        for table in BASELINE_TABLES:
+        for name in ARCHIVED_FILES:
             try:
-                (destination / table).write_bytes(source.extractfile(f'tools/re2-benchmark/baseline/{table}').read())
+                data = source.extractfile(f'{ARCHIVED_TOOLS}/{name}').read()
             except (KeyError, AttributeError):
-                raise ValueError(f'collector archive {archive} lacks the baseline {table}') from None
+                raise ValueError(f'collector archive {archive} lacks the baseline {Path(name).name}') from None
+            (destination / name).parent.mkdir(parents=True, exist_ok=True)
+            (destination / name).write_bytes(data)
     return destination
 
 
@@ -335,12 +345,20 @@ def build(plan_path, targeted=False):
     # A candidate build's measured tree is its baseline collector's own.
     collector = candidate if release is None else load_collector(baseline, plan, engine_tree)
     collectors['baseline'] = collector
-    # The campaign's own tables, which the checkout's may have changed or packed into other units since.
-    with tempfile.TemporaryDirectory() as tables:
-        validate_baseline(baseline, release, engine_tree, collector,
-                          archived_tables(collector_pin(baseline, plan), collector, Path(tables)),
-                          baseline.get('shards') if targeted else None)
     reduction = Path(baseline['reduction'])
+    # The campaign's own tables, catalogs and reducer, which the checkout's may have changed or packed into other
+    # units since.
+    with tempfile.TemporaryDirectory() as directory:
+        tools = archived_tools(collector_pin(baseline, plan), collector, Path(directory))
+        validate_baseline(baseline, release, engine_tree, collector, tools / 'baseline',
+                          baseline.get('shards') if targeted else None)
+        # Only Trino-operations baseline rows read the lifecycle cases, and refuse to import without them.
+        # The current baseline already includes all LIKE lifecycle shards.
+        baseline_report_rows = baseline_rows(reduction, lifecycle_cases(manifests), tools)
+        # validate_baseline verified the reduction's checksums, so its summary names the reducer that made it. A
+        # reduction from before the reducer recorded itself names none; the reducer its campaign shipped with is the
+        # best evidence it gives.
+        reducer = load(reduction / 'summary.json').get('reducer_sha256') or digest(tools / REDUCER)
     campaigns, measured = combine_exports(sources)
     rows = language_rows(combined, measured, selection=selection, platforms=CURRENT_PLATFORMS)
     if targeted:
@@ -348,10 +366,7 @@ def build(plan_path, targeted=False):
         for row in rows:
             row['measurementSource'] = {
                 'campaign_id': campaigns[row['id'].split('/', 1)[0], row['caseId'], row['language']]}
-    # Only Trino-operations baseline rows read the lifecycle cases, and refuse to import without them.
-    lifecycle = lifecycle_cases(manifests)
-    # The current baseline already includes all LIKE lifecycle shards.
-    rows.extend(baseline_rows(reduction, lifecycle))
+    rows.extend(baseline_report_rows)
     report = {'schemaVersion': 2,
               'sources': {'currentLabel':
                               f"Regulator {version} {'final' if release is not None else 'candidate'} results",
@@ -369,7 +384,7 @@ def build(plan_path, targeted=False):
               'provenance': {'collectors': collectors,
                              'languageExportSha256': exports, 'logicalLanguageJobs': len(combined['hosts']),
                              'baselineReductionChecksumsSha256': digest(reduction / 'output-checksums.tsv'),
-                             'baselineReducerSha256': digest(ROOT / 'tools/re2-benchmark/baseline/aggregate_results.py'),
+                             'baselineReducerSha256': reducer,
                              'campaignId': baseline['campaign_id'],
                              'campaignPlanSha256': digest(plan_path)}}
     if release is not None:
