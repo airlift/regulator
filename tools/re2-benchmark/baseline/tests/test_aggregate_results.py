@@ -524,6 +524,9 @@ class TestUnitCampaignReduction(unittest.TestCase):
             summary = aggregate([])
             output = root / "output"
             self.assertEqual(48, summary["primary_sessions"])
+            # The reduction names the reducer that made it.
+            self.assertEqual(hashlib.sha256((BASELINE / "aggregate_results.py").read_bytes()).hexdigest(),
+                             json.loads((output / "summary.json").read_text())["reducer_sha256"])
             aggregates = {(row["platform"], row["row_id"]): row for row in read_tsv(output / "row-aggregates.tsv")}
             joni = next(row_id for row_id in unstable["owned"] if row_id.endswith("/joni"))
             self.assertEqual(("3", "100"), (

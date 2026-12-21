@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from baseline_data import BENCHMARK_TOOLS
 import release_capture
 # release_capture puts the baseline and language tooling on the path; their campaign fixtures run attempts as
 # hosts do.
@@ -243,11 +244,11 @@ class TestReleaseCapture(unittest.TestCase):
             release_capture.validate_baseline({**baseline, 'reduction': unproven}, None, tree, collector,
                                               release_capture.BASELINE)
             lifecycle = collection.prepare(root / 'lifecycle')
-            rows = release_capture.baseline_rows(reduction, lifecycle)
+            rows = release_capture.baseline_rows(reduction, lifecycle, BENCHMARK_TOOLS)
             # Two lifecycle exports' definitions of a case its Trino-operations rows read must agree.
             changed = [{**case, 'family': 'changed'} for case in lifecycle['cases']]
             with self.assertRaisesRegex(ValueError, 'define the family or input size of everyday/.* differently'):
-                release_capture.baseline_rows(reduction, {'cases': lifecycle['cases'] + changed})
+                release_capture.baseline_rows(reduction, {'cases': lifecycle['cases'] + changed}, BENCHMARK_TOOLS)
             # Every population imports on both platforms, though each worker ran several units of a shard.
             populations = ('trino-operations', 'like', 'specialized-patterns', 'applications', 'diagnostics-and-stress')
             self.assertEqual({(platform, population) for platform in ('r8i', 'r9g') for population in populations},
@@ -275,7 +276,7 @@ class TestReleaseCapture(unittest.TestCase):
             self.assertIn(('r8i', 'i-r8i-4'), instances)
             # Before its confirmation, a comparison the flagged host measured has two hosts left and is refused.
             with self.assertRaisesRegex(ValueError, r"fewer than three hosts in r8i/.*; each needs its unit's confirmation"):
-                release_capture.baseline_rows(unconfirmed, lifecycle)
+                release_capture.baseline_rows(unconfirmed, lifecycle, BENCHMARK_TOOLS)
             cases = (
                 ({}, '0' * 40, release, {}, 'changed the measured build or collector'),
                 ({}, tree, release, {'candidate_commit': '0' * 40}, 'changed the measured build or collector'),
@@ -300,23 +301,23 @@ class TestReleaseCapture(unittest.TestCase):
                                                       {**collector, **pin}, release_capture.BASELINE)
 
     def test_baseline_takes_its_tables_from_the_collector_archive(self):
-        # The campaign's rows, shards, platforms and units are those its collector froze, which the checkout may
-        # define or pack otherwise.
+        # The campaign's rows, shards, platforms and units, the catalogs that describe its rows and its reducer are
+        # those its collector froze, which the checkout may define or pack otherwise.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            frozen = {table: f'frozen {table}\n'.encode() for table in release_capture.BASELINE_TABLES}
+            frozen = {name: f'frozen {name}\n'.encode() for name in release_capture.ARCHIVED_FILES}
             archive = root / release_capture.COLLECTOR_ARCHIVE
             with tarfile.open(archive, 'w:gz') as output:
-                for table, data in frozen.items():
-                    member = tarfile.TarInfo(f'tools/re2-benchmark/baseline/{table}')
+                for name, data in frozen.items():
+                    member = tarfile.TarInfo(f'tools/re2-benchmark/{name}')
                     member.size = len(data)
                     output.addfile(member, io.BytesIO(data))
-            pin, tables = root / 'provenance.tsv', root / 'tables'
-            tables.mkdir()
-            release_capture.archived_tables(pin, {'archive_sha256': release_capture.digest(archive)}, tables)
-            self.assertEqual(frozen, {table: (tables / table).read_bytes() for table in frozen})
+            pin, tools = root / 'provenance.tsv', root / 'tools'
+            tools.mkdir()
+            release_capture.archived_tools(pin, {'archive_sha256': release_capture.digest(archive)}, tools)
+            self.assertEqual(frozen, {name: (tools / name).read_bytes() for name in frozen})
             with self.assertRaisesRegex(ValueError, 'differs from its pin'):
-                release_capture.archived_tables(pin, {'archive_sha256': '0' * 64}, tables)
+                release_capture.archived_tools(pin, {'archive_sha256': '0' * 64}, tools)
 
     def test_build_refuses_a_campaign_it_cannot_attribute(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -497,12 +498,29 @@ class TestReleaseCapture(unittest.TestCase):
         paths = root / 'campaign-paths.json'
         paths.write_text(json.dumps({'release_version': '2.4', 'candidate_provenance': str(pin), 'language': items,
                                      'baseline': {'reduction': str(reduction), 'campaign_id': 'remeasure.release'}}))
-        # The baseline's own checks have tests of their own; this capture re-measured no baseline row.
-        with patch.object(release_capture, 'archived_tables'), patch.object(release_capture, 'validate_baseline'), \
-                patch.object(release_capture, 'baseline_rows', return_value=[]):
+        # The baseline's own checks have tests of their own; this capture re-measured no baseline row. Its
+        # collector's archive holds another reducer than the checkout's.
+        reducer = b'# the collector reducer\n'
+
+        def archived_tools(pin, collector, destination):
+            (destination / release_capture.REDUCER).parent.mkdir(parents=True)
+            (destination / release_capture.REDUCER).write_bytes(reducer)
+            return destination
+
+        with patch.object(release_capture, 'archived_tools', side_effect=archived_tools) as archived, \
+                patch.object(release_capture, 'validate_baseline'), \
+                patch.object(release_capture, 'baseline_rows', return_value=[]) as rows:
             report = release_capture.build(paths, targeted=True)
-        self.assertEqual({('java', 'remeasure.java'), ('trino', 'remeasure.trino')},
-                         {(row['language'], row['measurementSource']['campaign_id']) for row in report['rows']})
+            self.assertEqual({('java', 'remeasure.java'), ('trino', 'remeasure.trino')},
+                             {(row['language'], row['measurementSource']['campaign_id']) for row in report['rows']})
+            # The baseline rows are described from the collector's archive, and a reduction that does not name its
+            # reducer is identified by the archive's.
+            self.assertEqual(rows.call_args.args[2], archived.call_args.args[2])
+            self.assertEqual(report['provenance']['baselineReducerSha256'], hashlib.sha256(reducer).hexdigest())
+            # A reduction rerun with newer tooling names the reducer that made it.
+            (reduction / 'summary.json').write_text(json.dumps({'release_version': '', 'reducer_sha256': 'a' * 64}))
+            report = release_capture.build(paths, targeted=True)
+            self.assertEqual(report['provenance']['baselineReducerSha256'], 'a' * 64)
 
     def test_rejects_missing_hosts_or_acceptance_receipts(self):
         self.data['hosts'].pop()

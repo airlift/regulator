@@ -5,7 +5,6 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import baseline_data
 from baseline_data import BENCHMARK_TOOLS, baseline_rows, output_contract, read_rows, specialized_patterns, specialized_suite
@@ -64,7 +63,8 @@ class TestOutputContract(unittest.TestCase):
 
 class TestSpecializedPatternRows(unittest.TestCase):
     MANIFEST = [row for row in read_rows(BENCHMARK_TOOLS / 'baseline/rows.tsv') if specialized_suite(row['suite'])]
-    CATALOG = baseline_data.SPECIALIZED_CATALOG.read_text().splitlines()
+    CATALOG = (BENCHMARK_TOOLS / baseline_data.SPECIALIZED_CATALOG).read_text().splitlines()
+    WORKLOADS = (BENCHMARK_TOOLS / baseline_data.TPCH_WORKLOADS).read_text().splitlines()
     GENERATED = 'trino-specialized-patterns-a/clickbenchHost/replace/regulator-generated-native-access'
     # The language page of each case prefix, stated apart from the report's comparator mapping.
     PAGES = {'trino-specialized/': 'trino', 're2-specialized/': 're2', 'java-specialized/': 'java',
@@ -75,7 +75,8 @@ class TestSpecializedPatternRows(unittest.TestCase):
                      'parameters': 'workload=literalPrefix', 'comparator': 'joni'}
                     for system in ('regulator-native-access', 'regulator-object-row', 'joni')]
 
-    def rows(self, manifest=MANIFEST, score=lambda row, replica: 10, hosts=lambda rows: rows, comparisons=lambda rows: rows, flagged=()):
+    def rows(self, manifest=MANIFEST, score=lambda row, replica: 10, hosts=lambda rows: rows, comparisons=lambda rows: rows, flagged=(),
+             tools=BENCHMARK_TOOLS):
         # The baseline reducer pairs every Regulator variant in a unit attempt with that attempt's one comparator run.
         # Regulator variants take score(row, replica) ns and comparators always take 100 ns.
         tables = {'row-aggregates': [], 'host-rows': []}
@@ -101,19 +102,26 @@ class TestSpecializedPatternRows(unittest.TestCase):
                     writer = csv.DictWriter(output, fieldnames=list(rows[0]), delimiter='\t')
                     writer.writeheader()
                     writer.writerows(rows)
-            return baseline_rows(directory, {'cases': []})
+            return baseline_rows(directory, {'cases': []}, tools)
 
-    def catalog(self, lines):
+    def tools(self, catalog=None, workloads=None):
+        """Benchmark tools holding the checkout's catalogs, but these specialized-pattern catalog or TPC-H workload
+        lines when given, as a collector's archive may."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        catalog = Path(directory.name) / 'specialized-patterns.tsv'
-        catalog.write_text('\n'.join(lines) + '\n')
-        return patch.object(baseline_data, 'SPECIALIZED_CATALOG', catalog)
+        tools = Path(directory.name)
+        for name in baseline_data.CATALOGS:
+            (tools / name).parent.mkdir(parents=True, exist_ok=True)
+            (tools / name).write_bytes((BENCHMARK_TOOLS / name).read_bytes())
+        for name, lines in ((baseline_data.SPECIALIZED_CATALOG, catalog), (baseline_data.TPCH_WORKLOADS, workloads)):
+            if lines is not None:
+                (tools / name).write_text('\n'.join(lines) + '\n')
+        return tools
 
     def test_every_variant_pairs_with_its_specialized_engine_row_and_earlier_variants(self):
         rows = self.rows()
         # Every regex language measures the same workloads, so its case prefix tells them apart.
-        catalog = {(entry['case_prefix'], workload, operation): entry for (_, workload, operation), entry in specialized_patterns().items()}
+        catalog = {(entry['case_prefix'], workload, operation): entry for (_, workload, operation), entry in specialized_patterns(BENCHMARK_TOOLS).items()}
         self.assertEqual({row['population'] for row in rows}, {'specialized-patterns'})
         self.assertEqual({row['comparator'] for row in rows}, {None})
         views = {}
@@ -186,9 +194,9 @@ class TestSpecializedPatternRows(unittest.TestCase):
         replace = [{**row, 'row_id': row['row_id'].replace('/extract/', '/replace/'), 'benchmark': row['benchmark'].replace('.extract', '.replace')}
                    for row in extract]
         url = next(line for line in self.CATALOG if line.startswith('trino-specialized-patterns-a\turlHostPort\textract\t'))
-        with self.catalog([*self.CATALOG, url.replace('\textract\t', '\treplace\t')]):
-            rows = [row for row in self.rows(self.MANIFEST + replace)
-                    if row['caseId'] == 'trino-specialized/urlHostPort' and row['memoryMode'] == 'native']
+        tools = self.tools([*self.CATALOG, url.replace('\textract\t', '\treplace\t')])
+        rows = [row for row in self.rows(self.MANIFEST + replace, tools=tools)
+                if row['caseId'] == 'trino-specialized/urlHostPort' and row['memoryMode'] == 'native']
         self.assertEqual({(row['id'], row['operation']) for row in rows},
                          {('baseline/trino-specialized-patterns/urlHostPort/extract', 'extract'),
                           ('baseline/trino-specialized-patterns/urlHostPort/replace', 'replace')})
@@ -255,8 +263,8 @@ class TestSpecializedPatternRows(unittest.TestCase):
                 self.rows(**{'manifest': manifest, **fixture})
 
     def test_duplicate_catalog_entries_fail(self):
-        with self.catalog([*self.CATALOG, self.CATALOG[1]]), self.assertRaisesRegex(ValueError, 'duplicate specialized pattern'):
-            specialized_patterns()
+        with self.assertRaisesRegex(ValueError, 'duplicate specialized pattern'):
+            specialized_patterns(self.tools([*self.CATALOG, self.CATALOG[1]]))
 
     def test_rejects_rows_that_differ_from_the_catalog_or_their_pairing(self):
         experimental = [{**row, 'row_id': row['row_id'].replace('/regulator-generated-', '/regulator-experimental-'),
@@ -293,5 +301,13 @@ class TestSpecializedPatternRows(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, error):
                 self.rows(**fixture)
         changed = [line.replace('\t%BRASS\t', '\t%COPPER\t') for line in self.CATALOG]
-        with self.catalog(changed), self.assertRaisesRegex(ValueError, 'differs from its TPC-H workload: Q02_TYPE_BRASS'):
-            self.rows()
+        with self.assertRaisesRegex(ValueError, 'differs from its TPC-H workload: Q02_TYPE_BRASS'):
+            self.rows(tools=self.tools(changed))
+
+    def test_rows_take_their_catalogs_from_the_given_tools(self):
+        # A frozen baseline's collector may have catalogued a pattern otherwise than the checkout does.
+        catalog = [line.replace('\t%BRASS\t', '\t%COPPER\t') for line in self.CATALOG]
+        workloads = [line.replace('\t%BRASS\t', '\t%COPPER\t') for line in self.WORKLOADS]
+        rows = self.rows(tools=self.tools(catalog, workloads))
+        self.assertEqual({row['workload']['pattern'] for row in rows if row['caseId'].split('/')[1] == 'Q02_TYPE_BRASS'},
+                         {'%COPPER'})

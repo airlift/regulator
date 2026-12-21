@@ -277,7 +277,7 @@ The reducer writes:
   replica-4 wave
 - `summary.json`: deterministic campaign counts and identity, with the
   `release_version` every attempt proved it measured, empty without
-  `--release-version`
+  `--release-version`, and the `reducer_sha256` of the reducer that wrote it
 - `output-checksums.tsv`: checksums for every reducer output above
 
 Every per-attempt table adds `unit_id`, `unit_attempt_id`, and `group_id`

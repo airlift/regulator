@@ -32,8 +32,11 @@ Start from [release qualification](../docs/benchmarks/QUALIFICATION_PLAN.md).
 Build the capture with the current tooling, even for an older campaign.
 Validation checks the baseline against the rows, shards, platforms and work
 units in its collector's frozen archive, and each language plan against the
-units it froze. Restore the verified raw root with
-[finish and fetch](../tools/re2-benchmark/aws/README.md#finish-and-clean-up),
+units it froze. The baseline rows take their pattern catalogs from that
+archive too. The capture records the reducer checksum the reduction's
+`summary.json` names, or for a reduction from before reducers recorded
+themselves, the checksum of the archive's reducer. Restore the verified raw
+root with [finish and fetch](../tools/re2-benchmark/aws/README.md#finish-and-clean-up),
 including each collector's `regulator.tar.gz` beside its pin. Keep it, the
 frozen plans and the complete capture outside the public site.
 
@@ -160,7 +163,7 @@ building a schema 2 report.
 
 | Input | Required evidence |
 |---|---|
-| Baseline | Complete accepted units against the rows, shards, platforms, generated units and protocols in the collector's archive, `regulator.tar.gz` beside the pin. The reduction's `output-checksums.tsv` must verify and `host-rows.tsv` must identify exactly the accepted attempt groups. LIKE lifecycle comes from baseline. |
+| Baseline | Complete accepted units against the rows, shards, platforms, generated units and protocols in the collector's archive, `regulator.tar.gz` beside the pin. Its specialized-pattern and TPC-H LIKE catalogs come from that archive, and its reducer checksum from the reduction's `summary.json`, else the archive's reducer. The reduction's `output-checksums.tsv` must verify and `host-rows.tsv` must identify exactly the accepted attempt groups. LIKE lifecycle comes from baseline. |
 | Language | Complete lifecycle and bulk plans. Each export matches its plan, the units the plan froze, accepted group receipts, instance types, row ownership and export digests. Keep `accepted-units.tsv` and `semantic-rejections.tsv` beside each export. |
 | Both | No semantic rejection. Verify R8i and R9g coverage, memory modes, independent instances, paired operations, build provenance and checksums. |
 

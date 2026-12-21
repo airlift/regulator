@@ -56,7 +56,12 @@ UAP_CORE_COMPARATOR_NOTES = {
 UAP_CORE_SEARCH_NOTE = ', so every rule before the winner runs a full search and these rows are very slow'
 UAP_CORE_CONTROL_NOTE = 'Control: Regulator without its prefilter.'
 BENCHMARK_TOOLS = Path(__file__).resolve().parents[2] / 'tools/re2-benchmark'
-SPECIALIZED_CATALOG = BENCHMARK_TOOLS / 'baseline/specialized-patterns.tsv'
+# The catalogs that describe baseline rows, relative to the benchmark tools: a frozen baseline's come from its
+# collector's archive.
+SPECIALIZED_CATALOG = 'baseline/specialized-patterns.tsv'
+TPCH_CORPUS = 'manifests/tpch-like-corpus.tsv'
+TPCH_WORKLOADS = 'manifests/tpch-like-workloads.tsv'
+CATALOGS = (SPECIALIZED_CATALOG, TPCH_CORPUS, TPCH_WORKLOADS)
 
 
 def read_rows(path):
@@ -69,10 +74,10 @@ def specialized_suite(suite):
     return 'specialized' in suite.split('-')
 
 
-def specialized_patterns():
+def specialized_patterns(tools):
     """Read the baseline's specialized-pattern catalog, keyed by shard, workload and operation."""
     # Patterns contain quotes, so split the lines rather than parse CSV.
-    lines = SPECIALIZED_CATALOG.read_text().splitlines()
+    lines = (tools / SPECIALIZED_CATALOG).read_text().splitlines()
     fields = lines[0].split('\t')
     catalog = {}
     for line in lines[1:]:
@@ -84,12 +89,12 @@ def specialized_patterns():
     return catalog
 
 
-def tpch_columns():
+def tpch_columns(tools):
     """Return TPC-H column metadata, with its LIKE pattern, keyed by benchmark workload."""
-    columns = {row['column']: row for row in read_rows(BENCHMARK_TOOLS / 'manifests/tpch-like-corpus.tsv')}
+    columns = {row['column']: row for row in read_rows(tools / TPCH_CORPUS)}
     # BenchmarkTrinoLikeTpch names each workload id after its enum constant: Q02_TYPE_BRASS is q02-type-brass.
     return {row['id'].upper().replace('-', '_'): {**columns[row['column']], 'pattern': row['pattern']}
-            for row in read_rows(BENCHMARK_TOOLS / 'manifests/tpch-like-workloads.tsv')}
+            for row in read_rows(tools / TPCH_WORKLOADS)}
 
 
 def specialized_variant(language, system):
@@ -163,7 +168,8 @@ def output_contract(pairs, metadata):
     return {}
 
 
-def baseline_rows(directory, lifecycle_manifest):
+def baseline_rows(directory, lifecycle_manifest, tools):
+    """The report rows of a baseline reduction, described by the catalogs in the benchmark tools directory."""
     directory = Path(directory)
     metadata_path = directory / 'metadata.tsv'
     metadata = read_rows(metadata_path) if metadata_path.exists() else []
@@ -180,7 +186,7 @@ def baseline_rows(directory, lifecycle_manifest):
     cases = defaultdict(set)
     for case in lifecycle_manifest['cases']:
         cases[case['id']].add((case['family'], case['input_bytes_per_operation']))
-    # Only specialized-pattern rows read the live catalogs, so captures without them never depend on those files.
+    # Read the catalogs lazily; only specialized-pattern rows use them.
     catalog = columns = None
     grouped = defaultdict(list)
     for row in read_rows(directory / 'host-comparator-ratios.tsv'):
@@ -211,7 +217,7 @@ def baseline_rows(directory, lifecycle_manifest):
         variant, route = '', None
         if specialized_suite(suite):
             if catalog is None:
-                catalog = specialized_patterns()
+                catalog = specialized_patterns(tools)
             # Row IDs begin with the shard, and regex row IDs name the operation after the workload.
             # Each regex benchmark method also names its variant; LIKE's method is its one operation, matches.
             shard, _, workload_operation = row['logical_row_id'].partition('/')
@@ -265,7 +271,7 @@ def baseline_rows(directory, lifecycle_manifest):
             if language == 'like':
                 # Each LIKE operation counts the matches in the leading rows of one TPC-H column.
                 if columns is None:
-                    columns = tpch_columns()
+                    columns = tpch_columns(tools)
                 column = columns[workload]
                 if column['pattern'] != entry['pattern']:
                     raise ValueError(f'specialized LIKE pattern differs from its TPC-H workload: {workload}')
