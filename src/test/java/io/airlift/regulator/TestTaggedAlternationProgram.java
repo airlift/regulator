@@ -13,7 +13,13 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.jcodings.specific.NonStrictUTF8Encoding;
+import io.airlift.joni.Matcher;
+import io.airlift.joni.Option;
+import io.airlift.joni.Regex;
+import io.airlift.joni.Syntax;
 import io.airlift.slice.Slice;
+import io.airlift.slice.SliceUtf8;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -28,6 +34,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static io.airlift.regulator.Dfa.DfaInstance.Kind.MANY_MATCH;
+import static io.airlift.regulator.TestSpecializedMatcherAgreement.assertJavaMatches;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.util.stream.Collectors.joining;
@@ -393,6 +400,50 @@ public class TestTaggedAlternationProgram
         assertThat(taggedDfa.resetCount() - resets).isEqualTo(3);
         assertThat(taggedDfa.manyMatchSearchSkipsRemaining()).isBetween((1 << 16) - matches.size(), (1 << 16) - 1);
         assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isTrue();
+    }
+
+    @Test
+    public void testTaggedBranchPriorityAndCaptures()
+    {
+        String padding = IntStream.range(0, 90).mapToObj(index -> "(long_keyword_" + index + ")").collect(joining("|"));
+        for (String branches : List.of("(\\bfoo\\b)|(foo)|(.+)", "(\\bfoo\\b)|(foobar)|(.)", "(\\bfoo\\b)|()|(foo)")) {
+            for (String text : List.of("", "foo", "foobar", "éfoo", "foo\u0301", "!foo!", "💰foo\n", "long_keyword_89")) {
+                assertJavaMatches(branches + "|" + padding, text);
+            }
+        }
+    }
+
+    @Test
+    public void testTrinoTaggedCapturesMatchPinnedJoni()
+    {
+        String padding = IntStream.range(0, 90).mapToObj(index -> "(long_keyword_" + index + ")").collect(joining("|"));
+        for (String branches : List.of("(\\bfoo\\b)|(foo)|(.+)", "(\\bfoo\\b)|(foobar)|(.)", "(\\bfoo\\b)|()|(foo)", "(\\bfoo\\b)|((?s).*)")) {
+            Slice expression = utf8Slice(branches + "|" + padding);
+            byte[] patternBytes = expression.getBytes();
+            Regex comparator = new Regex(patternBytes, 0, patternBytes.length, Option.DEFAULT, NonStrictUTF8Encoding.INSTANCE, Syntax.Java);
+            TrinoRegexp pattern = TrinoRegexp.compile(expression);
+            for (String text : List.of("", "foo", "foobar", "éfoo", "foo\u0301", "!foo!", "💰foo\n", "long_keyword_89")) {
+                Slice padded = utf8Slice("!" + text + "?");
+                Slice input = padded.slice(1, padded.length() - 2);
+                int base = input.byteArrayOffset();
+                Matcher expected = comparator.matcher(input.byteArray(), base, base + input.length());
+                TrinoRegexpMatcher actual = pattern.matcher(input);
+                int next = 0;
+                while (next <= input.length() && expected.search(base + next, base + input.length(), Option.DEFAULT) >= 0) {
+                    assertThat(actual.find()).as("%s on %s", expression, text).isTrue();
+                    var region = expected.getEagerRegion();
+                    for (int group = 0; group <= actual.groupCount(); group++) {
+                        assertThat(actual.start(group)).isEqualTo(region.beg[group]);
+                        assertThat(actual.end(group)).isEqualTo(region.end[group]);
+                    }
+                    next = expected.getEnd();
+                    if (expected.getBegin() == next) {
+                        next += next == input.length() ? 1 : SliceUtf8.lengthOfCodePointSafe(input.byteArray(), base, input.length(), next);
+                    }
+                }
+                assertThat(actual.find()).isFalse();
+            }
+        }
     }
 
     private static List<String> winningBranches(RegexpMatcher matcher)

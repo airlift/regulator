@@ -111,20 +111,6 @@ public class TestFixedWidthByteSpanMatcher
     }
 
     @Test
-    public void testPinnedNativeBoundaries()
-    {
-        FixedWidthByteSpanMatcher dates = matcher("[0-9]{4}-[0-9]{2}-[0-9]{2}");
-        Slice dateInput = utf8Slice("bad 2026/08/10 then 2025-12-09 and 2024-01-31");
-        assertSpan(dates, dateInput, 0, 20, 30);
-        assertSpan(dates, dateInput, 30, 35, 45);
-
-        FixedWidthByteSpanMatcher phones = matcher("\\d{3}/\\d{3}/\\d{4}");
-        Slice phoneInput = utf8Slice("bad 415-555-0100 then 212/555/0101 or 650/555/0142");
-        assertSpan(phones, phoneInput, 4, 22, 34);
-        assertSpan(phones, phoneInput, 34, 38, 50);
-    }
-
-    @Test
     public void testMasksAboveAscii()
     {
         // A position checks an ASCII byte with masks addressed by the position alone, so their
@@ -447,6 +433,7 @@ public class TestFixedWidthByteSpanMatcher
                 utf8Slice("2025-12-09"),
                 utf8Slice("bad 2026/08/10 then 2025-12-09 and 2024-01-31"),
                 utf8Slice("212/555/0101 or 650/555/0142"),
+                utf8Slice("bad 415-555-0100 then 212/555/0101 or 650/555/0142"),
                 utf8Slice("01234567-89ab"),
                 utf8Slice("é💰2025-12-09ж終"),
                 wrappedBuffer(new byte[] {'1', (byte) 0xFF, '-', '3', '4'}),

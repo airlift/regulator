@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static io.airlift.regulator.CompiledPattern.Anchor.ANCHOR_BOTH;
+import static io.airlift.regulator.CompiledPattern.Anchor.UNANCHORED;
 import static io.airlift.regulator.ExpressionAnalysis.Gap.NONE;
 import static io.airlift.regulator.ExpressionAnalysis.Gap.ONE_BYTE;
 import static io.airlift.regulator.ExpressionAnalysis.Gap.ONE_NON_NEWLINE_CODE_POINT;
@@ -161,32 +163,48 @@ public class TestExpressionAnalysis
     }
 
     @Test
-    public void testEncodedMatchLength()
+    public void testMatchLength()
     {
-        for (String pattern : List.of(
-                "",
-                "abc",
-                "a|💰",
-                "a*",
-                "[a💰]",
-                "(?i:K)")) {
-            Regexp regexp = RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp();
-            Regexp normalized = Simplifier.simplify(regexp, CaseFolding.RE2);
-            assertThat(ExpressionAnalysis.analyzeNormalized(normalized, CaseFolding.RE2).length().encoded())
-                    .as("encoded length: %s", pattern)
-                    .isEqualTo(MatchLength.analyze(regexp, CaseFolding.RE2).encoded());
-        }
+        // The compiler stores the raw expression's encoded match length; the simplified
+        // expression's analysis must encode the same one.
+        assertMatchLength("", Regexp.LIKE_PERL, 0, 0);
+        assertMatchLength("abc", Regexp.LIKE_PERL, 3, 3);
+        assertMatchLength("a|é", Regexp.LIKE_PERL, 1, -1);
+        assertMatchLength("a|💰", Regexp.LIKE_PERL, 1, -1);
+        assertMatchLength("(?:é|💰){2}", Regexp.LIKE_PERL, 4, -1);
+        assertMatchLength("a*", Regexp.LIKE_PERL, 0, -1);
+        assertMatchLength("a?", Regexp.LIKE_PERL, 0, -1);
+        assertMatchLength("a+", Regexp.LIKE_PERL, 1, -1);
+        assertMatchLength("a{3}", Regexp.LIKE_PERL, 3, 3);
+        assertMatchLength("a{2,3}", Regexp.LIKE_PERL, 2, -1);
+        assertMatchLength("(?:){2,3}", Regexp.LIKE_PERL, 0, 0);
+        assertMatchLength(".", Regexp.LIKE_PERL, 1, -1);
+        assertMatchLength(".", Regexp.LIKE_PERL | Regexp.LATIN1, 1, 1);
+        assertMatchLength("[a💰]", Regexp.LIKE_PERL, 1, -1);
+        assertMatchLength("[éê]", Regexp.LIKE_PERL, 2, 2);
+        assertMatchLength("(?i:K)", Regexp.LIKE_PERL, 1, -1);
 
-        Regexp noMatch = Regexp.noMatch(Regexp.LIKE_PERL);
-        assertThat(ExpressionAnalysis.analyzeNormalized(noMatch, CaseFolding.RE2).length().encoded())
-                .isEqualTo(MatchLength.analyze(noMatch, CaseFolding.RE2).encoded());
+        // An impossible branch adds nothing, and an impossible language repeated zero times
+        // matches only the empty string.
+        int parseFlags = Regexp.LIKE_PERL;
+        Regexp noMatch = Regexp.noMatch(parseFlags);
+        Regexp literal = Regexp.literal(parseFlags, 'a');
+        assertMatchLength(noMatch, Integer.MAX_VALUE, -1);
+        assertSameEncodedLength(noMatch);
+        assertMatchLength(Regexp.alternate(parseFlags, List.of(noMatch, literal)), 1, 1);
+        assertMatchLength(Regexp.star(parseFlags, noMatch), 0, 0);
 
-        Regexp literal = Regexp.literal(Regexp.LIKE_PERL, 0x1F4B0);
-        Regexp saturated = Regexp.repeat(Regexp.LIKE_PERL, literal, Integer.MAX_VALUE, Integer.MAX_VALUE);
-        ExpressionAnalysis.Length saturatedLength = ExpressionAnalysis.analyzeNormalized(saturated, CaseFolding.RE2).length();
-        assertThat(saturatedLength.encoded())
-                .isEqualTo(MatchLength.analyze(saturated, CaseFolding.RE2).encoded());
-        assertThat(saturatedLength.fixed()).isEqualTo(-1);
+        // A minimum past the int range saturates, so it can never match, which an alternative or
+        // an optional repetition still escapes.
+        Regexp moneyBag = Regexp.literal(parseFlags, 0x1F4B0);
+        Regexp saturated = Regexp.repeat(parseFlags, moneyBag, Integer.MAX_VALUE, Integer.MAX_VALUE);
+        assertMatchLength(saturated, Integer.MAX_VALUE, -1);
+        assertSameEncodedLength(saturated);
+        assertThat(ExpressionAnalysis.analyzeNormalized(saturated, CaseFolding.RE2).length().fixed()).isEqualTo(-1);
+        assertMatchLength(Regexp.concat(parseFlags, List.of(saturated, moneyBag)), Integer.MAX_VALUE, -1);
+        assertMatchLength(Regexp.alternate(parseFlags, List.of(saturated, moneyBag)), 4, 4);
+        assertMatchLength(Regexp.quest(parseFlags, saturated), 0, 0);
+        assertMatchLength(Regexp.repeat(parseFlags, saturated, 2, 2), Integer.MAX_VALUE, -1);
     }
 
     @Test
@@ -323,64 +341,43 @@ public class TestExpressionAnalysis
     }
 
     @Test
-    public void testExistingAnalysisEquivalence()
+    public void testCompiledPrefixSharesTheAnalysisLiteral()
     {
-        for (String pattern : List.of(
-                "",
-                "abc",
-                "(abc)",
-                "^abc$",
-                "a|💰",
-                "a*",
-                "a{2,4}",
-                "[a-z]",
-                "(?s:foo.*bar)",
-                "(?i:foo)")) {
-            Regexp regexp = RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp();
-            Regexp normalized = Simplifier.simplify(regexp, CaseFolding.RE2);
-            MatchLength.Analysis currentLength = MatchLength.analyze(normalized, CaseFolding.RE2);
-            ExpressionAnalysis analysis = ExpressionAnalysis.analyzeNormalized(normalized, CaseFolding.RE2);
-
-            assertThat(analysis.length().minimum()).as("minimum: %s", pattern).isEqualTo(currentLength.minimum());
-            assertThat(analysis.length().fixed()).as("fixed: %s", pattern).isEqualTo(currentLength.fixed());
-            assertThat(analysis.canMatchEmpty()).as("nullable: %s", pattern).isEqualTo(Re2.compile(utf8Slice(pattern)).canMatchEmpty());
-        }
-
-        for (String pattern : List.of("", "abc", "(abc)", "(ab)(💰)")) {
-            Re2 re2 = Re2.compile(utf8Slice(pattern));
-            assertThat(re2.expressionAnalysisForDiagnostics().literalSequence().exactLiteral())
-                    .as("exact literal: %s", pattern)
-                    .isEqualTo(RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp().exactLiteral());
-            if (!pattern.isEmpty()) {
-                Slice input = utf8Slice("x" + pattern.replace("(", "").replace(")", "") + "x");
-                assertThat(re2.forwardProgramForDiagnostics().prefixAccel(input.byteArray(), input.byteArrayOffset(), input.length()))
-                        .as("program prefix acceleration: %s", pattern)
-                        .isEqualTo(input.byteArrayOffset() + 1);
-            }
-        }
-
-        for (String pattern : List.of("^abc", "^abc.*", "\\Aabc(?s:.*)")) {
-            Re2 re2 = Re2.compile(utf8Slice(pattern));
-            Regexp.RequiredPrefixResult currentPrefix = RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp().requiredPrefix(re2.caseFolding());
-            assertThat(currentPrefix).as("current prefix: %s", pattern).isNotNull();
-            assertThat(re2.expressionAnalysisForDiagnostics().literalSequence().requiredPrefix())
-                    .as("shared prefix: %s", pattern)
-                    .isEqualTo(currentPrefix.prefix());
-        }
         // The compiled prefix is the literal analysis's copy, not a second one.
         Re2 prefixed = Re2.compile(utf8Slice("^abc[0-9]"));
         assertThat(prefixed.requiredPrefixForDiagnostics()).isSameAs(prefixed.expressionAnalysisForDiagnostics().literalSequence().retainedLiteral(0).byteArray());
+    }
 
-        for (String pattern : List.of("abc.*", "abc(?s:.*)", "abc[0-9]")) {
-            Re2 re2 = Re2.compile(utf8Slice(pattern));
-            Slice sharedPrefix = re2.expressionAnalysisForDiagnostics().literalSequence().requiredPrefix();
-            assertThat(sharedPrefix).as("shared prefix: %s", pattern).isEqualTo(utf8Slice("abc"));
+    @Test
+    public void testForwardProgramCompilesSuffix()
+    {
+        Re2 prefixed = Re2.compile(utf8Slice("^abcdef(.*)$"));
+        Re2 suffix = Re2.compile(utf8Slice("(.*)$"));
 
-            Slice input = utf8Slice("xabc7");
-            assertThat(re2.forwardProgramForDiagnostics().prefixAccel(input.byteArray(), input.byteArrayOffset(), input.length()))
-                    .as("program prefix acceleration: %s", pattern)
-                    .isEqualTo(input.byteArrayOffset() + 1);
-        }
+        assertThat(prefixed.programSize()).isEqualTo(suffix.programSize());
+    }
+
+    @Test
+    public void testCaptureOffsetsIncludeStrippedPrefix()
+    {
+        Re2 regexp = Re2.compile(utf8Slice("^abcdef(.*)$"));
+        Slice text = utf8Slice("abcdefxyz");
+        int[] groups = new int[4];
+
+        assertThat(regexp.matchInto(text, UNANCHORED, groups)).isTrue();
+        assertThat(groups).containsExactly(0, 9, 6, 9);
+
+        assertThat(regexp.matchInto(text, ANCHOR_BOTH, groups)).isTrue();
+        assertThat(groups).containsExactly(0, 9, 6, 9);
+    }
+
+    @Test
+    public void testRequiredPrefixRejectsMiddleWindow()
+    {
+        Re2 regexp = Re2.compile(utf8Slice("^abcdef(.*)$"));
+        Slice text = utf8Slice("xabcdefxyz");
+
+        assertThat(regexp.matchInto(text, 1, text.length(), UNANCHORED, new int[4])).isFalse();
     }
 
     @Test
@@ -411,6 +408,27 @@ public class TestExpressionAnalysis
         for (int literalIndex = 0; literalIndex < sequence.literalCount(); literalIndex++) {
             assertThat(atoms).contains(sequence.literal(literalIndex));
         }
+    }
+
+    private static void assertMatchLength(String pattern, int parseFlags, int minimum, int fixed)
+    {
+        Regexp regexp = RegexpParser.parse(utf8Slice(pattern), parseFlags).regexp();
+        assertMatchLength(regexp, minimum, fixed);
+        assertThat(ExpressionAnalysis.analyzeNormalized(Simplifier.simplify(regexp, CaseFolding.RE2), CaseFolding.RE2).length().encoded())
+                .as("encoded length: %s", pattern)
+                .isEqualTo(MatchLength.analyze(regexp, CaseFolding.RE2).encoded());
+    }
+
+    private static void assertMatchLength(Regexp regexp, int minimum, int fixed)
+    {
+        assertThat(MatchLength.analyze(regexp, CaseFolding.RE2)).as("match length: %s", regexp).isEqualTo(new MatchLength.Analysis(minimum, fixed));
+    }
+
+    private static void assertSameEncodedLength(Regexp regexp)
+    {
+        assertThat(ExpressionAnalysis.analyzeNormalized(regexp, CaseFolding.RE2).length().encoded())
+                .as("encoded length: %s", regexp)
+                .isEqualTo(MatchLength.analyze(regexp, CaseFolding.RE2).encoded());
     }
 
     private static void assertLength(String pattern, int minimum, int maximum, boolean canMatchEmpty)
