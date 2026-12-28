@@ -38,6 +38,16 @@ public class TestTrinoRegexpSyntax
         assertBadUtf8(new byte[] {(byte) 0xFF}, 0);
     }
 
+    @Test
+    public void testErrorCodes()
+    {
+        // Joni fails with an internal error on a \p that ends the pattern; RE2 and the JDK report
+        // an unknown property.
+        assertError("\\p", RegexpParseErrorCode.BAD_CHAR_RANGE, 2);
+        assertError("\\P", RegexpParseErrorCode.BAD_CHAR_RANGE, 2);
+        assertError("[\\p", RegexpParseErrorCode.MISSING_BRACKET, 3);
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("syntaxCases")
     public void testSyntaxContract(SyntaxCase syntaxCase)
@@ -117,6 +127,16 @@ public class TestTrinoRegexpSyntax
                 pattern,
                 RegexpParseErrorCode.UNSUPPORTED_FLAG,
                 "unsupported regular-expression flag: " + flag + " at byte offset " + byteOffset);
+    }
+
+    private static void assertError(String pattern, RegexpParseErrorCode errorCode, int byteOffset)
+    {
+        assertThatThrownBy(() -> TrinoRegexp.compile(Slices.utf8Slice(pattern)))
+                .as(pattern)
+                .isInstanceOfSatisfying(RegexpParseException.class, exception -> {
+                    assertThat(exception.errorCode()).isEqualTo(errorCode);
+                    assertThat(exception.byteOffset()).isEqualTo(byteOffset);
+                });
     }
 
     private static void assertBadUtf8(byte[] pattern, int byteOffset)

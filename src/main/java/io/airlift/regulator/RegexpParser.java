@@ -838,8 +838,9 @@ final class RegexpParser
                     continue;
                 }
 
-                // Unicode character groups inside [...], like \p{Han} or \P{Han}.
-                if (nextByte == '\\' && index + 1 < end) {
+                // Unicode character groups inside [...], like \p{Han} or \P{Han}. As in upstream, a
+                // \p or \P with nothing after it is an ordinary class escape, and an invalid one.
+                if (nextByte == '\\' && index + 2 < end) {
                     int escapedByte = bytes[index + 1] & 0xFF;
                     if (escapedByte == 'p' || escapedByte == 'P') {
                         if ((nodeFlags & Regexp.UNICODE_GROUPS) == 0) {
@@ -1135,6 +1136,10 @@ final class RegexpParser
                 case 'p', 'P' -> {
                     if ((flags & Regexp.UNICODE_GROUPS) == 0) {
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
+                    }
+                    if (atEnd()) {
+                        // Upstream reads an empty group name after a \p or \P that ends the pattern.
+                        throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
                     CharClassBuilder characterClassBuilder = new CharClassBuilder();
                     parseUnicodeGroupInto(characterClassBuilder, (escapedByte == 'P') ? -1 : 1, flags, index - 2);

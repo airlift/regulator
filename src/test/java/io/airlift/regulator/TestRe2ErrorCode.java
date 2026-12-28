@@ -42,6 +42,11 @@ public class TestRe2ErrorCode
         cases.add(new ErrorCase(utf8Bytes("wx\\p{ABC"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("\\p{ABC")));
         cases.add(new ErrorCase(utf8Bytes("\\p^L"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("\\p^")));
         cases.add(new ErrorCase(utf8Bytes("[\\P^L]"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("\\P^")));
+        // Upstream reads an empty group name after \p at the end of the pattern, but in a class
+        // it needs a character after \p to read a group, so there \p is an invalid escape.
+        cases.add(new ErrorCase(utf8Bytes("\\p"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("\\p")));
+        cases.add(new ErrorCase(utf8Bytes("\\P"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("\\P")));
+        cases.add(new ErrorCase(utf8Bytes("[\\p"), RegexpParseErrorCode.BAD_ESCAPE, utf8Bytes("\\p")));
         cases.add(new ErrorCase(utf8Bytes("[[:foo:]]"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("[:foo:]")));
         cases.add(new ErrorCase(utf8Bytes("[[:foo1:]]"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("[:foo1:]")));
         cases.add(new ErrorCase(utf8Bytes("[[:foo!:]]"), RegexpParseErrorCode.BAD_CHAR_RANGE, utf8Bytes("[:foo!:]")));
@@ -78,6 +83,8 @@ public class TestRe2ErrorCode
         // two name characters Ã and ¿, and ² is not a name character.
         cases.add(new ErrorCase(latin1Bytes("(?P<a\u00C3\u00BF>x)"), RegexpParseErrorCode.BAD_NAMED_CAPTURE, latin1Bytes("(?P<a\u00C3\u00BF>")));
         cases.add(new ErrorCase(latin1Bytes("(?P<a\u00B2>x)"), RegexpParseErrorCode.BAD_NAMED_CAPTURE, latin1Bytes("(?P<a\u00B2>")));
+        cases.add(new ErrorCase(latin1Bytes("\\p"), RegexpParseErrorCode.BAD_CHAR_RANGE, latin1Bytes("\\p")));
+        cases.add(new ErrorCase(latin1Bytes("[\\p"), RegexpParseErrorCode.BAD_ESCAPE, latin1Bytes("\\p")));
 
         assertErrorCases(cases, Re2.Options.latin1());
     }
