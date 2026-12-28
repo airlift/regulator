@@ -450,6 +450,48 @@ public class TestDfaCountMatches
     }
 
     @Test
+    public void testThrashingCountsOfOneMegabyteRow()
+    {
+        // At 16 MiB, a count of the long-repeat pattern over the 1 MiB row resets its DFA too
+        // often and bails, and a short row after that bail counts on the DFA. Pinned native RE2
+        // finds 529 non-overlapping matches in the long row, and the public count falls back to
+        // find them.
+        byte[] bytes = stateExplosionInput(1 << 20);
+        Slice longRow = Slices.wrappedBuffer(bytes);
+        Slice shortRow = Slices.wrappedBuffer(bytes, 0, 1024);
+        Re2 thrashing = Re2.compile(utf8Slice("([a-q][^u-z]{23}x)"), Re2.Options.defaults().setMaxMemory(16L << 20));
+        thrashing.count(longRow);
+        assertThat(thrashing.forwardProgramForDiagnostics().getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH).resetCount()).isPositive();
+        assertThat(thrashing.countMatches(shortRow)).isEqualTo(1);
+        assertThat(thrashing.count(shortRow)).isEqualTo(1);
+        assertThat(thrashing.countMatches(longRow)).isEqualTo(Dfa.COUNT_BAILED);
+        assertThat(thrashing.count(longRow)).isEqualTo(529);
+
+        // The same shape with a short repeat counts the long row without a reset.
+        Re2 neverThrashing = Re2.compile(utf8Slice("([a-q][^u-z]{3}x)"), Re2.Options.defaults().setMaxMemory(16L << 20));
+        Dfa.DfaInstance dfa = neverThrashing.forwardProgramForDiagnostics().getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
+        int resetCount = dfa.resetCount();
+        long neverThrashingCount = neverThrashing.countMatches(longRow);
+        assertThat(neverThrashingCount).isPositive();
+        assertThat(neverThrashing.count(longRow)).isEqualTo(neverThrashingCount);
+        assertThat(dfa.resetCount()).isEqualTo(resetCount);
+
+        // In Latin-1 mode the fixed-width matcher counts this pattern. With every fourth byte
+        // 0xE0, its scan bails on the dense rare-class bytes, and the DFA count it hands the rest
+        // of the row to bails too. At a 1 GiB budget that DFA count finds 396 matches, and so
+        // does the public count's fallback.
+        byte[] denseRareClassBytes = bytes.clone();
+        for (int index = 0; index < denseRareClassBytes.length; index += 4) {
+            denseRareClassBytes[index] = (byte) 0xE0;
+        }
+        Slice denseRareClassRow = Slices.wrappedBuffer(denseRareClassBytes);
+        Re2 fixedWidth = Re2.compile(utf8Slice("[a-q][^u-z]{23}[x\\xE0-\\xFF]"), Re2.Options.latin1().setMaxMemory(16L << 20));
+        assertThat(fixedWidth.fixedWidthByteSpanMatcherForDiagnostics()).isNotNull();
+        assertThat(fixedWidth.countMatches(denseRareClassRow)).isEqualTo(Dfa.COUNT_BAILED);
+        assertThat(fixedWidth.count(denseRareClassRow)).isEqualTo(396);
+    }
+
+    @Test
     public void testPointerTableThrashingKeepsDfa()
     {
         // These texts reach about 2,700 DFA states. A 1.75 MiB budget holds them all on object

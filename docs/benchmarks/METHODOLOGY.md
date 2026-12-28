@@ -65,10 +65,8 @@ Equal booleans do not establish that the public call took the DFA route.
 
 | Benchmark | Requested work on both sides |
 |---|---|
-| `dotMatchCaptures` / `asciiMatchCaptures` | Unanchored search with one capture, in addition to the whole match |
-| `searchPhoneRe2Captures` | Unanchored search with two captures, in addition to the whole match |
+| `search*Re2` | Public unanchored find, no requested captures |
 | `search*DfaBoolean` | Internal boolean DFA search, no match boundary, explicit resource-failure check |
-| `search{Success,Success1,AltMatch}Re2FullMatch` | Public full-string match, no requested captures |
 
 Record representation, setup, reuse, search window, requested groups,
 encoding, caching and output construction on each side. Match the work
@@ -187,21 +185,10 @@ public benchmark.
 | Class | Purpose |
 |---|---|
 | `BenchmarkRe2Search` | Public and DFA search scaling |
-| `BenchmarkRe2SearchNfa` | NFA search scaling |
-| `BenchmarkRe2SearchExtra` | Successful and failed searches across engines |
-| `BenchmarkRe2Parse` | Parsing and capture extraction |
-| `BenchmarkRe2FullMatch` | Full-match scaling |
-| `BenchmarkRe2Practical` | Practical patterns and compile cost |
-| `BenchmarkRe2CompileFocused` | Parser, compiler, and cold-DFA costs |
-| `BenchmarkDfaCache` | Cache sharing, construction, and reset behavior |
 | `BenchmarkSharedPatternThreads` | One compiled pattern searched by many threads, with warm, cold, and thrashing DFA caches, against a pattern compiled for each thread |
-| `BenchmarkDfaSelfLoopExitScan` | Small exit-set and stay-range self-loop scanning |
-| `BenchmarkBoundedCharacterClassCounter` | Specialized counting versus repeated matching |
-| `BenchmarkRe2PublicApi` | Boolean, caller-buffer, result, and matcher APIs |
 | `BenchmarkTrinoScanPlan`, `BenchmarkTrinoScanProfiles`, `BenchmarkTrinoScanKernelDispatch` | [Plan integration, execution order and bound handles](SCAN_PLAN.md#benchmarks) |
 | `BenchmarkRe2ScanPlan`, `BenchmarkJavaScanPlan`, `BenchmarkRustScanPlan` | [Language-specific anchors, Unicode semantics and generated plans](SCAN_PLAN.md#re2-patterns) |
 | `BenchmarkClickBenchRegexp` | [URL capture, replacement and scaling](CLICKBENCH_REGEXP.md) |
-| `BenchmarkExpressionPlans` | Direct expression plans and general controls |
 | `BenchmarkEverydayTrinoRegexp`, `BenchmarkTrinoRegexp` | Changing inputs and fixed-haystack controls |
 | `BenchmarkSpecializedTrinoRegexp`, `BenchmarkSpecializedRe2`, `BenchmarkSpecializedJavaRegexp`, `BenchmarkSpecializedRustRegexp` | [Regular, interpreted and constant-bound generated patterns](WORKLOAD_ORGANIZATION.md#compiled-patterns) |
 | `BenchmarkTrinoRows`, `BenchmarkTrinoLikeRows` | [Per-row gates](#normative-trino-rows) |

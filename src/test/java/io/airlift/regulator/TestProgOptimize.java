@@ -13,6 +13,8 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -74,6 +76,35 @@ public class TestProgOptimize
         prog.optimize();
 
         assertThat(Prog.instOpcode(prog.word(1))).isEqualTo(InstOp.ALT_MATCH);
+    }
+
+    @Test
+    public void testAltMatchCompiledProgramsFullMatchLongText()
+    {
+        // \C* compiles to an ALT_MATCH that ends the search at once; .*$ has none, since its dot
+        // stops at a newline. Both match all of random printable text, in the public full match
+        // and in the NFA.
+        Prog success = Re2BenchmarkRunner.compileProg(".*$");
+        Prog altMatch = Re2BenchmarkRunner.compileProg("\\C*");
+        assertThat(hasAltMatch(success)).isFalse();
+        assertThat(hasAltMatch(altMatch)).isTrue();
+        for (int size : new int[] {64, 32_768}) {
+            Slice text = Slices.wrappedBuffer(Re2BenchmarkRunner.randomText(size));
+            assertThat(Re2BenchmarkRunner.compileRe2(".*$").matches(text)).as("size %s", size).isTrue();
+            assertThat(Nfa.search(success, text, true, Prog.MatchKind.LONGEST_MATCH, null)).as("size %s", size).isTrue();
+            assertThat(Re2BenchmarkRunner.compileRe2("\\C*").matches(text)).as("size %s", size).isTrue();
+            assertThat(Nfa.search(altMatch, text, true, Prog.MatchKind.LONGEST_MATCH, null)).as("size %s", size).isTrue();
+        }
+    }
+
+    private static boolean hasAltMatch(Prog program)
+    {
+        for (int instruction = 0; instruction < program.size(); instruction++) {
+            if (Prog.instOpcode(program.word(instruction)) == InstOp.ALT_MATCH) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Test

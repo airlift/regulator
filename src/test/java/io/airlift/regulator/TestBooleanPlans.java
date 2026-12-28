@@ -236,6 +236,74 @@ public class TestBooleanPlans
     }
 
     @Test
+    public void testPlansAgreeWithGeneralEngine()
+    {
+        for (TestingBooleanPlanInputs.Workload workload : TestingBooleanPlanInputs.Workload.values()) {
+            TestingBooleanPlanInputs.Input input = TestingBooleanPlanInputs.create(workload);
+            assertThat(shape(input.literal())).as("%s", workload).isEqualTo(EXACT_LITERAL);
+            assertThat(shape(input.contains())).as("%s", workload).isEqualTo(LITERAL_KERNEL);
+            assertThat(shape(input.ordered())).as("%s", workload).isEqualTo(input.orderedShape());
+            assertThat(input.literal().findPlanForDiagnostics()).isEqualTo(LITERAL_SEARCH);
+            assertThat(input.literal().lookingAtPlanForDiagnostics()).isEqualTo(STARTS_WITH);
+            assertThat(input.literal().matchesPlanForDiagnostics()).isEqualTo(EQUALS);
+            assertThat(input.contains().findPlanForDiagnostics()).isEqualTo(CONTAINS);
+            assertThat(input.prefix().matchesPlanForDiagnostics()).isEqualTo(GENERAL);
+            assertThat(input.suffix().matchesPlanForDiagnostics()).isEqualTo(GENERAL);
+            assertThat(input.unsupported().findPlanForDiagnostics()).isEqualTo(GENERAL);
+            assertThat(input.unsupported().lookingAtPlanForDiagnostics()).isEqualTo(GENERAL);
+            assertThat(input.unsupported().matchesPlanForDiagnostics()).isEqualTo(GENERAL);
+
+            Slice literalSource = input.literalSource();
+            Slice orderedSource = input.orderedSource();
+            TestingBooleanPlanInputs.Expected expected = input.expected();
+            assertSameAsGeneral(workload + " literal find", input.literal(), literalSource, UNANCHORED, expected.findLiteral());
+            assertSameAsGeneral(workload + " contains find", input.contains(), literalSource, UNANCHORED, expected.findContains());
+            assertSameAsGeneral(workload + " ordered find", input.ordered(), orderedSource, UNANCHORED, expected.findOrdered());
+            assertSameAsGeneral(workload + " literal lookingAt", input.literal(), literalSource, ANCHOR_START, expected.lookingAtLiteral());
+            assertSameAsGeneral(workload + " literal matches", input.literal(), literalSource, ANCHOR_BOTH, expected.matchesLiteral());
+            assertSameAsGeneral(workload + " prefix matches", input.prefix(), literalSource, ANCHOR_BOTH, expected.matchesPrefix());
+            assertSameAsGeneral(workload + " suffix matches", input.suffix(), literalSource, ANCHOR_BOTH, expected.matchesSuffix());
+            for (CompiledPattern.Anchor anchor : CompiledPattern.Anchor.values()) {
+                assertSameAsGeneral(workload + " unsupported " + anchor, input.unsupported(), literalSource, anchor, input.unsupported().matchInto(literalSource, anchor, null));
+            }
+        }
+    }
+
+    @Test
+    public void testProtectedControlsAgreeWithGeneralEngine()
+    {
+        // Patterns kept off the boolean plans: captures, case folding, a nullable match, and
+        // anchors for find; and for a complete match, a newline, malformed UTF-8 beside a
+        // literal, and Latin-1 bytes beside one.
+        assertSameAsGeneral("capture", Re2.compile(Slices.utf8Slice("(foo)")), Slices.utf8Slice("xxfooyy"), UNANCHORED, true);
+        assertSameAsGeneral("capture contains", Re2.compile(Slices.utf8Slice(".*(foo).*")), Slices.utf8Slice("xxfooyy"), UNANCHORED, true);
+        assertSameAsGeneral("folding", Re2.compile(Slices.utf8Slice("(?i:foo)")), Slices.utf8Slice("xxFOOyy"), UNANCHORED, true);
+        assertSameAsGeneral("nullable", Re2.compile(Slices.utf8Slice("a*")), Slices.utf8Slice("zzz"), UNANCHORED, true);
+        assertSameAsGeneral("anchor start", Re2.compile(Slices.utf8Slice("^foo")), Slices.utf8Slice("fooyy"), UNANCHORED, true);
+        assertSameAsGeneral("anchor end", Re2.compile(Slices.utf8Slice("foo$")), Slices.utf8Slice("xxfoo"), UNANCHORED, true);
+        assertSameAsGeneral("anchor both", Re2.compile(Slices.utf8Slice("^foo$")), Slices.utf8Slice("foo"), UNANCHORED, true);
+
+        assertSameAsGeneral("newline", Re2.compile(Slices.utf8Slice("^foo.*$")), Slices.utf8Slice("foo\nbar"), ANCHOR_BOTH, false);
+        assertSameAsGeneral("malformed UTF-8 prefix", Re2.compile(Slices.utf8Slice("(?s:.*)foo$")), Slices.wrappedBuffer(new byte[] {(byte) 0xFF, 'f', 'o', 'o'}), ANCHOR_BOTH, false);
+        assertSameAsGeneral("malformed UTF-8 suffix", Re2.compile(Slices.utf8Slice("^foo(?s:.*)$")), Slices.wrappedBuffer(new byte[] {'f', 'o', 'o', (byte) 0xFF}), ANCHOR_BOTH, false);
+        assertSameAsGeneral("Latin-1 prefix", Re2.compile(Slices.utf8Slice("(?s:.*)foo$"), Re2.Options.latin1()), Slices.wrappedBuffer(new byte[] {(byte) 0xE9, 'f', 'o', 'o'}), ANCHOR_BOTH, true);
+        assertSameAsGeneral("Latin-1 suffix", Re2.compile(Slices.utf8Slice("^foo(?s:.*)$"), Re2.Options.latin1()), Slices.wrappedBuffer(new byte[] {'f', 'o', 'o', (byte) 0xE9}), ANCHOR_BOTH, true);
+    }
+
+    // The public operation for the anchor returns the expected answer, and so does the general
+    // engine.
+    private static void assertSameAsGeneral(String description, Re2 pattern, Slice source, CompiledPattern.Anchor anchor, boolean expected)
+    {
+        boolean actual = switch (anchor) {
+            case UNANCHORED -> pattern.find(source);
+            case ANCHOR_START -> pattern.lookingAt(source);
+            case ANCHOR_BOTH -> pattern.matches(source);
+        };
+        assertThat(actual).as(description).isEqualTo(expected);
+        assertThat(pattern.matchInto(source, anchor, null)).as(description + " on the general engine").isEqualTo(expected);
+    }
+
+    @Test
     public void testCaptureOperationsRemainOnGeneralEngine()
     {
         Re2 re2 = Re2.compile(utf8("(foo)"));

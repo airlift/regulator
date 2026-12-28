@@ -17,6 +17,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -34,6 +35,31 @@ public class TestDfaAnchoredSearch
         assertAnchoredEndBoundary("a*?", "aaa");
         assertAnchoredEndBoundary("a+?", "aaa");
         assertAnchoredEndBoundary("a$", "a");
+    }
+
+    @Test
+    public void testExistenceSearchUsesLongestMatchDfa()
+    {
+        // A search that needs only whether a match exists runs the longest-match DFA alone.
+        Prog program = Re2BenchmarkRunner.compileProg("a+");
+        assertThat(Dfa.search(program, utf8Slice("aaa"), true, Prog.MatchKind.FIRST_MATCH, false)).isNotNegative();
+        assertThat(program.cachedDfaIfPresent(Dfa.DfaInstance.Kind.LONGEST_MATCH)).isNotNull();
+        assertThat(program.cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
+
+        // The end anchor of a 131,072-byte literal prefix makes the search longest-match too,
+        // and its DFA holds the prefix's states over 256 KiB of text without a reset.
+        int half = 131_072;
+        String pattern = "^" + "x".repeat(half) + ".*$";
+        Prog bigFixed = Re2BenchmarkRunner.compileProg(pattern);
+        byte[] text = new byte[2 * half];
+        Arrays.fill(text, 0, half, (byte) 'x');
+        System.arraycopy(Re2BenchmarkRunner.randomText(half), 0, text, half, half);
+        Slice source = Slices.wrappedBuffer(text);
+        Dfa.DfaInstance dfa = bigFixed.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        assertThat(dfa.ok()).isTrue();
+        assertThat(Dfa.search(bigFixed, source, false, Prog.MatchKind.FIRST_MATCH, false)).isNotNegative();
+        assertThat(dfa.resetCount()).isZero();
+        assertThat(Re2BenchmarkRunner.compileRe2(pattern).find(source)).isTrue();
     }
 
     @Test

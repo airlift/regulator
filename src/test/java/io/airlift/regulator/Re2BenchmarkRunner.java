@@ -117,9 +117,4 @@ public final class Re2BenchmarkRunner
     {
         return Re2.compile(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)));
     }
-
-    public static Re2 compileRe2Latin1(String pattern)
-    {
-        return Re2.compile(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), Re2.Options.latin1());
-    }
 }
