@@ -149,6 +149,42 @@ public class TestUpstreamRequiredPrefix
         assertThat(parsed.regexp().requiredPrefixForAccel(parsed.caseFolding())).isNull();
     }
 
+    @Test
+    public void testPrefixAccelSimpleTests()
+    {
+        // From upstream re2/testing/required_prefix_test.cc PrefixAccel.SimpleTests.
+        List<String> patterns = List.of(
+                "aababc\\d+",
+                "(?i)AABABC\\d+");
+
+        for (String pattern : patterns) {
+            ParseResult parsed = RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), Regexp.LIKE_PERL);
+
+            Prog prog = Compiler.compile(parsed.regexp(), false, 0);
+            assertThat(prog).as("compile: %s", pattern).isNotNull();
+            assertThat(prog.canPrefixAccel()).as("canPrefixAccel: %s", pattern).isTrue();
+
+            for (int j = 0; j < 100; j++) {
+                StringBuilder text = new StringBuilder();
+                text.append("a".repeat(j));
+
+                byte[] data = text.toString().getBytes(StandardCharsets.UTF_8);
+                assertThat(prog.prefixAccel(data, 0, data.length))
+                        .as("prefix accel (no prefix): %s (j=%s)", pattern, j)
+                        .isEqualTo(-1);
+
+                text.append("aababc");
+                for (int k = 0; k < 100; k++) {
+                    text.append("a".repeat(k));
+                    data = text.toString().getBytes(StandardCharsets.UTF_8);
+                    assertThat(prog.prefixAccel(data, 0, data.length))
+                            .as("prefix accel: %s (j=%s k=%s)", pattern, j, k)
+                            .isEqualTo(j);
+                }
+            }
+        }
+    }
+
     private static String decodeUtf8(Slice bytes)
     {
         return new String(bytes.byteArray(), bytes.byteArrayOffset(), bytes.length(), StandardCharsets.UTF_8);

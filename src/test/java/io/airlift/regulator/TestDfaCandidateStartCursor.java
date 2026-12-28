@@ -414,7 +414,7 @@ public class TestDfaCandidateStartCursor
                 new FoldedRunCase("\\bthe (?i)Sherlock Holmes", List.of("the Sherlock Holmes", "the SHERLOCK holmes", "the \u017Fherloc\u212A Holmes"), "bathe sherlock holmes"),
                 new FoldedRunCase("\\Bhe (?i)Sherlock Holmes", List.of("bathe sHeRlOcK HoLmEs", "athe \u017FHERLOC\u212A HOLMES"), "a he sherlock holmes"),
                 new FoldedRunCase("\\bthe(?i)watson", List.of("thewatson", "theWATSON", "thewat\u017Fon"), "bathewatson"))) {
-            List<String> texts = TestPrefixProbeAcceleration.foldedRunTexts(runCase.spellings(), runCase.nearMiss());
+            List<String> texts = TestPrefixAcceleration.foldedRunTexts(runCase.spellings(), runCase.nearMiss());
             for (String language : List.of("RE2", "Java", "Rust", "Trino")) {
                 String description = language + " " + runCase.expression();
                 CompiledPattern pattern = compilePattern(language, runCase.expression());

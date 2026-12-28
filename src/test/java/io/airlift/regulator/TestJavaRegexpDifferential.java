@@ -180,7 +180,7 @@ public class TestJavaRegexpDifferential
             Pattern jdk = Pattern.compile(pattern, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
             JavaRegexp regexp = JavaRegexp.compile(utf8Slice(pattern), OptionProfile.UNICODE_CASE_INSENSITIVE.newJavaOptions());
             assertThat(regexp.forwardProgramForDiagnostics().prefixAccelMaximumLead()).as(pattern).isPositive();
-            for (String input : TestPrefixProbeAcceleration.foldedRunTexts(spellings.get(pattern), nearMisses.get(pattern))) {
+            for (String input : TestPrefixAcceleration.foldedRunTexts(spellings.get(pattern), nearMisses.get(pattern))) {
                 Matcher expected = jdk.matcher(input);
                 RegexpMatcher actual = regexp.matcher(utf8Slice(input));
                 int count = 0;
