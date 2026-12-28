@@ -269,10 +269,11 @@ public class TestBenchmarkPatternDispatch
     private static void assertOneShotSearches(BenchmarkPatternDispatch benchmark, BenchmarkPatternDispatch.BenchmarkData data, Object reference, int finds, String description)
     {
         assertThatThrownBy(() -> data.checkOneShotSearch("renamedFindInto")).as(description).isInstanceOf(IllegalArgumentException.class);
+        List<long[]> spans = Arrays.stream(data.inputs).map(input -> spans(reference, input)).toList();
         if (reference instanceof CompiledPattern) {
             assertThat(benchmark.rangedFind(data)).as(description).isEqualTo(finds);
-            assertThat(benchmark.findInto(data)).as(description).isEqualTo(oneShotResult("findInto", data, reference));
-            assertThat(benchmark.findResult(data)).as(description).isEqualTo(oneShotResult("findResult", data, reference));
+            assertThat(benchmark.findInto(data)).as(description).isEqualTo(oneShotResult("findInto", data, spans));
+            assertThat(benchmark.findResult(data)).as(description).isEqualTo(oneShotResult("findResult", data, spans));
             for (String operation : List.of("rangedFind", "findInto", "findResult")) {
                 data.checkOneShotSearch(operation);
             }
@@ -283,8 +284,8 @@ public class TestBenchmarkPatternDispatch
             }
         }
         if (reference instanceof Re2 || reference instanceof TrinoRegexp) {
-            assertThat(benchmark.replaceAll(data)).as(description).isEqualTo(oneShotResult("replaceAll", data, reference));
-            assertThat(benchmark.extract(data)).as(description).isEqualTo(oneShotResult("extract", data, reference));
+            assertThat(benchmark.replaceAll(data)).as(description).isEqualTo(oneShotResult("replaceAll", data, spans));
+            assertThat(benchmark.extract(data)).as(description).isEqualTo(oneShotResult("extract", data, spans));
             for (String operation : List.of("replaceAll", "extract")) {
                 data.checkOneShotSearch(operation);
             }
@@ -485,13 +486,13 @@ public class TestBenchmarkPatternDispatch
         };
     }
 
-    // The sum that the loop of one-shot search `operation` returns over `data`'s rows, from the
-    // spans of `reference`'s find loop.
-    private static long oneShotResult(String operation, BenchmarkPatternDispatch.BenchmarkData data, Object reference)
+    // The sum that the loop of one-shot search `operation` returns over `data`'s rows, from
+    // `spans`, the reference's find-loop spans of each row.
+    private static long oneShotResult(String operation, BenchmarkPatternDispatch.BenchmarkData data, List<long[]> spans)
     {
         long result = 0;
-        for (Slice input : data.inputs) {
-            result += BenchmarkPatternDispatch.oneShotRowResult(operation, input, spans(reference, input));
+        for (int row = 0; row < data.inputs.length; row++) {
+            result += BenchmarkPatternDispatch.oneShotRowResult(operation, data.inputs[row], spans.get(row));
         }
         return result;
     }
@@ -566,7 +567,8 @@ public class TestBenchmarkPatternDispatch
         data.rows = rows;
         data.polluted = polluted;
         data.generated = generated;
-        data.setup();
+        // Training shapes only C2's profile, not the results, so two rounds still run its calls
+        data.setup(2);
         return data;
     }
 

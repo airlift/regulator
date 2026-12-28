@@ -281,12 +281,13 @@ public class BenchmarkPatternDispatch
         @Setup
         public void setup(BenchmarkParams parameters)
         {
-            setup();
+            setup(TRAINING_ROUNDS);
             String benchmark = parameters.getBenchmark();
             checkOneShotSearch(benchmark.substring(benchmark.lastIndexOf('.') + 1));
         }
 
-        void setup()
+        /// Compiles the patterns and, when polluted, trains them for `trainingRounds` rounds.
+        void setup(int trainingRounds)
         {
             boolean bytes = target.equals("ORDERED_LITERALS_BYTES");
             if (bytes && polluted) {
@@ -302,7 +303,7 @@ public class BenchmarkPatternDispatch
             if (polluted) {
                 Slice[] trainingInputs = trainingInputs(rows);
                 long checksum = 0;
-                for (int round = 0; round < TRAINING_ROUNDS; round++) {
+                for (int round = 0; round < trainingRounds; round++) {
                     Slice input = trainingInputs[round % trainingInputs.length];
                     for (int patternIndex = 0; patternIndex < SHARED_SITE_PATTERNS; patternIndex++) {
                         checksum += patterns.train(patternIndex, input);
