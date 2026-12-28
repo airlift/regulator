@@ -14,18 +14,17 @@
 package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
-import io.airlift.slice.Slices;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static io.airlift.regulator.GoldenJsonl.decodeHex;
 import static java.util.Map.entry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
@@ -47,8 +46,6 @@ public class TestRustRegexpGolden
 
     // The crate records at most this many successive matches.
     private static final int RECORDED_MATCH_LIMIT = 64;
-
-    private static final HexFormat HEX_FORMAT = HexFormat.of();
 
     // The Regulator error code for each regex-syntax error kind.
     private static final Map<String, RegexpParseErrorCode> ERROR_CODES = Map.ofEntries(
@@ -285,11 +282,6 @@ public class TestRustRegexpGolden
             }
         }
         return options;
-    }
-
-    private static Slice decodeHex(String value)
-    {
-        return Slices.wrappedBuffer(value.equals("-") ? new byte[0] : HEX_FORMAT.parseHex(value));
     }
 
     private static String groupNames(RustRegexp regexp)

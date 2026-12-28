@@ -13,6 +13,9 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,6 +23,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +49,32 @@ public final class GoldenJsonl
         catch (IOException e) {
             throw new IllegalStateException("failed to read resource: " + resourcePath, e);
         }
+    }
+
+    /// Decodes a golden hex field, where `-` stands for no bytes.
+    static Slice decodeHex(String value)
+    {
+        return Slices.wrappedBuffer(value.equals("-") ? new byte[0] : HexFormat.of().parseHex(value));
+    }
+
+    /// Parses a golden groups field, comma-separated `start:end` pairs, into a capture array; an
+    /// empty field has no groups, and a range without exactly two offsets is rejected.
+    static int[] parseGroups(String value)
+    {
+        if (value.isEmpty()) {
+            return new int[0];
+        }
+        String[] ranges = value.split(",");
+        int[] groups = new int[ranges.length * 2];
+        for (int group = 0; group < ranges.length; group++) {
+            String[] offsets = ranges[group].split(":", -1);
+            if (offsets.length != 2) {
+                throw new IllegalArgumentException("malformed golden group range: " + ranges[group]);
+            }
+            groups[group * 2] = Integer.parseInt(offsets[0]);
+            groups[(group * 2) + 1] = Integer.parseInt(offsets[1]);
+        }
+        return groups;
     }
 
     /// Reads the JSON object lines of `input`, which errors name `source`, skipping empty lines

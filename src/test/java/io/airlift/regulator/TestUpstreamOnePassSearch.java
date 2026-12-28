@@ -18,6 +18,7 @@ import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -143,6 +144,15 @@ public class TestUpstreamOnePassSearch
 
         Slice utf8 = Slices.utf8Slice("xxééz");
         assertScalarGroupZeroEnd("é+", Regexp.LIKE_PERL, utf8, 2, 6, Prog.MatchKind.FIRST_MATCH, 6);
+    }
+
+    @Test
+    public void testOnePassExamplesFromUpstreamCommentary()
+    {
+        // Examples discussed in upstream re2/onepass.cc.
+        for (String pattern : List.of("^x*yx*$", "^([^ ]*) (.*)$", "^x(y|z)$", "^(xy|xz)$")) {
+            assertThat(compile(pattern, Regexp.LIKE_PERL | Regexp.LATIN1).isOnePass()).as("isOnePass: %s", pattern).isTrue();
+        }
     }
 
     @Test

@@ -6,7 +6,7 @@ for the rules and exceptions. The table lists the available oracles.
 
 | Language | Oracle | Fixtures | Tests |
 |---|---|---|---|
-| RE2 | Pinned C++ RE2 goldens from `tools/re2-golden` | `upstream_public_match.jsonl`, `upstream_nested_nullable_match.jsonl`, `upstream_public_options.jsonl`, `testing/native_longest_boundary.jsonl`, `testing/random_agreement_*.tsv.gzip` | `TestUpstreamPublicMatch`, `TestUpstreamPublicOptions`, `TestNativeLongestBoundaryAgreement`, `TestRandomAgreement`, `TestRe2Fuzz`, and the upstream tests below |
+| RE2 | Pinned C++ RE2 goldens from `tools/re2-golden` | `upstream_public_match.jsonl`, `upstream_nested_nullable_match.jsonl`, `upstream_public_options.jsonl`, `testing/native_longest_boundary.jsonl`, `testing/random_agreement_*.tsv.gzip` | `TestUpstreamPublicMatch`, `TestNativeLongestBoundaryAgreement`, `TestRandomAgreement`, `TestRe2Fuzz`, and the upstream tests below |
 | Trino regexp | Trino's Joni, `io.airlift:joni:2.1.5.3`, as a live test dependency, and checked-in Trino function results | `trino-function-cases.tsv` | `TestTrinoRegexpLanguage`, `TestTrinoRegexpMatcher`, `TestTrinoRegexpFunctions`, `TestTrinoRegexpDifferential`, `TestTrinoRegexpFuzz` |
 | Java | The running JDK's `java.util.regex`, `Character`, and `String` | None | `TestJavaRegexpDifferential`, `TestJdkUnicodeAgreement`, `TestJavaRegexpFuzz` |
 | Rust | Pinned `regex` crate goldens from `tools/rust-regex-golden` | `rust-regex-*.jsonl` | `TestRustRegexpGolden`, `TestRustRegexpFuzz` |
@@ -50,7 +50,7 @@ compares each pattern and text across the following cases.
 | Input under `tools/re2-golden/` | Fixture | Test |
 |---|---|---|
 | `public-match-cases.tsv` | `upstream_public_match.jsonl` | `TestUpstreamPublicMatch` |
-| `public-options-cases.tsv` | `upstream_public_options.jsonl` | `TestUpstreamPublicOptions` |
+| `public-options-cases.tsv` | `upstream_public_options.jsonl` | `TestUpstreamPublicMatch` |
 | `generate-longest-boundary-corpus.sh` | `testing/native_longest_boundary.jsonl` | `TestNativeLongestBoundaryAgreement` |
 | `nested-nullable-cases.tsv` | `upstream_nested_nullable_match.jsonl` | `TestUpstreamPublicMatch` |
 
@@ -82,9 +82,9 @@ that Regulator does not use. Check the last column for exceptions.
 |---|---|---|---|
 | `string_generator_test.cc` | Ported corpus | `io.airlift.regulator.TestStringGenerator` | None identified. |
 | `regexp_test.cc` | Ported corpus | `io.airlift.regulator.TestRegexpAst`, `TestRegexpWalker`, `TestRegexpDump` | Manual reference-count tests are not applicable to Java. |
-| `parse_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamParseDump`, `TestUpstreamBadRegexps`, `TestUpstreamParseErrorArguments`, `TestUpstreamParseEscape`, `TestUpstreamSyntaxModes`, `TestRegexpParser` | None identified. |
+| `parse_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamParse`, `TestRegexpParser` | None identified. |
 | `simplify_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamSimplifyToString`, `TestSimplifier` | Verify future upstream additions when the pin changes. |
-| `compile_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamCompileDump`, `TestUpstreamCompileByteMap`, `TestUpstreamCompileMemoryBudget`, compiler bug regressions | None identified. |
+| `compile_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamCompile`, with the compiler bug regressions, and `TestUpstreamCompileMemoryBudget` | None identified. |
 | `possible_match_test.cc` | Not applicable | None | Matching does not use the `PossibleMatchRange` analysis. |
 | `search_test.cc` | Ported corpus and engine matrix | `io.airlift.regulator.TestUpstreamSearch`, direct-engine tests, `Tester` | All 236 rows use the [full matrix](#differential-coverage), subject to engine eligibility. |
 | `dfa_test.cc` | Ported corpus and parameters | `io.airlift.regulator.TestUpstreamDfa`, `TestDfaConcurrency`, reverse/context/full-match tests | Exact build, search, concurrency, memory, and reverse parameters are retained. Seven callback rows assert the exact graph dump. Three accepting-loop rows assert the upstream state count and longest boundary because Java represents the accepting loop with its full-match sentinel. Upstream malloc-counter assertions are disabled in the pinned source and are not applicable. |
@@ -122,7 +122,7 @@ you supply yourself before regenerating expectations.
 | `regexp_generator.cc/.h` | `RegexpGenerator`, `TestRegexpGenerator`, pinned native random corpus generator | Ported for the active random-test groups. Java unit tests also cover the local generator directly. |
 | `string_generator.cc/.h` | `StringGenerator`, `TestStringGenerator` | Ported for exhaustive and deterministic random generation. |
 | `tester.cc/.h` | `Tester` | Compares the [engines and public calls above](#differential-coverage). Excludes PCRE. |
-| `backtrack.cc` | testing-scope `Backtrack` and `TestUpstreamBacktrackSearch` | Testing reference only. |
+| `backtrack.cc` | testing-scope `Backtrack` and `TestUpstreamEngineSearch` | Testing reference only. |
 | `exhaustive_tester.cc/.h` | `TestExhaustiveAgreement`, `TestExhaustiveRepetition`, `TestExhaustiveEdgeCase`, `TestExhaustiveCharClass` | Ported active parameters. |
 
 ## Open Correctness Gaps

@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.stream.IntStream;
 
@@ -45,225 +46,20 @@ public class TestRe2Set
     }
 
     @Test
-    public void testUnanchored()
+    public void testUpstreamSetCases()
     {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-
-        assertThat(builder.size()).isEqualTo(0);
-        assertThat(builder.add(Slices.utf8Slice("foo"))).isEqualTo(0);
-        assertThat(builder.size()).isEqualTo(1);
-        assertThatThrownBy(() -> builder.add(Slices.utf8Slice("(")))
-                .isInstanceOf(RegexpParseException.class);
-        assertThat(builder.size()).isEqualTo(1);
-        assertThat(builder.add(Slices.utf8Slice("bar"))).isEqualTo(1);
-        assertThat(builder.size()).isEqualTo(2);
-        Re2Set s = builder.build();
-        assertThat(s.size()).isEqualTo(2);
-
-        assertThat(match(s, toSlice("foobar"))).isTrue();
-        assertThat(match(s, toSlice("fooba"))).isTrue();
-        assertThat(match(s, toSlice("oobar"))).isTrue();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("foobar"), v)).isTrue();
-        assertThat(v).hasSize(2);
-        assertThat(v).containsExactlyInAnyOrder(0, 1);
-
-        assertThat(match(s, toSlice("fooba"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("oobar"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(1);
-    }
-
-    @Test
-    public void testUnanchoredFactored()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-
-        assertThat(builder.add(Slices.utf8Slice("foo"))).isEqualTo(0);
-        assertThatThrownBy(() -> builder.add(Slices.utf8Slice("(")))
-                .isInstanceOf(RegexpParseException.class);
-        assertThat(builder.add(Slices.utf8Slice("foobar"))).isEqualTo(1);
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice("foobar"))).isTrue();
-        assertThat(match(s, toSlice("obarfoobaroo"))).isTrue();
-        assertThat(match(s, toSlice("fooba"))).isTrue();
-        assertThat(match(s, toSlice("oobar"))).isFalse();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("foobar"), v)).isTrue();
-        assertThat(v).hasSize(2);
-        assertThat(v).containsExactlyInAnyOrder(0, 1);
-
-        assertThat(match(s, toSlice("obarfoobaroo"), v)).isTrue();
-        assertThat(v).hasSize(2);
-        assertThat(v).containsExactlyInAnyOrder(0, 1);
-
-        assertThat(match(s, toSlice("fooba"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("oobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-    }
-
-    @Test
-    public void testUnanchoredDollar()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-
-        assertThat(builder.add(Slices.utf8Slice("foo$"))).isEqualTo(0);
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice("foo"))).isTrue();
-        assertThat(match(s, toSlice("foobar"))).isFalse();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("foo"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("foobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-    }
-
-    @Test
-    public void testUnanchoredWordBoundary()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-
-        assertThat(builder.add(Slices.utf8Slice("foo\\b"))).isEqualTo(0);
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice("foo"))).isTrue();
-        assertThat(match(s, toSlice("foobar"))).isFalse();
-        assertThat(match(s, toSlice("foo bar"))).isTrue();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("foo"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("foobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("foo bar"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-    }
-
-    @Test
-    public void testAnchored()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FULL);
-
-        assertThat(builder.add(Slices.utf8Slice("foo"))).isEqualTo(0);
-        assertThatThrownBy(() -> builder.add(Slices.utf8Slice("(")))
-                .isInstanceOf(RegexpParseException.class);
-        assertThat(builder.add(Slices.utf8Slice("bar"))).isEqualTo(1);
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice("foobar"))).isFalse();
-        assertThat(match(s, toSlice("fooba"))).isFalse();
-        assertThat(match(s, toSlice("oobar"))).isFalse();
-        assertThat(match(s, toSlice("foo"))).isTrue();
-        assertThat(match(s, toSlice("bar"))).isTrue();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("foobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("fooba"), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("oobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("foo"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("bar"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(1);
-    }
-
-    @Test
-    public void testLookingAt()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.LOOKING_AT);
-        assertThat(builder.add(Slices.utf8Slice("foo"))).isEqualTo(0);
-        Re2Set set = builder.build();
-
-        assertThat(set.matchesAny(toSlice("foobar"))).isTrue();
-        assertThat(set.matchesAny(toSlice("xfoo"))).isFalse();
-        assertThat(set.matchingPatternIds(toSlice("foobar"))).containsExactly(0);
-        assertThat(set.matchingPatternIds(toSlice("xfoo"))).isEmpty();
-    }
-
-    @Test
-    public void testEmptyUnanchored()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice(""))).isFalse();
-        assertThat(match(s, toSlice("foobar"))).isFalse();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice(""), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("foobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-    }
-
-    @Test
-    public void testEmptyAnchored()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FULL);
-
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice(""))).isFalse();
-        assertThat(match(s, toSlice("foobar"))).isFalse();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice(""), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("foobar"), v)).isFalse();
-        assertThat(v).isEmpty();
-    }
-
-    @Test
-    public void testPrefix()
-    {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FULL);
-
-        assertThat(builder.add(Slices.utf8Slice("/prefix/\\d*"))).isEqualTo(0);
-        Re2Set s = builder.build();
-
-        assertThat(match(s, toSlice("/prefix"))).isFalse();
-        assertThat(match(s, toSlice("/prefix/"))).isTrue();
-        assertThat(match(s, toSlice("/prefix/42"))).isTrue();
-
-        List<Integer> v = new ArrayList<>();
-        assertThat(match(s, toSlice("/prefix"), v)).isFalse();
-        assertThat(v).isEmpty();
-
-        assertThat(match(s, toSlice("/prefix/"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
-
-        assertThat(match(s, toSlice("/prefix/42"), v)).isTrue();
-        assertThat(v).hasSize(1);
-        assertThat(v).containsExactly(0);
+        // set_test.cc's Unanchored, UnanchoredFactored, UnanchoredDollar, UnanchoredWordBoundary,
+        // Anchored, LookingAt, EmptyUnanchored, EmptyAnchored, and Prefix: each input with the ids
+        // it matches. A pattern that fails to parse takes no id.
+        assertSet(Re2Set.MatchMode.FIND, List.of("foo", "(", "bar"), Map.of("foobar", List.of(0, 1), "fooba", List.of(0), "oobar", List.of(1)));
+        assertSet(Re2Set.MatchMode.FIND, List.of("foo", "(", "foobar"), Map.of("foobar", List.of(0, 1), "obarfoobaroo", List.of(0, 1), "fooba", List.of(0), "oobar", List.of()));
+        assertSet(Re2Set.MatchMode.FIND, List.of("foo$"), Map.of("foo", List.of(0), "foobar", List.of()));
+        assertSet(Re2Set.MatchMode.FIND, List.of("foo\\b"), Map.of("foo", List.of(0), "foobar", List.of(), "foo bar", List.of(0)));
+        assertSet(Re2Set.MatchMode.FULL, List.of("foo", "(", "bar"), Map.of("foobar", List.of(), "fooba", List.of(), "oobar", List.of(), "foo", List.of(0), "bar", List.of(1)));
+        assertSet(Re2Set.MatchMode.LOOKING_AT, List.of("foo"), Map.of("foobar", List.of(0), "xfoo", List.of()));
+        assertSet(Re2Set.MatchMode.FIND, List.of(), Map.of("", List.of(), "foobar", List.of()));
+        assertSet(Re2Set.MatchMode.FULL, List.of(), Map.of("", List.of(), "foobar", List.of()));
+        assertSet(Re2Set.MatchMode.FULL, List.of("/prefix/\\d*"), Map.of("/prefix", List.of(), "/prefix/", List.of(0), "/prefix/42", List.of(0)));
     }
 
     @Test
@@ -277,9 +73,7 @@ public class TestRe2Set
         assertThat(Re2.compile(Slices.utf8Slice("(a)"), options).capturingGroupCount()).isEqualTo(1);
 
         Re2Set set = builder.build();
-        List<Integer> matches = new ArrayList<>();
-        assertThat(match(set, toSlice("a"), matches)).isTrue();
-        assertThat(matches).containsExactly(0);
+        assertThat(set.matchingPatternIds(toSlice("a"))).containsExactly(0);
     }
 
     @Test
@@ -419,8 +213,8 @@ public class TestRe2Set
     @Test
     public void testSearchesSurviveDefaultBudgetCacheResets()
     {
-        Slice input = Slices.utf8Slice(deBruijnString(22) + "0");
-        Re2Set set = createExhaustingSet();
+        Slice input = Slices.utf8Slice(TestUpstreamDfa.deBruijnString(22) + "0");
+        Re2Set set = buildSet(Re2.Options.defaults(), Re2Set.MatchMode.FIND, "0[01]{22}$");
 
         assertThat(set.matchesAny(input)).isTrue();
         assertThat(set.dfaForDiagnostics().resetCount()).isPositive();
@@ -430,7 +224,7 @@ public class TestRe2Set
     @Test
     public void testSearchesSurviveCustomBudgetCacheResets()
     {
-        Slice input = Slices.utf8Slice(deBruijnString(18) + "0");
+        Slice input = Slices.utf8Slice(TestUpstreamDfa.deBruijnString(18) + "0");
         Re2.Options options = Re2.Options.defaults().setMaxMemory(64L << 10);
         Re2Set.Builder builder = Re2Set.builder(options, Re2Set.MatchMode.FIND);
         builder.add(Slices.utf8Slice("0[01]{18}$"));
@@ -465,7 +259,7 @@ public class TestRe2Set
 
         // Every state of a set of 2,000 empty patterns holds all 2,000 match IDs, so at its least
         // budget the DFA holds only a few states, and each byte of the literal reaches a new one.
-        String literal = deBruijnString(8);
+        String literal = TestUpstreamDfa.deBruijnString(8);
         List<Slice> patterns = new ArrayList<>(IntStream.range(0, 2_000).mapToObj(_ -> Slices.EMPTY_SLICE).toList());
         patterns.add(Slices.utf8Slice(literal));
         Re2Set matchHeavy = buildQuotedSetAtLeastBudget(patterns);
@@ -475,7 +269,7 @@ public class TestRe2Set
                 "<" + literal + literal.substring(0, 150) + ">",
                 literal.substring(0, literal.length() - 1) + "-",
                 literal.substring(1),
-                deBruijnString(10));
+                TestUpstreamDfa.deBruijnString(10));
         for (String text : texts) {
             Slice input = Slices.utf8Slice(text);
             assertThat(matchHeavy.matchingPatternIds(input)).containsExactlyInAnyOrder(withDefaultBudget.matchingPatternIds(input));
@@ -784,50 +578,24 @@ public class TestRe2Set
         return Slices.wrappedBuffer(bytes.toByteArray(), prefixLength, textLength);
     }
 
-    private static Re2Set createExhaustingSet()
+    private static void assertSet(Re2Set.MatchMode matchMode, List<String> patterns, Map<String, List<Integer>> expected)
     {
-        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), Re2Set.MatchMode.FIND);
-        builder.add(Slices.utf8Slice("0[01]{22}$"));
-        return builder.build();
-    }
-
-    private static String deBruijnString(int substringLength)
-    {
-        int size = 1 << substringLength;
-        int mask = size - 1;
-        boolean[] visited = new boolean[size];
-        StringBuilder result = new StringBuilder(substringLength + size);
-        result.repeat("0", substringLength - 1);
-
-        int bits = 0;
-        for (int i = 0; i < size; i++) {
-            bits = (bits << 1) & mask;
-            if (!visited[bits | 1]) {
-                bits |= 1;
-                result.append('1');
+        Re2Set.Builder builder = Re2Set.builder(Re2.Options.defaults(), matchMode);
+        int size = 0;
+        for (String pattern : patterns) {
+            if (pattern.equals("(")) {
+                assertThatThrownBy(() -> builder.add(Slices.utf8Slice(pattern))).isInstanceOf(RegexpParseException.class);
             }
             else {
-                result.append('0');
+                assertThat(builder.add(Slices.utf8Slice(pattern))).isEqualTo(size++);
             }
-            if (visited[bits]) {
-                throw new AssertionError("De Bruijn invariant violated");
-            }
-            visited[bits] = true;
+            assertThat(builder.size()).isEqualTo(size);
         }
-        return result.toString();
-    }
-
-    private static boolean match(Re2Set set, Slice text)
-    {
-        return set.matchesAny(text);
-    }
-
-    private static boolean match(Re2Set set, Slice text, List<Integer> matches)
-    {
-        matches.clear();
-        for (int patternId : set.matchingPatternIds(text)) {
-            matches.add(patternId);
-        }
-        return !matches.isEmpty();
+        Re2Set set = builder.build();
+        assertThat(set.size()).isEqualTo(size);
+        expected.forEach((input, ids) -> {
+            assertThat(set.matchesAny(Slices.utf8Slice(input))).as("%s %s", patterns, input).isEqualTo(!ids.isEmpty());
+            assertThat(set.matchingPatternIds(Slices.utf8Slice(input))).as("%s %s", patterns, input).containsExactlyInAnyOrder(ids.stream().mapToInt(Integer::intValue).toArray());
+        });
     }
 }

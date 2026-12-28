@@ -14,24 +14,22 @@
 package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
-import io.airlift.slice.Slices;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 
-import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
+import static io.airlift.regulator.GoldenJsonl.decodeHex;
+import static io.airlift.regulator.GoldenJsonl.parseGroups;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestNativeLongestBoundaryAgreement
 {
     private static final String RESOURCE = "io/airlift/regulator/testing/native_longest_boundary.jsonl";
     private static final int CASE_COUNT = 148;
-    private static final HexFormat HEX_FORMAT = HexFormat.of();
     private static final List<GoldenJsonl.JsonObject> TEST_CASES = GoldenJsonl.readObjects(RESOURCE);
 
     @Test
@@ -151,21 +149,5 @@ public class TestNativeLongestBoundaryAgreement
             case "both" -> CompiledPattern.Anchor.ANCHOR_BOTH;
             default -> throw new IllegalArgumentException("unknown anchor: " + anchor);
         };
-    }
-
-    private static Slice decodeHex(String value)
-    {
-        return Slices.wrappedBuffer(value.equals("-") ? new byte[0] : HEX_FORMAT.parseHex(value));
-    }
-
-    private static int[] parseGroups(String value)
-    {
-        if (value.isEmpty()) {
-            return new int[0];
-        }
-        return Arrays.stream(value.split(","))
-                .flatMapToInt(range -> Arrays.stream(range.split(":"))
-                        .mapToInt(Integer::parseInt))
-                .toArray();
     }
 }
