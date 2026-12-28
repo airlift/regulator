@@ -1330,6 +1330,16 @@ public class TestTrinoRegexpLanguage
     }
 
     @Test
+    public void testExtendedCommentsEndAtLineFeedMatchJoni()
+    {
+        // As in Joni, an extended-mode # comment ends only at LF, so a CR stays inside it and the
+        // comment swallows the b after it.
+        assertFirstMatchBoundaryMatchesJoni("(?x)a#comment\rb", "ab", new MatchBoundary(0, 1));
+        assertFirstMatchBoundaryMatchesJoni("(?x)a#comment\nb", "ab", new MatchBoundary(0, 2));
+        assertFirstMatchBoundaryMatchesJoni("(?x)a#comment\r\nb", "ab", new MatchBoundary(0, 2));
+    }
+
+    @Test
     public void testEmptyQuotedAtomQuantifiersMatchJoni()
     {
         for (String prefix : List.of("", "(?x)")) {
