@@ -95,10 +95,10 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /// Differential fuzzing of [TrinoRegexp] against Trino's pinned Joni, `io.airlift:joni:2.1.5.3`;
-/// see [TestingDifferentialFuzzer]. The dialect is the grammar of [TestTrinoRegexpDifferential],
-/// leaving out the same recorded differences, each cited where it is left out. Options are
-/// always zero: Trino's compile options set a memory budget, byte frequencies, and bytecode
-/// generation, none of which changes a result, and the variants cover bytecode.
+/// see [TestingDifferentialFuzzer]. The dialect writes the supported syntax and leaves out each
+/// recorded difference, cited where it is left out. Options are always zero: Trino's compile
+/// options set a memory budget, byte frequencies, and bytecode generation, none of which changes
+/// a result, and the variants cover bytecode.
 public class TestTrinoRegexpFuzz
 {
     static final Language<TrinoRegexp, Regex> LANGUAGE = new TrinoLanguage();
@@ -151,9 +151,8 @@ public class TestTrinoRegexpFuzz
                 TestTrinoRegexpFuzz::allowsRepeat);
     }
 
-    // Whether the dialect may repeat `body` within the bounds: TestTrinoRegexpDifferential leaves
-    // out the same repetitions, those that the body and the bounds decide without the text
-    // around them.
+    // Whether the dialect may repeat `body` within the bounds. It leaves out a repetition when its
+    // body and bounds alone, whatever text surrounds it, reach a recorded difference.
     private static boolean allowsRepeat(Node body, int min, int max, boolean greedy)
     {
         boolean nullable = TestingPatternTree.nullable(body);

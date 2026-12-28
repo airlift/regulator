@@ -89,7 +89,7 @@ differs, since the corpus records one result per row.
 2. Run `tools/trino-like-golden/generate.sh`.
 3. Review the corpus diff: the new row's results, and no change to any other
    row.
-4. Update the row count in `TestTrinoLikeCorpus.testCorpusShape`. If
+4. Update the row count in `TestTrinoLikeCorpus.loadCorpus`. If
    Regulator deliberately differs from column 5 on the row, as
    [Malformed LIKE Input](../../REGULATOR_DECISIONS.md#malformed-like-input)
    records, add Regulator's result to the test's `SQL_DEVIATIONS` table. A row

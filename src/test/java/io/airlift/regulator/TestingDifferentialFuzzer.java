@@ -1509,7 +1509,7 @@ final class TestingDifferentialFuzzer
     }
 
     /// Writes `value` as a Java string literal that can be pasted into a test.
-    static String javaLiteral(String value)
+    private static String javaLiteral(String value)
     {
         StringBuilder literal = new StringBuilder("\"");
         for (int codePoint : value.codePoints().toArray()) {

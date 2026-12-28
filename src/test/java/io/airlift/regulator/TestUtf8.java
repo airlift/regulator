@@ -14,7 +14,6 @@
 package io.airlift.regulator;
 
 import io.airlift.slice.DynamicSliceOutput;
-import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -55,18 +54,6 @@ public class TestUtf8
         decoded = Utf8.decode(poo, 0, poo.length);
         assertThat(Utf8.decodedCodePoint(decoded)).isEqualTo(0x1F4A9);
         assertThat(Utf8.decodedWidth(decoded)).isEqualTo(4);
-    }
-
-    @Test
-    public void testCursor()
-    {
-        byte[] bytes = {0x41, (byte) 0xC2, (byte) 0xA2, 0x42};
-        Utf8Cursor cursor = new Utf8Cursor(Slices.wrappedBuffer(bytes));
-
-        assertThat(cursor.readCodePoint()).isEqualTo(0x41);
-        assertThat(cursor.readCodePoint()).isEqualTo(0xA2);
-        assertThat(cursor.readCodePoint()).isEqualTo(0x42);
-        assertThat(cursor.readCodePoint()).isEqualTo(-1);
     }
 
     @Test

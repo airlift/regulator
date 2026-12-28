@@ -17,11 +17,7 @@ import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Base64;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -29,77 +25,17 @@ import java.util.Random;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
+import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
-import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/// Deterministic differential coverage for the supported Java 25 regular-expression subset.
+/// Compares [JavaRegexp] with the running JDK's `java.util.regex` on targeted parser, Unicode,
+/// and route cases. [TestJavaRegexpFuzz] compares random patterns.
 public class TestJavaRegexpDifferential
 {
-    private static final String CORPUS_IDENTITY = "java-regexp-differential-v1-java25";
-    private static final long CORPUS_SEED = 0x4A_41_56_41_25L;
-    private static final int PATTERN_COUNT = 128;
-    private static final int INPUTS_PER_PATTERN = 6;
-    private static final int CASE_COUNT = PATTERN_COUNT * INPUTS_PER_PATTERN;
-    private static final String CORPUS_SHA256 = "0575d0eb8d8bef770d680e5942fd1d524f337cc6424a47c86262a92d17c33467";
-
-    private static final String[] ASCII_WORDS = {
-            "alpha",
-            "beta",
-            "delta",
-            "kelvin",
-            "lambda",
-            "omega",
-    };
-
-    private static final String[] UNICODE_WORDS = {
-            "élan",
-            "mañana",
-            "Straße",
-            "Καλημέρα",
-            "Журнал",
-            "東京",
-    };
-
-    private static final List<String> FROZEN_INPUTS = List.of(
-            "",
-            "a",
-            "alpha",
-            "ALPHA",
-            "alphabet soup",
-            "beta",
-            "abcxyz",
-            "mop",
-            "123_456",
-            "élan",
-            "ÉLAN",
-            "mañana",
-            "Straße",
-            "Καλημέρα",
-            "Журнал",
-            "東京",
-            "💰",
-            "a💰éb",
-            "a\u0301",
-            "\u0301",
-            " ",
-            "\t\u2007",
-            "\n",
-            "\r",
-            "\r\n",
-            "\u0085",
-            "\u2028",
-            "\u2029",
-            "before\nafter",
-            "before\r\nafter",
-            "x\rword\ry",
-            "x\nword\ny");
-
-    private static final Corpus CORPUS = generateCorpus();
-
     @Test
     public void testUnixMultilineCaretMatchesJdk()
     {
@@ -662,48 +598,125 @@ public class TestJavaRegexpDifferential
     }
 
     @Test
-    public void testCorpusIdentityAndCompileAcceptance()
-            throws NoSuchAlgorithmException
+    public void testShapesMatchJava25()
     {
-        assertThat(CORPUS.patterns()).hasSize(PATTERN_COUNT);
-        assertThat(CORPUS.cases()).hasSize(CASE_COUNT);
-        assertThat(corpusSha256(CORPUS)).isEqualTo(CORPUS_SHA256);
-
-        for (GeneratedPattern generatedPattern : CORPUS.patterns()) {
-            String description = generatedPattern.description();
-            assertThatCode(() -> Pattern.compile(generatedPattern.pattern(), generatedPattern.options().jdkFlags()))
-                    .as(description + " must compile with Java 25")
-                    .doesNotThrowAnyException();
-            assertThatCode(() -> JavaRegexp.compile(
-                    utf8Slice(generatedPattern.pattern()),
-                    generatedPattern.options().newJavaOptions()))
-                    .as(description + " must compile with JavaRegexp")
-                    .doesNotThrowAnyException();
-
-            Pattern jdkPattern = Pattern.compile(generatedPattern.pattern(), generatedPattern.options().jdkFlags());
-            JavaRegexp javaRegexp = JavaRegexp.compile(
-                    utf8Slice(generatedPattern.pattern()),
-                    generatedPattern.options().newJavaOptions());
-            assertThat(javaRegexp.capturingGroupCount())
-                    .as(description + " capturing group count")
-                    .isEqualTo(jdkPattern.matcher("").groupCount());
-            assertThat(javaRegexp.namedCapturingGroups())
-                    .as(description + " named capturing groups")
-                    .containsExactlyInAnyOrderEntriesOf(generatedPattern.namedGroups());
+        // Each row is a shape the fuzzer may not draw at its seeds: a class intersection that
+        // keeps or removes members, a line ending at each anchor, a scoped flag, an optional
+        // named group, a quote, and a combining mark. Every operation and group must agree with
+        // the JDK's on the row's own inputs and on the shared ones.
+        String word = "kelvin";
+        String other = "alpha";
+        String unicodeWord = "\u039A\u03B1\u03BB\u03B7\u03BC\u03AD\u03C1\u03B1";
+        List<ShapeCase> shapes = new ArrayList<>(List.of(
+                new ShapeCase(Pattern.quote(word), OptionProfile.DEFAULT, word),
+                new ShapeCase("(?:" + word + "|" + other + ")+", OptionProfile.DEFAULT, word, other + word),
+                new ShapeCase("(" + word + ")(" + other + ")?", OptionProfile.DEFAULT, word, word + other),
+                new ShapeCase("(?<word>" + word + ")(?<suffix>" + other + ")?", OptionProfile.DEFAULT, word, word + other),
+                new ShapeCase("[a-z&&[^xyz]]+", OptionProfile.DEFAULT, "abc", "xyz"),
+                new ShapeCase("[a-z&&[m-z]]+", OptionProfile.DEFAULT, "mop", other),
+                new ShapeCase("\\A(?:" + word + "|" + other + ")+\\z", OptionProfile.DEFAULT, word, "x" + word),
+                new ShapeCase("^" + word + "$", OptionProfile.MULTILINE, "x\n" + word + "\ny", "x\r\n" + word + "\r\ny"),
+                new ShapeCase("(?:" + word + ")?", OptionProfile.DEFAULT, "", word),
+                new ShapeCase("(?U:\\b" + unicodeWord + "\\b)", OptionProfile.DEFAULT, unicodeWord, "x" + unicodeWord),
+                new ShapeCase("(?iu:" + word + ")", OptionProfile.DEFAULT, word.toUpperCase(Locale.ROOT), word, "\u212Aelvin"),
+                new ShapeCase("(?i:" + word + ")(?-i:" + other + ")", OptionProfile.DEFAULT, "KELVIN" + other, "KELVINALPHA"),
+                new ShapeCase("\\p{IsLatin}+", OptionProfile.DEFAULT, "\u00E9lan", "\u0416\u0443\u0440\u043D\u0430\u043B"),
+                new ShapeCase("(?U:\\w+)", OptionProfile.DEFAULT, unicodeWord, "123_456"),
+                new ShapeCase(word + " # generated comment\n " + other, OptionProfile.COMMENTS, word + other),
+                new ShapeCase("^.$", OptionProfile.DOTALL, "\n", "\u2028"),
+                new ShapeCase("^" + word + "$", OptionProfile.UNIX_MULTILINE, "x\n" + word + "\ny", "x\r" + word + "\ry"),
+                new ShapeCase("[" + word + "]+", OptionProfile.LITERAL, "[" + word + "]+", word),
+                new ShapeCase("(?:" + word + "){1,3}?", OptionProfile.DEFAULT, word, word.repeat(3)),
+                new ShapeCase("[a-c[m-p]]+", OptionProfile.DEFAULT, "acmp", "xyz"),
+                new ShapeCase("[a-z&&[^m-p]]+", OptionProfile.DEFAULT, "abcxyz", "mop"),
+                new ShapeCase("\\h+\\v+", OptionProfile.DEFAULT, "\t\u2007\n\u2029", "abc"),
+                new ShapeCase("(?<money>\uD83D\uDCB0)(?<accent>\u00E9)?", OptionProfile.DEFAULT, "\uD83D\uDCB0", "\uD83D\uDCB0\u00E9"),
+                new ShapeCase("\\Q[" + word + "]+\\E", OptionProfile.DEFAULT, "[" + word + "]+"),
+                new ShapeCase(word + "\\Z", OptionProfile.DEFAULT, word + "\r\n", word + "\ntrailing"),
+                new ShapeCase("(" + word + "+?)(" + other + ")?", OptionProfile.DEFAULT, word, word + other),
+                new ShapeCase(word, OptionProfile.CASE_INSENSITIVE, word.toUpperCase(Locale.ROOT), word, "\u212Aelvin"),
+                new ShapeCase("\u00E9" + word, OptionProfile.UNICODE_CASE_INSENSITIVE, "\u00C9KELVIN", "\u00E9" + word, "\u00C9\u212AELVIN"),
+                new ShapeCase("\\w+", OptionProfile.UNICODE_CHARACTER_CLASSES, unicodeWord, "123_456"),
+                new ShapeCase("(?x:" + word + " # scoped\n " + other + ")", OptionProfile.DEFAULT, word + other),
+                new ShapeCase("[\\Q" + word + "\\E]+", OptionProfile.DEFAULT, word, "123"),
+                new ShapeCase("a\\B\u0301", OptionProfile.DEFAULT, "a\u0301", "a")));
+        // The fuzzer drew its words from these pools. Every word runs inside a Unicode word
+        // boundary and through the Unicode word classes, where its letters outside ASCII decide
+        // what \b and \w take as a word.
+        List<String> asciiWords = List.of(other, "beta", "delta", word, "lambda", "omega");
+        List<String> unicodeWords = List.of(
+                "\u00E9lan",
+                "ma\u00F1ana",
+                "Stra\u00DFe",
+                unicodeWord,
+                "\u0416\u0443\u0440\u043D\u0430\u043B",
+                "\u6771\u4EAC");
+        List<String> poolWords = Stream.concat(asciiWords.stream(), unicodeWords.stream()).toList();
+        for (String poolWord : poolWords) {
+            shapes.add(new ShapeCase("(?U:\\b" + poolWord + "\\b)", OptionProfile.DEFAULT, poolWord, "x" + poolWord, poolWord + "\u0301"));
+        }
+        List<String> wordClassInputs = Stream.concat(poolWords.stream(), Stream.of("123_456")).toList();
+        shapes.add(new ShapeCase("(?U:\\w+)", OptionProfile.DEFAULT, wordClassInputs));
+        shapes.add(new ShapeCase("\\w+", OptionProfile.UNICODE_CHARACTER_CLASSES, wordClassInputs));
+        List<String> sharedInputs = List.of(
+                "",
+                "a",
+                other,
+                "ALPHA",
+                "alphabet soup",
+                "beta",
+                "abcxyz",
+                "mop",
+                "123_456",
+                "\u00E9lan",
+                "\u00C9LAN",
+                "ma\u00F1ana",
+                "Stra\u00DFe",
+                unicodeWord,
+                "\u6771\u4EAC",
+                "\uD83D\uDCB0",
+                "a\uD83D\uDCB0\u00E9b",
+                "a\u0301",
+                "\u0301",
+                " ",
+                "\t\u2007",
+                "\n",
+                "\r",
+                "\r\n",
+                "\u0085",
+                "\u2028",
+                "\u2029",
+                "before\nafter",
+                "before\r\nafter",
+                "x\rword\ry",
+                "x\nword\ny");
+        for (ShapeCase shape : shapes) {
+            Pattern jdkPattern = Pattern.compile(shape.pattern(), shape.options().jdkFlags());
+            JavaRegexp javaRegexp = JavaRegexp.compile(utf8Slice(shape.pattern()), shape.options().newJavaOptions());
+            assertThat(javaRegexp.capturingGroupCount()).as(shape.pattern() + " capturing group count").isEqualTo(jdkPattern.matcher("").groupCount());
+            assertThat(javaRegexp.namedCapturingGroups()).as(shape.pattern() + " named capturing groups").isEqualTo(jdkPattern.namedGroups());
+            for (String input : Stream.concat(shape.inputs().stream(), sharedInputs.stream()).toList()) {
+                String description = "/" + shape.pattern() + "/ flags=" + shape.options() + " input=\"" + input + "\"";
+                Slice source = utf8Slice(input);
+                Matcher find = jdkPattern.matcher(input);
+                assertSameOperation(description + " find", input, javaRegexp.find(source), find.find(), find, javaRegexp.findResult(source));
+                Matcher lookingAt = jdkPattern.matcher(input);
+                assertSameOperation(description + " lookingAt", input, javaRegexp.lookingAt(source), lookingAt.lookingAt(), lookingAt, javaRegexp.lookingAtResult(source));
+                Matcher matches = jdkPattern.matcher(input);
+                assertSameOperation(description + " matches", input, javaRegexp.matches(source), matches.matches(), matches, javaRegexp.matchesResult(source));
+            }
         }
     }
 
-    @Test
-    public void testOperationsAndCapturesMatchJava25()
+    private static void assertSameOperation(String description, String input, boolean actualMatched, boolean expectedMatched, Matcher expected, MatchResult actual)
     {
-        for (DifferentialCase testCase : CORPUS.cases()) {
-            Pattern jdkPattern = Pattern.compile(testCase.pattern().pattern(), testCase.pattern().options().jdkFlags());
-            JavaRegexp javaRegexp = JavaRegexp.compile(
-                    utf8Slice(testCase.pattern().pattern()),
-                    testCase.pattern().options().newJavaOptions());
-
-            for (Operation operation : Operation.values()) {
-                assertOperation(testCase, operation, jdkPattern, javaRegexp);
+        assertThat(actualMatched).as(description).isEqualTo(expectedMatched);
+        assertSameMatch(description, input, expectedMatched, expected, actual);
+        if (expectedMatched) {
+            for (String groupName : expected.namedGroups().keySet()) {
+                assertThat(actual.groupUtf8(groupName))
+                        .as(description + " named group " + groupName)
+                        .isEqualTo(expected.group(groupName));
             }
         }
     }
@@ -1083,289 +1096,12 @@ public class TestJavaRegexpDifferential
                         assertThat(exception.errorCode()).isEqualTo(errorCode));
     }
 
-    private static void assertOperation(
-            DifferentialCase testCase,
-            Operation operation,
-            Pattern jdkPattern,
-            JavaRegexp javaRegexp)
-    {
-        Matcher jdkMatcher = jdkPattern.matcher(testCase.input());
-        boolean expectedMatched = operation.execute(jdkMatcher);
-        Slice input = utf8Slice(testCase.input());
-        boolean actualMatched = operation.execute(javaRegexp, input);
-        MatchResult actualResult = operation.result(javaRegexp, input);
-        String description = testCase.description(operation);
-
-        assertThat(actualMatched)
-                .as(description + " boolean result")
-                .isEqualTo(expectedMatched);
-        assertThat(actualResult != null)
-                .as(description + " MatchResult presence")
-                .isEqualTo(expectedMatched);
-        if (!expectedMatched) {
-            return;
-        }
-
-        assertSameGroups(description, testCase.input(), jdkMatcher, actualResult);
-        for (String groupName : testCase.pattern().namedGroups().keySet()) {
-            assertThat(actualResult.groupUtf8(groupName))
-                    .as(description + " named group " + groupName)
-                    .isEqualTo(jdkMatcher.group(groupName));
-        }
-    }
-
-    private static Corpus generateCorpus()
-    {
-        Random random = new Random(CORPUS_SEED);
-        List<GeneratedPattern> patterns = new ArrayList<>(PATTERN_COUNT);
-        List<DifferentialCase> cases = new ArrayList<>(CASE_COUNT);
-        for (int patternIndex = 0; patternIndex < PATTERN_COUNT; patternIndex++) {
-            GeneratedPattern pattern = generatePattern(random, patternIndex);
-            patterns.add(pattern);
-
-            List<String> inputs = new ArrayList<>(INPUTS_PER_PATTERN);
-            inputs.addAll(pattern.requiredInputs());
-            while (inputs.size() < INPUTS_PER_PATTERN) {
-                inputs.add(FROZEN_INPUTS.get(random.nextInt(FROZEN_INPUTS.size())));
-            }
-            if (inputs.size() != INPUTS_PER_PATTERN) {
-                throw new IllegalStateException(pattern.description() + " generated too many required inputs");
-            }
-            for (int inputIndex = 0; inputIndex < inputs.size(); inputIndex++) {
-                cases.add(new DifferentialCase(patternIndex, inputIndex, pattern, inputs.get(inputIndex)));
-            }
-        }
-        return new Corpus(List.copyOf(patterns), List.copyOf(cases));
-    }
-
-    private static GeneratedPattern generatePattern(Random random, int patternIndex)
-    {
-        String firstAsciiWord = ASCII_WORDS[random.nextInt(ASCII_WORDS.length)];
-        String secondAsciiWord = ASCII_WORDS[random.nextInt(ASCII_WORDS.length)];
-        String unicodeWord = UNICODE_WORDS[random.nextInt(UNICODE_WORDS.length)];
-        return switch (patternIndex % 32) {
-            case 0 -> pattern(patternIndex, Pattern.quote(firstAsciiWord), OptionProfile.DEFAULT, List.of(firstAsciiWord), Map.of());
-            case 1 -> pattern(
-                    patternIndex,
-                    "(?:" + firstAsciiWord + "|" + secondAsciiWord + ")+",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, secondAsciiWord + firstAsciiWord),
-                    Map.of());
-            case 2 -> pattern(
-                    patternIndex,
-                    "(" + firstAsciiWord + ")(" + secondAsciiWord + ")?",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, firstAsciiWord + secondAsciiWord),
-                    Map.of());
-            case 3 -> pattern(
-                    patternIndex,
-                    "(?<word>" + firstAsciiWord + ")(?<suffix>" + secondAsciiWord + ")?",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, firstAsciiWord + secondAsciiWord),
-                    Map.of("word", 1, "suffix", 2));
-            case 4 -> pattern(patternIndex, "[a-z&&[^xyz]]+", OptionProfile.DEFAULT, List.of("abc", "xyz"), Map.of());
-            case 5 -> pattern(patternIndex, "[a-z&&[m-z]]+", OptionProfile.DEFAULT, List.of("mop", "alpha"), Map.of());
-            case 6 -> pattern(
-                    patternIndex,
-                    "\\A(?:" + firstAsciiWord + "|" + secondAsciiWord + ")+\\z",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, "x" + firstAsciiWord),
-                    Map.of());
-            case 7 -> pattern(
-                    patternIndex,
-                    "^" + firstAsciiWord + "$",
-                    OptionProfile.MULTILINE,
-                    List.of("x\n" + firstAsciiWord + "\ny", "x\r\n" + firstAsciiWord + "\r\ny"),
-                    Map.of());
-            case 8 -> pattern(
-                    patternIndex,
-                    "(?:" + firstAsciiWord + ")?",
-                    OptionProfile.DEFAULT,
-                    List.of("", firstAsciiWord),
-                    Map.of());
-            case 9 -> pattern(
-                    patternIndex,
-                    "(?U:\\b" + unicodeWord + "\\b)",
-                    OptionProfile.DEFAULT,
-                    List.of(unicodeWord, "x" + unicodeWord),
-                    Map.of());
-            case 10 -> pattern(
-                    patternIndex,
-                    "(?iu:" + firstAsciiWord + ")",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord.toUpperCase(Locale.ROOT), firstAsciiWord),
-                    Map.of());
-            case 11 -> pattern(
-                    patternIndex,
-                    "(?i:" + firstAsciiWord + ")(?-i:" + secondAsciiWord + ")",
-                    OptionProfile.DEFAULT,
-                    List.of(
-                            firstAsciiWord.toUpperCase(Locale.ROOT) + secondAsciiWord,
-                            firstAsciiWord.toUpperCase(Locale.ROOT) + secondAsciiWord.toUpperCase(Locale.ROOT)),
-                    Map.of());
-            case 12 -> pattern(patternIndex, "\\p{IsLatin}+", OptionProfile.DEFAULT, List.of("élan", "Журнал"), Map.of());
-            case 13 -> pattern(patternIndex, "(?U:\\w+)", OptionProfile.DEFAULT, List.of(unicodeWord, "123_456"), Map.of());
-            case 14 -> pattern(
-                    patternIndex,
-                    firstAsciiWord + " # generated comment\n " + secondAsciiWord,
-                    OptionProfile.COMMENTS,
-                    List.of(firstAsciiWord + secondAsciiWord),
-                    Map.of());
-            case 15 -> pattern(patternIndex, "^.$", OptionProfile.DOTALL, List.of("\n", "\u2028"), Map.of());
-            case 16 -> pattern(
-                    patternIndex,
-                    "^" + firstAsciiWord + "$",
-                    OptionProfile.UNIX_MULTILINE,
-                    List.of("x\n" + firstAsciiWord + "\ny", "x\r" + firstAsciiWord + "\ry"),
-                    Map.of());
-            case 17 -> pattern(
-                    patternIndex,
-                    "[" + firstAsciiWord + "]+",
-                    OptionProfile.LITERAL,
-                    List.of("[" + firstAsciiWord + "]+", firstAsciiWord),
-                    Map.of());
-            case 18 -> pattern(
-                    patternIndex,
-                    "(?:" + firstAsciiWord + "){1,3}?",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, firstAsciiWord.repeat(3)),
-                    Map.of());
-            case 19 -> pattern(patternIndex, "[a-c[m-p]]+", OptionProfile.DEFAULT, List.of("acmp", "xyz"), Map.of());
-            case 20 -> pattern(patternIndex, "[a-z&&[^m-p]]+", OptionProfile.DEFAULT, List.of("abcxyz", "mop"), Map.of());
-            case 21 -> pattern(patternIndex, "\\h+\\v+", OptionProfile.DEFAULT, List.of("\t\u2007\n\u2029", "abc"), Map.of());
-            case 22 -> pattern(
-                    patternIndex,
-                    "(?<money>💰)(?<accent>é)?",
-                    OptionProfile.DEFAULT,
-                    List.of("💰", "💰é"),
-                    Map.of("money", 1, "accent", 2));
-            case 23 -> pattern(
-                    patternIndex,
-                    "\\Q[" + firstAsciiWord + "]+\\E",
-                    OptionProfile.DEFAULT,
-                    List.of("[" + firstAsciiWord + "]+"),
-                    Map.of());
-            case 24 -> pattern(
-                    patternIndex,
-                    firstAsciiWord + "\\Z",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord + "\r\n", firstAsciiWord + "\ntrailing"),
-                    Map.of());
-            case 25 -> pattern(
-                    patternIndex,
-                    "(" + firstAsciiWord + "+?)(" + secondAsciiWord + ")?",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, firstAsciiWord + secondAsciiWord),
-                    Map.of());
-            case 26 -> pattern(
-                    patternIndex,
-                    firstAsciiWord,
-                    OptionProfile.CASE_INSENSITIVE,
-                    List.of(firstAsciiWord.toUpperCase(Locale.ROOT), firstAsciiWord),
-                    Map.of());
-            case 27 -> pattern(
-                    patternIndex,
-                    "é" + firstAsciiWord,
-                    OptionProfile.UNICODE_CASE_INSENSITIVE,
-                    List.of("É" + firstAsciiWord.toUpperCase(Locale.ROOT), "é" + firstAsciiWord),
-                    Map.of());
-            case 28 -> pattern(
-                    patternIndex,
-                    "\\w+",
-                    OptionProfile.UNICODE_CHARACTER_CLASSES,
-                    List.of(unicodeWord, "123_456"),
-                    Map.of());
-            case 29 -> pattern(
-                    patternIndex,
-                    "(?x:" + firstAsciiWord + " # scoped\n " + secondAsciiWord + ")",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord + secondAsciiWord),
-                    Map.of());
-            case 30 -> pattern(
-                    patternIndex,
-                    "[\\Q" + firstAsciiWord + "\\E]+",
-                    OptionProfile.DEFAULT,
-                    List.of(firstAsciiWord, "123"),
-                    Map.of());
-            case 31 -> pattern(patternIndex, "a\\B\u0301", OptionProfile.DEFAULT, List.of("a\u0301", "a"), Map.of());
-            default -> throw new AssertionError();
-        };
-    }
-
-    private static GeneratedPattern pattern(
-            int patternIndex,
-            String pattern,
-            OptionProfile options,
-            List<String> requiredInputs,
-            Map<String, Integer> namedGroups)
-    {
-        return new GeneratedPattern(patternIndex, pattern, options, List.copyOf(requiredInputs), Map.copyOf(namedGroups));
-    }
-
-    private static String corpusSha256(Corpus corpus)
-            throws NoSuchAlgorithmException
-    {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        digest.update((CORPUS_IDENTITY + "\tseed=" + CORPUS_SEED + "\n").getBytes(StandardCharsets.UTF_8));
-        Base64.Encoder encoder = Base64.getEncoder();
-        for (DifferentialCase testCase : corpus.cases()) {
-            GeneratedPattern pattern = testCase.pattern();
-            String namedGroups = pattern.namedGroups().entrySet().stream()
-                    .sorted(Map.Entry.comparingByKey())
-                    .map(entry -> entry.getKey() + "=" + entry.getValue())
-                    .reduce((left, right) -> left + "," + right)
-                    .orElse("-");
-            String row = testCase.patternIndex() + "\t" +
-                    testCase.inputIndex() + "\t" +
-                    encoder.encodeToString(pattern.pattern().getBytes(StandardCharsets.UTF_8)) + "\t" +
-                    pattern.options() + "\t" +
-                    namedGroups + "\t" +
-                    encoder.encodeToString(testCase.input().getBytes(StandardCharsets.UTF_8)) + "\n";
-            digest.update(row.getBytes(StandardCharsets.US_ASCII));
-        }
-        return HexFormat.of().formatHex(digest.digest());
-    }
-
     private static int utf8Offset(String input, int utf16Offset)
     {
         if (utf16Offset < 0) {
             return -1;
         }
         return input.substring(0, utf16Offset).getBytes(StandardCharsets.UTF_8).length;
-    }
-
-    private enum Operation
-    {
-        FIND,
-        LOOKING_AT,
-        MATCHES;
-
-        public boolean execute(Matcher matcher)
-        {
-            return switch (this) {
-                case FIND -> matcher.find();
-                case LOOKING_AT -> matcher.lookingAt();
-                case MATCHES -> matcher.matches();
-            };
-        }
-
-        public boolean execute(JavaRegexp regexp, Slice input)
-        {
-            return switch (this) {
-                case FIND -> regexp.find(input);
-                case LOOKING_AT -> regexp.lookingAt(input);
-                case MATCHES -> regexp.matches(input);
-            };
-        }
-
-        public MatchResult result(JavaRegexp regexp, Slice input)
-        {
-            return switch (this) {
-                case FIND -> regexp.findResult(input);
-                case LOOKING_AT -> regexp.lookingAtResult(input);
-                case MATCHES -> regexp.matchesResult(input);
-            };
-        }
     }
 
     private enum OptionProfile
@@ -1409,56 +1145,13 @@ public class TestJavaRegexpDifferential
         }
     }
 
-    private record Corpus(List<GeneratedPattern> patterns, List<DifferentialCase> cases)
-    {
-        private Corpus
-        {
-            patterns = List.copyOf(requireNonNull(patterns, "patterns is null"));
-            cases = List.copyOf(requireNonNull(cases, "cases is null"));
-        }
-    }
-
     private record QuotedClassCase(String pattern, OptionProfile options, List<String> inputs) {}
 
-    private record GeneratedPattern(
-            int patternIndex,
-            String pattern,
-            OptionProfile options,
-            List<String> requiredInputs,
-            Map<String, Integer> namedGroups)
+    private record ShapeCase(String pattern, OptionProfile options, List<String> inputs)
     {
-        private GeneratedPattern
+        ShapeCase(String pattern, OptionProfile options, String... inputs)
         {
-            requireNonNull(pattern, "pattern is null");
-            requireNonNull(options, "options is null");
-            requiredInputs = List.copyOf(requireNonNull(requiredInputs, "requiredInputs is null"));
-            namedGroups = Map.copyOf(requireNonNull(namedGroups, "namedGroups is null"));
-        }
-
-        public String description()
-        {
-            return "pattern " + patternIndex + " /" + pattern + "/ flags=" + options;
-        }
-    }
-
-    private record DifferentialCase(
-            int patternIndex,
-            int inputIndex,
-            GeneratedPattern pattern,
-            String input)
-    {
-        private DifferentialCase
-        {
-            requireNonNull(pattern, "pattern is null");
-            requireNonNull(input, "input is null");
-            if (patternIndex != pattern.patternIndex()) {
-                throw new IllegalArgumentException("pattern index does not match pattern");
-            }
-        }
-
-        public String description(Operation operation)
-        {
-            return pattern.description() + ", input " + inputIndex + " \"" + input + "\", operation=" + operation;
+            this(pattern, options, List.of(inputs));
         }
     }
 }

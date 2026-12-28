@@ -39,21 +39,20 @@ import java.util.Random;
 import static java.util.Objects.requireNonNull;
 
 /// Generates random [TestingPatternTree] patterns from a dialect's [Vocabulary]. Each pattern
-/// draws its literals from a small palette of the vocabulary's characters, as
-/// TestTrinoRegexpDifferential's generator does, so inputs built from the same characters often
-/// match. The generator applies
-/// the dialect's repetition rule as it chooses quantifiers; the dialect's writer still decides
-/// whether the whole tree is in its language.
+/// draws its literals from a small palette of the vocabulary's characters, so inputs built from
+/// the same characters often match. The generator applies the dialect's repetition rule as it
+/// chooses quantifiers; the dialect's writer still decides whether the whole tree is in its
+/// language.
 final class TestingPatternGenerator
 {
     // Characters whose properties are unchanged since Unicode 6.1, the version of pinned Joni's
     // property tables, and whose simple case folds are unchanged since Unicode 4.1, the version of
-    // its fold tables, so every language's fuzzer and TestTrinoRegexpDifferential can draw on them;
-    // each fuzzer adds the characters its own Unicode versions agree on. Capital sharp s, U+1DF95,
-    // and the glottal stops, whose folds changed, are left out: REGULATOR_DECISIONS.md, Pinned
-    // Unicode Properties, Pinned Unicode Case Folding, and Trino Text-Dependent Assertions And
-    // Full Case Folding. Arabic-Indic digits, which pinned Joni's tables put in the Common script,
-    // are left out for the same reason; Devanagari three stands for non-ASCII digits.
+    // its fold tables, so every language's fuzzer can draw on them; each fuzzer adds the characters
+    // its own Unicode versions agree on. Capital sharp s, U+1DF95, and the glottal stops, whose
+    // folds changed, are left out: REGULATOR_DECISIONS.md, Pinned Unicode Properties, Pinned
+    // Unicode Case Folding, and Trino Text-Dependent Assertions And Full Case Folding. Arabic-Indic
+    // digits, which pinned Joni's tables put in the Common script, are left out for the same
+    // reason; Devanagari three stands for non-ASCII digits.
     static final List<String> TEXT_CHARACTERS = List.of(
             "a",
             "b",
