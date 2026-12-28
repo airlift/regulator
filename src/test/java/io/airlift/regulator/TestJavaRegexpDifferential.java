@@ -852,6 +852,23 @@ public class TestJavaRegexpDifferential
     }
 
     @Test
+    public void testRepetitionRangesMatchJava25()
+    {
+        // An inverted range, or a count past the int range, is an illegal range whatever its size.
+        for (String pattern : List.of("a{2,1}", "a{1002,1001}", "a{2000,1500}", "a{2147483648}", "a{1,2147483648}")) {
+            assertRejectsJava25(pattern, OptionProfile.DEFAULT, RegexpParseErrorCode.REPEAT_ARGUMENT);
+        }
+        // The JDK accepts in-order counts above Regulator's limit of 1,000.
+        for (String pattern : List.of("a{1001,1002}", "a{9999,20000}", "a{2147483647}")) {
+            assertThatCode(() -> Pattern.compile(pattern)).as(pattern).doesNotThrowAnyException();
+            assertThatThrownBy(() -> JavaRegexp.compile(utf8Slice(pattern)))
+                    .as(pattern)
+                    .isInstanceOfSatisfying(RegexpParseException.class, exception ->
+                            assertThat(exception.errorCode()).isEqualTo(RegexpParseErrorCode.REPEAT_SIZE));
+        }
+    }
+
+    @Test
     public void testInlineFlagsMatchJava25()
     {
         // Canonical equivalence is off unless a flag group turns it on, so clearing it changes nothing.

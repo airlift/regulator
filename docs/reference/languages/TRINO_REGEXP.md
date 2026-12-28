@@ -168,7 +168,10 @@ allocate a matcher. Reusing a `TrinoRegexpMatcher` avoids creating one per call.
   quantifier (`a*?+` is `(?:a*?)+`).
 - **Repetition cap.** Minimum and maximum counts are limited to 1,000, and
   nested or stacked counts multiply toward that limit, so `a{50}{50}` and
-  `(?:a{50}){50}` throw `REPEAT_SIZE`.
+  `(?:a{50}){50}` throw `REPEAT_SIZE`. As in Joni, an inverted range such as
+  `a{2000,1500}` is `REPEAT_ARGUMENT`; a count above Joni's own limit of
+  100,000 is `REPEAT_SIZE` whatever the order, even in a brace that is
+  otherwise literal text, such as `a{100001`.
 - **Comment groups.** `(?#...)` ends at the first unescaped `)` and is ignored
   anywhere outside a character class or quote, so `a(?#note)*` is `a*`.
 

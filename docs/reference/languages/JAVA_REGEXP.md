@@ -139,7 +139,10 @@ characters below U+0100 — such as `k`, `s`, and `ß` — count as other member
   greedy or lazy, also restarts nested counts from the start of the body:
   `(?:a*?|ab)*?b` matches `aab` in `aabb`.
 - **Repetition cap.** Minimum and maximum counts are limited to 1,000, and
-  nested counts whose product exceeds 1,000 fail with `REPEAT_SIZE`.
+  nested counts whose product exceeds 1,000 fail with `REPEAT_SIZE`. As in the
+  JDK, an inverted range such as `a{2000,1500}` is an illegal range
+  (`REPEAT_ARGUMENT`) even when its counts exceed 1,000, and so is a count past
+  the `int` range.
 
 ## Unicode
 

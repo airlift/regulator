@@ -2108,12 +2108,16 @@ final class JavaRegexpParser
         }
 
         // Reads the digits of a repetition count and the whitespace and comments after each one.
-        // A count above MAX_REPEAT reads as MAX_REPEAT + 1.
+        // As in the JDK, a count past the int range is an illegal repetition range.
         private int parseRepetitionCount()
         {
             int value = 0;
             while (!atEnd() && isAsciiDigit(peekByte())) {
-                value = Math.min(value * 10 + (consumeByte() - '0'), MAX_REPEAT + 1);
+                int digit = consumeByte() - '0';
+                if (value > (Integer.MAX_VALUE - digit) / 10) {
+                    throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
+                }
+                value = value * 10 + digit;
                 skipIgnoredPatternCharacters();
             }
             return value;
