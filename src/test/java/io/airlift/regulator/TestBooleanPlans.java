@@ -24,6 +24,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.LongFunction;
 
+import static io.airlift.regulator.CompiledPattern.Anchor.ANCHOR_BOTH;
+import static io.airlift.regulator.CompiledPattern.Anchor.ANCHOR_START;
+import static io.airlift.regulator.CompiledPattern.Anchor.UNANCHORED;
 import static io.airlift.regulator.CompiledPattern.BooleanPlanKind.CONTAINS;
 import static io.airlift.regulator.CompiledPattern.BooleanPlanKind.ENDS_WITH;
 import static io.airlift.regulator.CompiledPattern.BooleanPlanKind.EQUALS;
@@ -47,7 +50,9 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static java.util.stream.Collectors.toSet;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestRe2BooleanPlans
+/// Boolean plans and pattern shapes: which plan and shape each pattern takes, and that every
+/// boolean answer agrees with the general engine.
+public class TestBooleanPlans
 {
     @Test
     public void testInstanceLayout()
@@ -246,6 +251,171 @@ public class TestRe2BooleanPlans
         assertThat(contains.findResult(utf8("xxfooyy")).groupUtf8(2)).isEqualTo("foo");
     }
 
+    @Test
+    public void testExactLiteralEligibility()
+    {
+        assertThat(exactLiteral("(💰)")).isEqualTo(utf8("💰"));
+        assertThat(exactLiteral("(ab)(💰)")).isEqualTo(utf8("ab💰"));
+        assertThat(exactLiteral("")).isEqualTo(Slices.EMPTY_SLICE);
+
+        assertThat(exactLiteral("(?i)abc")).isNull();
+        assertThat(exactLiteral("abc?")).isNull();
+        assertThat(exactLiteral("^abc")).isNull();
+        assertThat(exactLiteral("abc$")).isNull();
+        assertThat(exactLiteral("a|b")).isNull();
+    }
+
+    @Test
+    public void testExactLiteralPartialMatch()
+    {
+        Re2 pattern = compile("(ab)(💰)");
+        assertThat(shape(pattern)).isEqualTo(EXACT_LITERAL);
+        assertThat(pattern.find(utf8("xxab💰yy"))).isTrue();
+        assertThat(pattern.find(utf8("xxabyy"))).isFalse();
+        assertThat(compile("abc").find(utf8("xxaxcyy"))).isFalse();
+
+        Slice backing = utf8("ignored-ab💰-ignored");
+        Slice region = backing.slice(8, 6);
+        assertThat(pattern.find(region)).isTrue();
+
+        int[] groups = new int[6];
+        assertThat(pattern.matchInto(region, CompiledPattern.Anchor.UNANCHORED, groups)).isTrue();
+        assertThat(groups).containsExactly(0, 6, 0, 2, 2, 6);
+    }
+
+    @Test
+    public void testLatin1ExactLiteralPartialMatch()
+    {
+        Slice expression = Slices.wrappedBuffer(new byte[] {'(', (byte) 0xE9, ')'});
+        Re2 pattern = Re2.compile(expression, Re2.Options.latin1());
+        assertThat(RegexpParser.parse(expression, Re2.Options.latin1().parseFlags()).regexp().exactLiteral()).isEqualTo(Slices.wrappedBuffer(new byte[] {(byte) 0xE9}));
+        assertThat(pattern.find(Slices.wrappedBuffer(new byte[] {0, (byte) 0xE9, 1}))).isTrue();
+        assertThat(pattern.find(Slices.wrappedBuffer(new byte[] {0, (byte) 0xE8, 1}))).isFalse();
+    }
+
+    @Test
+    public void testEmptyAtStartPartialMatch()
+    {
+        Re2 pattern = compile("x*");
+        assertThat(pattern.canReturnEmptyAtStartForBooleanMatch(utf8("aaa"), 0)).isTrue();
+        assertThat(pattern.find(utf8("aaa"))).isTrue();
+
+        assertThat(pattern.canReturnEmptyAtStartForBooleanMatch(utf8("xxx"), 0)).isFalse();
+        assertThat(pattern.find(utf8("xxx"))).isTrue();
+
+        Re2 captured = compile("(x*)");
+        assertThat(captured.canReturnEmptyAtStartForBooleanMatch(utf8("aaa"), 0)).isTrue();
+        assertThat(captured.find(utf8("aaa"))).isTrue();
+
+        assertThat(compile("x*$").canReturnEmptyAtStartForBooleanMatch(utf8("aaa"), 0)).isFalse();
+        assertThat(compile("\\b|x").canReturnEmptyAtStartForBooleanMatch(utf8("aaa"), 0)).isFalse();
+    }
+
+    @Test
+    public void testBooleanResultsAgreeWithGeneralEngine()
+    {
+        assertParity("foo", utf8("xxfooyy"));
+        assertParity("(foo)", utf8("xxfooyy"));
+        assertParity("^foo", utf8("foobar"));
+        assertParity("foo$", utf8("xxfoo"));
+        assertParity("^foo$", utf8("foo"));
+        assertParity("(?s:.*foo.*)", utf8("xx\nfoo\nyy"));
+        assertParity(".*foo.*", utf8("xx\nfoo\nyy"));
+        assertParity(".*foo.*", utf8("xx\nbar\nyy"));
+        assertParity("foo.*", utf8("foo\nbar"));
+        assertParity("^foo(?s:.*)$", utf8("foo\n💰"));
+        assertParity("(?s:.*)foo$", utf8("💰\nfoo"));
+        assertParity("^foo\\C*$", Slices.wrappedBuffer(new byte[] {'f', 'o', 'o', (byte) 0xFF}));
+
+        byte[] malformedSuffix = {'f', 'o', 'o', (byte) 0xFF};
+        assertParity("^foo(?s:.*)$", Slices.wrappedBuffer(malformedSuffix));
+        assertThat(Re2.compile(utf8("^foo(?s:.*)$")).matches(Slices.wrappedBuffer(malformedSuffix))).isFalse();
+
+        byte[] malformedPrefix = {(byte) 0xFF, 'f', 'o', 'o'};
+        assertParity("(?s:.*)foo$", Slices.wrappedBuffer(malformedPrefix));
+        assertThat(Re2.compile(utf8("(?s:.*)foo$")).matches(Slices.wrappedBuffer(malformedPrefix))).isFalse();
+
+        byte[] malformedAroundLiteral = {(byte) 0xFF, 'f', 'o', 'o', (byte) 0xFF};
+        assertParity("(?s:.*foo.*)", Slices.wrappedBuffer(malformedAroundLiteral));
+        assertThat(Re2.compile(utf8("(?s:.*foo.*)")).find(Slices.wrappedBuffer(malformedAroundLiteral))).isTrue();
+    }
+
+    @Test
+    public void testNonZeroSliceOffset()
+    {
+        Slice backing = utf8("ignored-foo\n💰-ignored");
+        Slice input = backing.slice(8, 8);
+        assertParity("^foo(?s:.*)$", input);
+        assertThat(Re2.compile(utf8("^foo(?s:.*)$")).matches(input)).isTrue();
+    }
+
+    @Test
+    public void testNormalizedSpellingsAndOptionsAgreeWithGeneralEngine()
+    {
+        List<PatternCase> patterns = List.of(
+                new PatternCase(utf8("foo{1}"), Re2.Options.defaults()),
+                new PatternCase(utf8("(?:foo){1,1}"), Re2.Options.defaults()),
+                new PatternCase(utf8("(foo)"), Re2.Options.defaults()),
+                new PatternCase(utf8("(?s:.*?foo.*?)"), Re2.Options.defaults()),
+                new PatternCase(utf8(".*?foo.*?"), Re2.Options.defaults()),
+                new PatternCase(utf8("^foo(?s:.*?)$"), Re2.Options.defaults()),
+                new PatternCase(utf8("(?s:.*?)foo$"), Re2.Options.defaults()),
+                new PatternCase(utf8("foo.*"), Re2.Options.defaults().setLiteral(true)),
+                new PatternCase(utf8("^foo.*$"), Re2.Options.defaults().setDotMatchesNewline(true)),
+                new PatternCase(utf8("^foo.*$"), Re2.Options.defaults().setNeverNewline(true)),
+                new PatternCase(utf8("(?m:^foo$)"), Re2.Options.defaults().setOneLine(false)),
+                new PatternCase(utf8("foo"), Re2.Options.defaults().setLongestMatch(true)),
+                new PatternCase(utf8("foo"), Re2.Options.posix()),
+                new PatternCase(utf8("foo"), Re2.Options.latin1()),
+                new PatternCase(Slices.wrappedBuffer(new byte[] {(byte) 0xE9}), Re2.Options.latin1()));
+
+        Slice offsetInput = utf8("ignored-xxfoo\n💰-ignored").slice(8, 12);
+        List<Slice> inputs = List.of(
+                Slices.EMPTY_SLICE,
+                utf8("foo"),
+                utf8("xxfooyy"),
+                utf8("foo\n💰"),
+                utf8("💰\nfoo"),
+                Slices.wrappedBuffer(new byte[] {(byte) 0xFF, 'f', 'o', 'o', (byte) 0xFF}),
+                Slices.wrappedBuffer(new byte[] {(byte) 0xE9}),
+                offsetInput);
+
+        for (PatternCase pattern : patterns) {
+            Re2 re2 = Re2.compile(pattern.pattern(), pattern.options());
+            for (Slice input : inputs) {
+                assertParity(re2, input);
+            }
+        }
+    }
+
+    @Test
+    public void testOptionalDotGapsExhaustivelyAgreeWithGeneralEngine()
+    {
+        List<Re2> patterns = List.of(
+                Re2.compile(utf8(".*foo.*")),
+                Re2.compile(utf8(".*?foo.*?")),
+                Re2.compile(utf8(".*foo")),
+                Re2.compile(utf8("foo.*")));
+        byte[] alphabet = {'f', 'o', 'x', '\n', (byte) 0xFF};
+
+        int combinationCount = 1;
+        for (int length = 0; length <= 5; length++) {
+            for (int combination = 0; combination < combinationCount; combination++) {
+                byte[] bytes = new byte[length];
+                int value = combination;
+                for (int position = 0; position < length; position++) {
+                    bytes[position] = alphabet[value % alphabet.length];
+                    value /= alphabet.length;
+                }
+                Slice input = Slices.wrappedBuffer(bytes);
+                for (Re2 pattern : patterns) {
+                    assertParity(pattern, input);
+                }
+            }
+            combinationCount *= alphabet.length;
+        }
+    }
+
     /// Asserts that `pattern` has `expected` shape and that its class declares the overrides of
     /// that shape, which a lost override would otherwise leave to the shared engine routes.
     private static void assertShape(CompiledPattern pattern, Shape expected, String description)
@@ -309,4 +479,30 @@ public class TestRe2BooleanPlans
     {
         return Slices.utf8Slice(value);
     }
+
+    private static Re2 compile(String pattern)
+    {
+        return Re2.compile(utf8(pattern));
+    }
+
+    // A compiled pattern keeps no parse tree, so eligibility is read from the parse.
+    private static Slice exactLiteral(String pattern)
+    {
+        return RegexpParser.parse(utf8(pattern), Re2.Options.defaults().parseFlags()).regexp().exactLiteral();
+    }
+
+    private static void assertParity(String pattern, Slice input)
+    {
+        assertParity(Re2.compile(utf8(pattern)), input);
+    }
+
+    private static void assertParity(Re2 re2, Slice input)
+    {
+        String pattern = re2.pattern().toStringUtf8();
+        assertThat(re2.find(input)).as("find: %s", pattern).isEqualTo(re2.matchInto(input, UNANCHORED, null));
+        assertThat(re2.lookingAt(input)).as("lookingAt: %s", pattern).isEqualTo(re2.matchInto(input, ANCHOR_START, null));
+        assertThat(re2.matches(input)).as("matches: %s", pattern).isEqualTo(re2.matchInto(input, ANCHOR_BOTH, null));
+    }
+
+    private record PatternCase(Slice pattern, Re2.Options options) {}
 }

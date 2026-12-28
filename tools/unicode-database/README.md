@@ -148,7 +148,7 @@ The Unicode test suites verify the database and every language layer:
    listed changes in later Unicode versions. Case comparisons exclude mappings
    to newer characters. The tests check aliases separately and require a new script
    or block unknown to the JDK to contain no character the JDK assigns.
-3. `TestRe2UnicodeClasses` checks default RE2 names against upstream rules.
+3. `TestRe2Semantics` checks default RE2 names against upstream rules.
    `TestRustRegexpGolden` checks Rust property lookup and errors against
    pinned crate fixtures. `TestRe2Options` checks extended RE2 properties
    against those fixtures and `RustRegexp`. Explicit expectations cover

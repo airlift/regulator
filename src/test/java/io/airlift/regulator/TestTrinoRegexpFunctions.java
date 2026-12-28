@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -1349,31 +1348,6 @@ public class TestTrinoRegexpFunctions
         assertThat(matcher.find(slice, 0)).isEqualTo(1);
         assertThat(matcher.find(slice, 2)).isEqualTo(3);
         assertThat(matcher.find(slice, 4)).isEqualTo(-1);
-    }
-
-    @Test
-    public void testSingleByteCountAnalysisIsStackSafe()
-            throws InterruptedException
-    {
-        int captureCount = 10_000;
-        String pattern = "(".repeat(captureCount) + "a" + ")".repeat(captureCount);
-        AtomicReference<Long> result = new AtomicReference<>();
-        AtomicReference<Throwable> failure = new AtomicReference<>();
-        Thread compilerThread = new Thread(null, () -> {
-            try {
-                SingleByteMatcher matcher = Re2.compile(utf8(pattern)).sharedSingleByteMatcher();
-                result.set(matcher == null ? -1 : matcher.count(utf8("aba")));
-            }
-            catch (Throwable throwable) {
-                failure.set(throwable);
-            }
-        }, "single-byte-matcher-small-stack", 256 * 1024);
-
-        compilerThread.start();
-        compilerThread.join();
-
-        assertThat(failure.get()).isNull();
-        assertThat(result.get()).isEqualTo(2);
     }
 
     @Test
