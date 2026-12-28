@@ -61,22 +61,6 @@ public class TestLiteralAlternationSpanMatcher
     private static final long MAXIMUM_LEAST_VALUE = 1L << 40;
 
     @Test
-    public void testPinnedNativeBoundaries()
-    {
-        LiteralAlternationSpanMatcher scanner = scanner("ERROR|WARN|FATAL");
-        Slice input = utf8Slice("info WARN then ERROR and FATAL");
-
-        assertSpan(scanner, input, 0, 5, 9);
-        assertSpan(scanner, input, 9, 15, 20);
-        assertSpan(scanner, input, 20, 25, 30);
-        assertThat(scanner.findSpan(input, 30)).isEqualTo(Dfa.SEARCH_NO_MATCH);
-
-        LiteralAlternationSpanMatcher unicode = scanner("βeta|γamma|alpha");
-        assertSpan(unicode, utf8Slice("xxγamma then βeta"), 0, 2, 8);
-        assertSpan(unicode, utf8Slice("xxγamma then βeta"), 8, 14, 19);
-    }
-
-    @Test
     public void testGeneralEngineAgreement()
     {
         List<String> patterns = List.of(
@@ -96,6 +80,8 @@ public class TestLiteralAlternationSpanMatcher
                 utf8Slice("xxβeta終端alpha"),
                 utf8Slice("xab xa b xxab ÿþ"),
                 utf8Slice("abcab xabc"),
+                utf8Slice("info WARN then ERROR and FATAL"),
+                utf8Slice("xxγamma then βeta"),
                 wrappedBuffer(new byte[] {(byte) 0xFF, 'E', 'R', 'R', 'O', 'R'}),
                 wrappedBuffer("\u00FFFATAL\u00CEWARN\u00CE\u00CE\u00B2eta\u00E7\u00B5ERROR\u00FF\u00FE".getBytes(ISO_8859_1)));
 
@@ -247,6 +233,38 @@ public class TestLiteralAlternationSpanMatcher
         assertThat(optionalScanner("foo|" + flagRun)).isNull();
         assertThat(optionalLiteralSet(dictionary + "|" + flagRun)).isNull();
         assertThat(optionalLiteralSet(dictionary + "|" + nestedChoices)).isNull();
+
+        // Of the everyday workloads, only logLevel is a literal alternation, as are the rebar
+        // names in every script; folding case leaves them to the general engine.
+        Set<String> eligibleWorkloads = TestingEverydayTrinoRegexpBenchmarkInputs.workloadIds().stream()
+                .filter(workload -> optionalScanner(
+                        TestingEverydayTrinoRegexpBenchmarkInputs.create(workload).pattern().toStringUtf8()) != null)
+                .collect(Collectors.toSet());
+        assertThat(eligibleWorkloads).containsExactly("logLevel");
+        String english = "Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty";
+        String russian = "Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти";
+        String chinese = "夏洛克·福尔摩斯|约翰华生|阿德勒|雷斯垂德|莫里亚蒂教授";
+        assertThat(optionalScanner(english)).isNotNull();
+        assertThat(optionalScanner(russian)).isNotNull();
+        assertThat(optionalScanner(chinese)).isNotNull();
+        assertThat(optionalScanner("(?i:" + english + ")")).isNull();
+        assertThat(optionalScanner("(?i:" + russian + ")")).isNull();
+    }
+
+    @Test
+    public void testStartLiteralFilterNeedsLongText()
+    {
+        // Long text skips to the start literal filter's candidates where the Vector API is
+        // available; shorter inputs keep the root-table loop.
+        for (String pattern : List.of(
+                "Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty",
+                "Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти",
+                "夏洛克·福尔摩斯|约翰华生|阿德勒|雷斯垂德|莫里亚蒂教授",
+                "Tom|Sawyer|Huckleberry|Finn")) {
+            LiteralAlternationSpanMatcher scanner = scanner(pattern);
+            assertThat(scanner.usesStartLiteralFilter(63)).as(pattern).isFalse();
+            assertThat(scanner.usesStartLiteralFilter(64)).as(pattern).isEqualTo(VectorSupport.isAvailable());
+        }
     }
 
     @Test
@@ -1051,38 +1069,6 @@ public class TestLiteralAlternationSpanMatcher
             for (int task = 0; task < results.size(); task++) {
                 assertThat(results.get(task).get()).isEqualTo(task % 2 == 0);
             }
-        }
-    }
-
-    @Test
-    public void testEverydayWorkloadInventory()
-    {
-        Set<String> eligibleWorkloads = TestingEverydayTrinoRegexpBenchmarkInputs.workloadIds().stream()
-                .filter(workload -> optionalScanner(
-                        TestingEverydayTrinoRegexpBenchmarkInputs.create(workload).pattern().toStringUtf8()) != null)
-                .collect(Collectors.toSet());
-        assertThat(eligibleWorkloads).containsExactly("logLevel");
-    }
-
-    @Test
-    public void testRepresentativeRebarInventory()
-    {
-        String english = "Sherlock Holmes|John Watson|Irene Adler|Inspector Lestrade|Professor Moriarty";
-        String russian = "Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти";
-        String chinese = "夏洛克·福尔摩斯|约翰华生|阿德勒|雷斯垂德|莫里亚蒂教授";
-
-        assertThat(optionalScanner(english)).isNotNull();
-        assertThat(optionalScanner(russian)).isNotNull();
-        assertThat(optionalScanner(chinese)).isNotNull();
-        assertThat(optionalScanner("(?i:" + english + ")")).isNull();
-        assertThat(optionalScanner("(?i:" + russian + ")")).isNull();
-
-        // Long text skips to the start literal filter's candidates where the Vector API is
-        // available; shorter inputs keep the root-table loop.
-        for (String pattern : List.of(english, russian, chinese, "Tom|Sawyer|Huckleberry|Finn")) {
-            LiteralAlternationSpanMatcher scanner = scanner(pattern);
-            assertThat(scanner.usesStartLiteralFilter(63)).as(pattern).isFalse();
-            assertThat(scanner.usesStartLiteralFilter(64)).as(pattern).isEqualTo(VectorSupport.isAvailable());
         }
     }
 

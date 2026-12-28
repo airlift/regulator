@@ -48,6 +48,7 @@ import static io.airlift.regulator.TrinoLikePattern.Plan.LITERAL_GAPS;
 import static io.airlift.regulator.TrinoLikePattern.Plan.ORDERED_LITERALS;
 import static io.airlift.regulator.TrinoLikePattern.Plan.STARTS_WITH;
 import static io.airlift.regulator.TrinoLikePattern.Plan.TRINO_WILDCARD;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -162,6 +163,71 @@ public class TestTrinoLikeKernel
         assertThat(splitSearches).isPositive();
         assertThat(invoked.stream().filter(method -> !method.startsWith("java.") && !method.startsWith("jdk.") && !method.startsWith("io.airlift.slice.")))
                 .containsExactlyInAnyOrderElementsOf(GENERATED_CODE_CALLS);
+    }
+
+    @Test
+    public void testShortLiteralSelection()
+    {
+        for (int length = 0; length <= 33; length++) {
+            for (String pattern : new String[] {"a".repeat(length), "a".repeat(length) + "%", "%" + "a".repeat(length)}) {
+                assertThat(TrinoLikePattern.compile(utf8Slice(pattern)).usesShortLiteralForDiagnostics())
+                        .as("pattern %s", pattern)
+                        .isEqualTo(length > 0 && length <= 16);
+            }
+        }
+        assertThat(TrinoLikePattern.compile(utf8Slice("%needle%")).usesShortLiteralForDiagnostics()).isFalse();
+        assertThat(TrinoLikePattern.compile(utf8Slice("π😀")).usesShortLiteralForDiagnostics()).isTrue();
+        assertThat(TrinoLikePattern.compile(utf8Slice("a!_b%"), TrinoLikePattern.Options.defaults().setEscape('!')).usesShortLiteralForDiagnostics()).isTrue();
+    }
+
+    @Test
+    public void testLiteralLikeBoundaries()
+    {
+        // Trino LIKE's literal prefix/suffix checks compare bytes, including malformed input.
+        for (int length = 1; length <= 33; length++) {
+            for (String value : new String[] {"a".repeat(length), "π" + "a".repeat(length), "😀" + "a".repeat(length)}) {
+                for (int shape = 0; shape < 3; shape++) {
+                    String pattern = (shape == 2 ? "%" : "") + value + (shape == 1 ? "%" : "");
+                    TrinoLikePattern compiled = TrinoLikePattern.compile(offsetSlice(pattern));
+                    Slice literal = utf8Slice(value);
+                    assertThat(compiled.matches(literal.slice(0, literal.length() - 1))).isFalse();
+                    for (int padding : new int[] {0, 1, 7, 16}) {
+                        Slice input = offsetSlice((shape == 2 ? "z".repeat(padding) : "") + value + (shape == 1 ? "z".repeat(padding) : ""));
+                        assertThat(compiled.matches(input)).isTrue();
+                        int start = shape == 2 ? padding : 0;
+                        for (int mismatch = 0; mismatch < literal.length(); mismatch++) {
+                            byte original = input.getByte(start + mismatch);
+                            input.setByte(start + mismatch, original ^ 0xFF);
+                            assertThat(compiled.matches(input)).as("%s byte %s", pattern, mismatch).isFalse();
+                            input.setByte(start + mismatch, original);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testLiteralComparisons()
+    {
+        assertComparisons("1234567", "1234567", true);
+        assertComparisons("1234567", "1234568", false);
+        assertComparisons("12345678", "12345678", true);
+        assertComparisons("12345678", "12345679", false);
+        assertComparisons("π-value", "π-value", true);
+        assertComparisons("π-value", "ρ-value", false);
+    }
+
+    @Test
+    public void testContainsAndFind()
+    {
+        Slice input = offsetSlice("head-π-tail");
+        Slice literal = utf8Slice("π");
+
+        assertThat(LiteralMatchKernel.contains(input, literal)).isTrue();
+        assertThat(LiteralMatchKernel.find(input, literal, 0)).isEqualTo(5);
+        assertThat(LiteralMatchKernel.find(input, literal, 6)).isNegative();
+        assertThat(LiteralMatchKernel.contains(input, utf8Slice("ρ"))).isFalse();
     }
 
     /// A generated pattern rejects a `null` input as the interpreter does.
@@ -511,6 +577,25 @@ public class TestTrinoLikeKernel
             return MALFORMED_SEQUENCES.get(random.nextInt(MALFORMED_SEQUENCES.size()));
         }
         return SYMBOLS.get(random.nextInt(SYMBOLS.size())).getBytes(UTF_8);
+    }
+
+    private static void assertComparisons(String value, String candidate, boolean expected)
+    {
+        Slice input = offsetSlice("head-" + value + "-tail");
+        Slice literal = utf8Slice(candidate);
+        int valueLength = utf8Slice(value).length();
+
+        assertThat(LiteralMatchKernel.equals(offsetSlice(value), literal)).isEqualTo(expected);
+        assertThat(LiteralMatchKernel.startsWith(input, utf8Slice("head-" + candidate))).isEqualTo(expected);
+        assertThat(LiteralMatchKernel.endsWith(input, utf8Slice(candidate + "-tail"))).isEqualTo(expected);
+        assertThat(LiteralMatchKernel.matchesAt(input, 5, literal)).isEqualTo(expected);
+        assertThat(LiteralMatchKernel.matchesAt(input, 5 + valueLength, EMPTY_SLICE)).isTrue();
+    }
+
+    private static Slice offsetSlice(String value)
+    {
+        Slice logicalValue = utf8Slice(value);
+        return utf8Slice("ignored-" + value + "-ignored").slice(8, logicalValue.length());
     }
 
     private static Slice view(String value)
