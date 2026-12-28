@@ -517,11 +517,9 @@ final class RegexpParser
             if (minRepetitions < 0 || maxRepetitions < -1) {
                 throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
             }
-            if (maxRepetitions != -1 && maxRepetitions < minRepetitions) {
-                throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
-            }
-
-            if (minRepetitions > MAX_REPEAT || maxRepetitions > MAX_REPEAT) {
+            // Match upstream PushRepetition(): an inverted range and a count over the limit are
+            // both RepeatSize.
+            if ((maxRepetitions != -1 && maxRepetitions < minRepetitions) || minRepetitions > MAX_REPEAT || maxRepetitions > MAX_REPEAT) {
                 throw error(RegexpParseErrorCode.REPEAT_SIZE, null);
             }
 

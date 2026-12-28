@@ -77,6 +77,9 @@ final class TrinoRegexpParser
         private static final int POSIX_BRACKET_NAME_LIMIT = 20;
         // Joni's largest backreference number; a larger digit escape is never a backreference.
         private static final int BACKREFERENCE_NUMBER_LIMIT = 1000;
+        // Joni's largest repetition count. Joni reads a count before it decides whether the brace
+        // is a repetition, so a larger count is an error even in a brace that is otherwise literal.
+        private static final int REPEAT_COUNT_LIMIT = 100_000;
 
         // A capture name must not start with a decimal digit, Nd.
         private static final CharClass DECIMAL_DIGIT = requireNonNull(JavaUnicodeProperties.lookup("Nd"), "missing Unicode group: Nd");
@@ -550,11 +553,7 @@ final class TrinoRegexpParser
                 return false;
             }
 
-            // Skip first number digits
-            while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
-                position++;
-            }
-
+            position = skipRepeatCountDigits(position);
             if (position >= end) {
                 return false;
             }
@@ -572,10 +571,7 @@ final class TrinoRegexpParser
                     if (secondNumberByte < '0' || secondNumberByte > '9') {
                         return false;
                     }
-                    // Skip second number digits
-                    while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
-                        position++;
-                    }
+                    position = skipRepeatCountDigits(position);
                     if (position >= end) {
                         return false;
                     }
@@ -584,6 +580,23 @@ final class TrinoRegexpParser
             }
 
             return separatorByte == '}';
+        }
+
+        // Returns the position after the digits of a repeat count, and throws REPEAT_SIZE for a
+        // count above Joni's limit, as Joni does whether or not the brace turns out to be a
+        // repetition.
+        private int skipRepeatCountDigits(int position)
+        {
+            int value = 0;
+            while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
+                value = Math.min(value * 10 + ((bytes[position] & 0xFF) - '0'), REPEAT_COUNT_LIMIT + 1);
+                position++;
+            }
+            if (value > REPEAT_COUNT_LIMIT) {
+                index = position;
+                throw error(RegexpParseErrorCode.REPEAT_SIZE, null);
+            }
+            return position;
         }
 
         // When grouping is non-null, atom is null and the group's contents remain in the enclosing
@@ -780,6 +793,7 @@ final class TrinoRegexpParser
             if (minRepetitions < 0 || maxRepetitions < -1) {
                 throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
             }
+            // As in Joni, an inverted range is an invalid argument.
             if (maxRepetitions != -1 && maxRepetitions < minRepetitions) {
                 throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
             }
@@ -2163,20 +2177,15 @@ final class TrinoRegexpParser
                 throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, null);
             }
 
+            // The brace check has already rejected a count above Joni's limit, so the value is exact.
             int value = 0;
-            boolean overflow = false;
             while (!atEnd()) {
                 int nextByte = peekByte();
                 if (nextByte < '0' || nextByte > '9') {
                     break;
                 }
                 consumeByte();
-                if (!overflow) {
-                    value = value * 10 + (nextByte - '0');
-                    if (value > MAX_REPEAT) {
-                        overflow = true;
-                    }
-                }
+                value = value * 10 + (nextByte - '0');
             }
 
             return value;

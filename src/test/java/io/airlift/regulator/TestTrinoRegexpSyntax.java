@@ -46,6 +46,17 @@ public class TestTrinoRegexpSyntax
         assertError("\\p", RegexpParseErrorCode.BAD_CHAR_RANGE, 2);
         assertError("\\P", RegexpParseErrorCode.BAD_CHAR_RANGE, 2);
         assertError("[\\p", RegexpParseErrorCode.MISSING_BRACKET, 3);
+
+        // Joni rejects an inverted range as an invalid argument, and a count above its limit of
+        // 100,000 as too big, even in a brace that is otherwise literal text. In-order counts above
+        // Regulator's limit of 1,000 are size errors.
+        assertError("a{2000,1500}", RegexpParseErrorCode.REPEAT_ARGUMENT, 12);
+        assertError("a{1002,1001}", RegexpParseErrorCode.REPEAT_ARGUMENT, 12);
+        assertError("a{100000,5}", RegexpParseErrorCode.REPEAT_ARGUMENT, 11);
+        assertError("a{100001,5}", RegexpParseErrorCode.REPEAT_SIZE, 8);
+        assertError("a{9999,20000}", RegexpParseErrorCode.REPEAT_SIZE, 13);
+        assertError("a{1001,1002}", RegexpParseErrorCode.REPEAT_SIZE, 12);
+        assertError("a{100001", RegexpParseErrorCode.REPEAT_SIZE, 8);
     }
 
     @ParameterizedTest(name = "{0}")

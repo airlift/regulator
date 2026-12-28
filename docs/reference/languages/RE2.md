@@ -122,9 +122,10 @@ The table describes the default Perl-like syntax.
 | Escapes | C-style escapes (`\a`, `\f`, `\t`, `\n`, `\r`, `\v`), octal and hexadecimal escapes, `\x{...}`, and `\Q...\E` quoting |
 | Inline flags | `i`, `m`, `s`, and `U`, including scoped and negated forms |
 
-- **Repetition counts.** Minimum or maximum counts above 1,000, and nested
-  counts whose expansion exceeds 1,000, fail with `REPEAT_SIZE`. Unbounded forms
-  such as `x*` and `x{3,}` are supported.
+- **Repetition counts.** Minimum or maximum counts above 1,000, nested counts
+  whose expansion exceeds 1,000, and, as in upstream, inverted ranges such as
+  `a{2,1}` fail with `REPEAT_SIZE`. Unbounded forms such as `x*` and `x{3,}`
+  are supported.
 - **POSIX syntax mode.** `setPosixSyntax(true)` selects RE2's POSIX syntax.
   `setPerlClasses(true)`, `setWordBoundary(true)`, and `setOneLine(true)`
   selectively re-enable `\d`/`\s`/`\w`, `\b`/`\B`, and one-line `^`/`$`.
