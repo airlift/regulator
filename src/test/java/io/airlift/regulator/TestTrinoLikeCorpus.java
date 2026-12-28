@@ -36,8 +36,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-import static io.airlift.regulator.TestingTrinoLikeCorpus.Outcome.ERROR;
-import static io.airlift.regulator.TestingTrinoLikeCorpus.Outcome.MATCH;
+import static io.airlift.regulator.TestTrinoLikeCorpus.Outcome.ERROR;
+import static io.airlift.regulator.TestTrinoLikeCorpus.Outcome.MATCH;
 import static io.airlift.regulator.TrinoLikePattern.Plan.CONTAINS;
 import static io.airlift.regulator.TrinoLikePattern.Plan.EMPTY;
 import static io.airlift.regulator.TrinoLikePattern.Plan.ENDS_WITH;
@@ -53,6 +53,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestTrinoLikeCorpus
 {
+    private static final String CORPUS = "/io/airlift/regulator/trino-like-corpus.tsv";
+
     // Rows where Regulator deliberately differs from the corpus's Trino SQL result, mapped to
     // Regulator's result. See "Trino LIKE Frontend" in REGULATOR_DECISIONS.md. Regulator reads each
     // maximal invalid subpart of malformed input as one character that only _ or % consumes. Trino
@@ -112,11 +114,9 @@ public class TestTrinoLikeCorpus
     @Test
     public void testCorpusShape()
     {
-        List<TestingTrinoLikeCorpus.TestCase> cases = TestingTrinoLikeCorpus.load();
-        assertThat(cases).hasSize(95);
-
+        List<TestCase> cases = loadCorpus();
         Set<String> names = new HashSet<>();
-        for (TestingTrinoLikeCorpus.TestCase testCase : cases) {
+        for (TestCase testCase : cases) {
             assertThat(names.add(testCase.name()))
                     .as("unique case name: %s", testCase.name())
                     .isTrue();
@@ -141,7 +141,7 @@ public class TestTrinoLikeCorpus
     public void testSqlCompatibilityCorpus()
     {
         Set<String> deviations = new HashSet<>();
-        for (TestingTrinoLikeCorpus.TestCase testCase : TestingTrinoLikeCorpus.load()) {
+        for (TestCase testCase : loadCorpus()) {
             // Trino accepts a pattern that is not valid UTF-8; Regulator rejects it.
             if (testCase.sqlOutcome() == ERROR || Utf8.firstInvalidOffset(Slices.wrappedBuffer(testCase.pattern())) >= 0) {
                 assertThatThrownBy(() -> compile(testCase))
@@ -711,12 +711,12 @@ public class TestTrinoLikeCorpus
         assertEscapeErrorOffset(pattern, byteOffset);
     }
 
-    private static TrinoLikePattern compile(TestingTrinoLikeCorpus.TestCase testCase)
+    private static TrinoLikePattern compile(TestCase testCase)
     {
         return compile(testCase, TrinoLikePattern.Options.defaults());
     }
 
-    private static TrinoLikePattern compile(TestingTrinoLikeCorpus.TestCase testCase, TrinoLikePattern.Options options)
+    private static TrinoLikePattern compile(TestCase testCase, TrinoLikePattern.Options options)
     {
         testCase.escapeCodePoint().ifPresent(options::setEscape);
         return TrinoLikePattern.compile(Slices.wrappedBuffer(testCase.pattern()), options);
@@ -830,4 +830,36 @@ public class TestTrinoLikeCorpus
         }
         return bytes;
     }
+
+    private static List<TestCase> loadCorpus()
+    {
+        return TsvTestData.load(CORPUS, 6, 95).stream()
+                .map(row -> new TestCase(
+                        row.field(0),
+                        HexFormat.of().parseHex(row.field(1)),
+                        row.field(2).equals("-") ? OptionalInt.empty() : OptionalInt.of(Integer.parseInt(row.field(2), 16)),
+                        HexFormat.of().parseHex(row.field(3)),
+                        Outcome.parse(row.field(4)),
+                        Outcome.parse(row.field(5))))
+                .toList();
+    }
+
+    enum Outcome
+    {
+        MATCH,
+        NO_MATCH,
+        ERROR;
+
+        static Outcome parse(String value)
+        {
+            return switch (value) {
+                case "true" -> MATCH;
+                case "false" -> NO_MATCH;
+                case "error" -> ERROR;
+                default -> throw new IllegalArgumentException("unknown Trino LIKE outcome: " + value);
+            };
+        }
+    }
+
+    private record TestCase(String name, byte[] pattern, OptionalInt escapeCodePoint, byte[] input, Outcome sqlOutcome, Outcome optimizedOutcome) {}
 }
