@@ -172,6 +172,22 @@ public class TestTrinoRegexpLanguage
     }
 
     @Test
+    public void testCaptureNamesMatchJoni()
+    {
+        // As in Joni, a name starts with a word character (the set word boundaries use) that is
+        // not a decimal digit, and Joni checks no later character.
+        for (String name : List.of("\u20DD", "\u00B2", "\u00BC", "a\u20DD", "a-b", "a b")) {
+            Slice pattern = utf8Slice("(?<" + name + ">x)");
+            TrinoRegexp regexp = TrinoRegexp.compile(pattern);
+            assertThat(regexp.namedCapturingGroups()).as(name).isEqualTo(Map.of(name, 1));
+            assertThat(regexp.capturingGroupNames()).as(name).isEqualTo(Map.of(1, name));
+            assertThat(regexp.extract(utf8Slice("x"), 1)).as(name).isEqualTo(utf8Slice("x"));
+            byte[] nameBytes = name.getBytes(UTF_8);
+            assertThat(joniPattern(pattern).nameToBackrefNumber(nameBytes, 0, nameBytes.length, null)).as(name).isEqualTo(1);
+        }
+    }
+
+    @Test
     public void testCompiledPatternDoesNotRetainMutablePatternStorage()
     {
         Slice pattern = utf8Slice("(?<name>a)");

@@ -308,11 +308,13 @@ feature-specific message when recognized, and `byteOffset()` when known):
   - repetition counts above 1,000, and nested or stacked repetitions whose counts
     multiply past 1,000
 
-Duplicate or digit-leading capture names give `BAD_NAMED_CAPTURE`. A reference
-to a missing group (`\1`–`\9`) gives `BAD_ESCAPE`. Regulator rejects invalid
-UTF-8 patterns with `BAD_UTF8` even though pinned Joni accepts them. Exceeding
-the memory budget throws `RegexpCompileMemoryLimitException`. There is no
-fallback to `Re2` or another language.
+As in Joni, a capture name starts with a word character that is not a decimal
+digit, and later characters are not checked, so `(?<²>x)` and `(?<a-b>x)` are
+valid. Other first characters and duplicate names give `BAD_NAMED_CAPTURE`. A
+reference to a missing group (`\1`–`\9`) gives `BAD_ESCAPE`. Regulator rejects
+invalid UTF-8 patterns with `BAD_UTF8` even though pinned Joni accepts them.
+Exceeding the memory budget throws `RegexpCompileMemoryLimitException`. There is
+no fallback to `Re2` or another language.
 
 Supported capture-sensitive nullable loops have bounded behavior rather than a
 compile-time rejection; see
@@ -493,3 +495,7 @@ an upstream issue report:
   `Sund`, and `Saur` do not collide (Joni
   [416f5f9](https://github.com/jruby/joni/commit/416f5f9bcd8ce9482648702fbe428aa5ae0b51e6)).
   *Regulator:* resolves all six spellings to their Unicode scripts.
+- **Closing parenthesis in a capture name.** *Pinned Joni:* ends the name scan
+  at the `)` and reads the rest of the pattern as the name, so `(?<a)>x)`
+  compiles one group named `a)>x)` that matches `>x`. *Regulator:* rejects the
+  name (`BAD_NAMED_CAPTURE`).

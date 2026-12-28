@@ -1,6 +1,9 @@
 # expected	pattern	reason
 ACCEPT	(?<name>x)	Java named capture syntax is supported
 ACCEPT	(?'name'x)	Joni apostrophe named capture syntax is supported
+ACCEPT	(?<⃝>x)	Capture names begin with any word character, including an enclosing mark (U+20DD)
+ACCEPT	(?<²>x)	Capture names begin with any word character, including Joni's superscript digits
+ACCEPT	(?<a-b>x)	Joni checks only the first character of a capture name
 ACCEPT	[[:alpha:]]	POSIX character class is supported by Joni
 ACCEPT	[a-z&&[^bc]]	Java character-class intersection is supported
 ACCEPT	[a-d[m-p]]	Java nested character-class union is supported
@@ -59,6 +62,8 @@ REJECT	a{1001}	The current compiler cannot represent Joni's larger counted repet
 REJECT	(?<x>a)(?<x>b)	Duplicate capture names are rejected
 REJECT	(?<1>x)	Capture names cannot begin with a digit
 REJECT	(?<𑷠x>x)	Capture names cannot begin with a Unicode 17.0 decimal digit
+REJECT	(?<‌>x)	Capture names begin with a word character, which excludes Join_Control (U+200C)
+REJECT	(?<a)>x)	Regulator rejects a closing parenthesis in a capture name, which Joni misreads
 REJECT	[a&&]	The initial subset rejects empty intersection operands
 REJECT	[&&a]	The initial subset rejects empty intersection operands
 REJECT	[a-\d]	A complete character class cannot be a range endpoint

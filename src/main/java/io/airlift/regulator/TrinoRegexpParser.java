@@ -78,8 +78,6 @@ final class TrinoRegexpParser
         // Joni's largest backreference number; a larger digit escape is never a backreference.
         private static final int BACKREFERENCE_NUMBER_LIMIT = 1000;
 
-        // Capture names permit Lu, Ll, Lt, Lm, Lo, Nl, Mn, Mc, Nd, and Pc categories.
-        private static final CharClass VALID_CAPTURE_NAME = buildValidCaptureNameCharClass();
         // A capture name must not start with a decimal digit, Nd.
         private static final CharClass DECIMAL_DIGIT = requireNonNull(JavaUnicodeProperties.lookup("Nd"), "missing Unicode group: Nd");
         private static final CharClass PERL_DIGITS_CLASS = buildPerlDigitsCharClass();
@@ -1035,16 +1033,21 @@ final class TrinoRegexpParser
                 throw error(RegexpParseErrorCode.BAD_NAMED_CAPTURE, null);
             }
 
-            // Validate name runes now that we know it's syntactically terminated by the delimiter.
+            // As in Joni, a name starts with a word character (the set word boundaries use) that is
+            // not a decimal digit, and Joni checks no later character. A ) also ends Joni's name
+            // scan, after which it reads the rest of the pattern as the name, so a name holding
+            // one is rejected.
             index = nameStart;
-            boolean firstRune = true;
-            while (index < nameEnd) {
-                int rune = readUtf8RuneInName();
-                if (!isValidCaptureNameRune(rune) || (firstRune && DECIMAL_DIGIT.contains(rune))) {
-                    // Match upstream: error_arg is the full "(?P<...>" / "(?<...>" capture header.
-                    throw error(RegexpParseErrorCode.BAD_NAMED_CAPTURE, Slices.wrappedBuffer(bytes, groupStart, (nameEnd - groupStart) + 1));
+            int firstRune = readUtf8RuneInName();
+            if (!UnicodeGroups.isTrinoWord(firstRune) || DECIMAL_DIGIT.contains(firstRune)) {
+                throw badCaptureName(groupStart, nameEnd);
+            }
+            for (int nameIndex = index; nameIndex < nameEnd; nameIndex++) {
+                if (bytes[nameIndex] == ')') {
+                    // Report the error just past the ).
+                    index = nameIndex + 1;
+                    throw badCaptureName(groupStart, nameEnd);
                 }
-                firstRune = false;
             }
             // Consume the delimiter.
             index = nameEnd + 1;
@@ -1053,6 +1056,12 @@ final class TrinoRegexpParser
                 throw error(RegexpParseErrorCode.BAD_NAMED_CAPTURE, Slices.wrappedBuffer(bytes, groupStart, index - groupStart));
             }
             return name;
+        }
+
+        private RegexpParseException badCaptureName(int groupStart, int nameEnd)
+        {
+            // The error segment is the whole (?<name> or (?'name' header.
+            return error(RegexpParseErrorCode.BAD_NAMED_CAPTURE, Slices.wrappedBuffer(bytes, groupStart, (nameEnd - groupStart) + 1));
         }
 
         private int readUtf8RuneInName()
@@ -1068,11 +1077,6 @@ final class TrinoRegexpParser
             }
             index += width;
             return codePoint;
-        }
-
-        private static boolean isValidCaptureNameRune(int rune)
-        {
-            return VALID_CAPTURE_NAME.contains(rune);
         }
 
         private Regexp parseCharClass()
@@ -1458,20 +1462,6 @@ final class TrinoRegexpParser
             if (isRangeDash()) {
                 throw unsupportedConstruct("character classes as range endpoints", itemStart, index);
             }
-        }
-
-        private static CharClass buildValidCaptureNameCharClass()
-        {
-            CharClassBuilder captureNameClassBuilder = new CharClassBuilder();
-            // As in upstream, these are added with NoParseFlags (0).
-            for (String group : new String[] {"Lu", "Ll", "Lt", "Lm", "Lo", "Nl", "Mn", "Mc", "Nd", "Pc"}) {
-                CharClass characterClass = JavaUnicodeProperties.lookup(group);
-                if (characterClass == null) {
-                    throw new IllegalStateException("missing Unicode group: " + group);
-                }
-                addGroup(captureNameClassBuilder, characterClass, 1, 0, CaseFolding.TRINO);
-            }
-            return captureNameClassBuilder.toCharClass();
         }
 
         private boolean tryParsePosixCharClass(int parseFlags, CharClassBuilder characterClassBuilder)
