@@ -14,28 +14,28 @@
 package io.airlift.regulator;
 
 import io.airlift.regulator.BenchmarkSpecializedJavaRegexp.PatternData;
-import io.airlift.regulator.TestingEverydayTrinoRegexpBenchmarkInputs.Source;
 import io.airlift.regulator.TestingSpecializedPatternBenchmarkInputs.Operation;
 import io.airlift.regulator.TestingSpecializedPatternBenchmarkInputs.Workload;
+import io.airlift.regulator.TestingSpecializedPatternBenchmarks.Capture;
 import io.airlift.regulator.TestingSpecializedPatternBenchmarks.Variant;
 import org.junit.jupiter.api.Test;
-import org.openjdk.jmh.annotations.Param;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import static io.airlift.regulator.TestCrossLanguageScanPlan.disableInterpretedPlan;
 import static io.airlift.regulator.TestScanPlan.disableOrdinaryEngine;
 import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.captureWorkloadIds;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.expectedResults;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.verifyCapture;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.verifyCatalog;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.verifyVariantsRepeatResults;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.workloadParameters;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestBenchmarkSpecializedJavaRegexp
 {
-    private static final Path CATALOG = Path.of("tools/re2-benchmark/baseline/specialized-patterns.tsv");
     // One matching source of each workload and the capture its group holds there.
     private static final Map<String, Capture> CAPTURES = Map.of(
             "clickbenchHost", new Capture("www-query", utf8Slice("example.com")),
@@ -48,23 +48,15 @@ public class TestBenchmarkSpecializedJavaRegexp
     public void testWorkloads()
             throws ReflectiveOperationException
     {
-        assertThat(parameters(BenchmarkSpecializedJavaRegexp.ExtractData.class)).containsExactlyElementsOf(captureWorkloadIds(Operation.EXTRACT));
-        assertThat(parameters(BenchmarkSpecializedJavaRegexp.ExtractAllData.class)).containsExactlyElementsOf(captureWorkloadIds(Operation.EXTRACT_ALL));
+        assertThat(workloadParameters(BenchmarkSpecializedJavaRegexp.ExtractData.class)).containsExactlyElementsOf(captureWorkloadIds(Operation.EXTRACT));
+        assertThat(workloadParameters(BenchmarkSpecializedJavaRegexp.ExtractAllData.class)).containsExactlyElementsOf(captureWorkloadIds(Operation.EXTRACT_ALL));
     }
 
     @Test
     public void testCatalogDescribesTheWorkloads()
             throws Exception
     {
-        // The baseline's rows.tsv and the report take the workloads from this catalog.
-        List<String> catalog = Files.readAllLines(CATALOG).stream()
-                .filter(line -> line.startsWith("java-specialized-patterns-"))
-                .map(line -> String.join("\t", List.of(line.split("\t", -1)).subList(1, 4)))
-                .toList();
-        assertThat(catalog).containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds().stream()
-                .map(TestingSpecializedPatternBenchmarkInputs::create)
-                .map(workload -> String.join("\t", workload.workloadId(), workload.captureOperation().benchmarkName(), workload.pattern().toStringUtf8()))
-                .toList());
+        verifyCatalog("java", Workload::captureOperation);
     }
 
     @Test
@@ -81,11 +73,10 @@ public class TestBenchmarkSpecializedJavaRegexp
         for (String workloadId : TestingSpecializedPatternBenchmarkInputs.workloadIds()) {
             Workload workload = TestingSpecializedPatternBenchmarkInputs.create(workloadId);
             List<Variant> variants = BenchmarkSpecializedJavaRegexp.variantsForTesting(workloadId);
-            List<Source> sources = workload.sources();
-            List<String> expected = expectedValues(workload, variants.get(1));
-            Capture capture = CAPTURES.get(workloadId);
-            int captureIndex = sources.stream().map(Source::sourceId).toList().indexOf(capture.sourceId());
-            assertThat(expected.get(captureIndex)).as("%s/%s", workloadId, capture.sourceId()).isEqualTo(SpecializedPatternNativeInputs.values(capture.result()));
+            // A language without a replacement call extracts the group a replace workload keeps.
+            List<Object> expected = expectedResults(workload, variants.get(1), SpecializedPatternNativeInputs::values, (source, result, description) ->
+                    assertThat(result == null).as(description).isEqualTo(source.expectedMatchCount() == 0));
+            verifyCapture(workload, expected, CAPTURES.get(workloadId), SpecializedPatternNativeInputs::values);
 
             // With the ordinary engine matching nothing, only the scan plan can return the specialized
             // engine's values; with the interpreted plan removed as well, only generated bytecode can
@@ -95,41 +86,7 @@ public class TestBenchmarkSpecializedJavaRegexp
             disableOrdinaryEngine(specialized);
             disableOrdinaryEngine(compiled);
             disableInterpretedPlan(compiled);
-
-            // Each variant returns each input's values in order, and the first's again after the
-            // last, so state it reuses from one input to the next changes no result.
-            for (Variant variant : variants) {
-                for (int call = 0; call <= sources.size(); call++) {
-                    int sourceIndex = call % sources.size();
-                    assertThat(SpecializedPatternNativeInputs.values(variant.invoke(sourceIndex))).as("%s/%s %s", workloadId, sources.get(sourceIndex).sourceId(), variant.name()).isEqualTo(expected.get(sourceIndex));
-                }
-            }
+            verifyVariantsRepeatResults(workload, variants, expected, SpecializedPatternNativeInputs::values);
         }
     }
-
-    /// The regular engine's values for each source, checked against the source's expected match count.
-    private static List<String> expectedValues(Workload workload, Variant regularEngine)
-    {
-        List<String> expected = new ArrayList<>();
-        for (int sourceIndex = 0; sourceIndex < workload.sources().size(); sourceIndex++) {
-            Source source = workload.sources().get(sourceIndex);
-            String description = workload.workloadId() + "/" + source.sourceId();
-            Object result = regularEngine.invoke(sourceIndex);
-            long matches = source.expectedMatchCount();
-            switch (workload.operation()) {
-                case REPLACE, EXTRACT -> assertThat(result == null).as(description).isEqualTo(matches == 0);
-                case EXTRACT_ALL -> assertThat((List<?>) result).as(description).hasSize((int) matches);
-            }
-            expected.add(SpecializedPatternNativeInputs.values(result));
-        }
-        return expected;
-    }
-
-    private static List<String> parameters(Class<?> state)
-            throws ReflectiveOperationException
-    {
-        return List.of(state.getDeclaredField("workload").getAnnotation(Param.class).value());
-    }
-
-    private record Capture(String sourceId, Object result) {}
 }
