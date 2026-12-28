@@ -31,7 +31,42 @@ final class TestingAllocations
 
     private static final int MAXIMUM_ALLOCATION_RUNS = 1_000;
 
+    private static final ThreadMXBean THREAD_BEAN = enableThreadAllocatedMemory();
+
     private TestingAllocations() {}
+
+    private static ThreadMXBean enableThreadAllocatedMemory()
+    {
+        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
+        threadBean.setThreadAllocatedMemoryEnabled(true);
+        return threadBean;
+    }
+
+    /// Returns the bytes the current thread has allocated so far. The difference of two calls is
+    /// what the code between them allocated.
+    static long threadAllocatedBytes()
+    {
+        return THREAD_BEAN.getThreadAllocatedBytes(Thread.currentThread().threadId());
+    }
+
+    /// Runs `operations` three times, checks each result, and returns the fewest bytes the
+    /// current thread allocated in one run. An allocation per operation appears in every run. A
+    /// one-time allocation does not: when a counter overflow requests a C2 compile, the compile
+    /// broker loads the method's signature classes on the requesting thread, which can add tens of
+    /// kilobytes to one run.
+    static long minimumAllocatedBytes(long expectedResult, LongSupplier operations)
+    {
+        long minimumAllocatedBytes = Long.MAX_VALUE;
+        for (int run = 0; run < 3; run++) {
+            long allocatedBefore = threadAllocatedBytes();
+            long result = operations.getAsLong();
+            long allocatedBytes = threadAllocatedBytes() - allocatedBefore;
+            assertThat(result).isEqualTo(expectedResult);
+            minimumAllocatedBytes = Math.min(minimumAllocatedBytes, allocatedBytes);
+        }
+        return minimumAllocatedBytes;
+    }
 
     static void assertAllocatesNothingOnceCompiled(String name, int maximumRuns, long expectedResult, LongSupplier operations)
     {
@@ -57,16 +92,12 @@ final class TestingAllocations
     /// bound.
     static void assertAllocatesAtMostOnceCompiled(String name, int maximumRuns, long expectedResult, long maximumBytes, LongSupplier operations)
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-        long threadId = Thread.currentThread().threadId();
         List<Long> runBytes = new ArrayList<>();
         int consecutiveRunsWithinBound = 0;
         while (runBytes.size() < maximumRuns && consecutiveRunsWithinBound < 2) {
-            long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+            long allocatedBefore = threadAllocatedBytes();
             long result = operations.getAsLong();
-            long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+            long allocatedBytes = threadAllocatedBytes() - allocatedBefore;
             assertThat(result).isEqualTo(expectedResult);
             runBytes.add(allocatedBytes);
             consecutiveRunsWithinBound = allocatedBytes <= maximumBytes ? consecutiveRunsWithinBound + 1 : 0;

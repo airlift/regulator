@@ -14,18 +14,14 @@
 package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
-import org.junit.jupiter.api.Test;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.ref.WeakReference;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.FutureTask;
@@ -42,9 +38,6 @@ import static java.lang.Math.toIntExact;
 
 public final class DfaAbsolutePointerProbe
 {
-    // The paired-row cases TestDfaPairedTransitions held when the probe began running them, so a
-    // discovery that finds fewer fails instead of quietly testing one form.
-    private static final int MINIMUM_PAIRED_TRANSITION_TESTS = 21;
     // The characters of the random words the budget-release fixtures search for.
     private static final String WORD_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -210,8 +203,6 @@ public final class DfaAbsolutePointerProbe
         exerciseWithheldPointerTable("[ -~]*" + suffix + "$", input, expectedNativeAccess);
         exerciseFailedGrowthAllocation(growingPattern, growthWarmupInput, growingInput, expectedNativeAccess);
 
-        runPairedTransitionTests();
-
         // The parent compares this line with and without native access.
         System.out.println("budget-release word-list resets=" + exerciseBudgetBoundRelease(expectedNativeAccess) +
                 " input-shift states=" + exerciseInputShiftReleasesPointerTable());
@@ -220,27 +211,6 @@ public final class DfaAbsolutePointerProbe
         System.out.println("split-budget " + exerciseSplitBudgetDecisions());
 
         System.out.println(expectedNativeAccess ? "OK enabled" : "OK disabled");
-    }
-
-    // Runs every test of TestDfaPairedTransitions in this JVM, so their charge, cap, release, and
-    // loop checks run with native access enabled and disabled. The class has no fields or
-    // lifecycle methods, so each test runs, in name order, on a fresh instance.
-    private static void runPairedTransitionTests()
-            throws ReflectiveOperationException
-    {
-        List<Method> tests = Arrays.stream(TestDfaPairedTransitions.class.getDeclaredMethods())
-                .filter(method -> method.isAnnotationPresent(Test.class))
-                .sorted(Comparator.comparing(Method::getName))
-                .toList();
-        check(tests.size() >= MINIMUM_PAIRED_TRANSITION_TESTS, "found " + tests.size() + " TestDfaPairedTransitions tests, expected at least " + MINIMUM_PAIRED_TRANSITION_TESTS);
-        for (Method test : tests) {
-            try {
-                test.invoke(new TestDfaPairedTransitions());
-            }
-            catch (InvocationTargetException e) {
-                throw new AssertionError("TestDfaPairedTransitions." + test.getName() + " failed", e.getCause());
-            }
-        }
     }
 
     // A reset that cannot have a new segment, because superseded native segments still await

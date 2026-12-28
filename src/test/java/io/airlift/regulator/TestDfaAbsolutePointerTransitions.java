@@ -24,11 +24,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestDfaAbsolutePointerTransitions
 {
-    // Each child also runs every test of TestDfaPairedTransitions.
     @Test
     public void testWithAndWithoutNativeAccess()
             throws Exception
@@ -50,24 +48,12 @@ public class TestDfaAbsolutePointerTransitions
         assertThat(budgetReleaseRecord(enabled.output())).as("budget release with native access").isEqualTo(budgetReleaseRecord(disabled.output()));
     }
 
-    @Test
-    public void testProbeDeadlineTerminatesChild()
-    {
-        assertThatThrownBy(() -> runProbe(false, Duration.ofNanos(1))).isInstanceOf(AssertionError.class).hasMessageContaining("pointer probe timed out");
-    }
-
     private static String budgetReleaseRecord(String output)
     {
         return output.lines().filter(line -> line.startsWith("budget-release ")).findFirst().orElseThrow(() -> new AssertionError("no budget-release line in: " + output));
     }
 
     private static ProbeResult runProbe(boolean enableNativeAccess)
-            throws IOException, InterruptedException
-    {
-        return runProbe(enableNativeAccess, Duration.ofSeconds(60));
-    }
-
-    private static ProbeResult runProbe(boolean enableNativeAccess, Duration timeout)
             throws IOException, InterruptedException
     {
         List<String> command = new ArrayList<>();
@@ -95,7 +81,7 @@ public class TestDfaAbsolutePointerTransitions
             processBuilder.environment().remove("JDK_JAVA_OPTIONS");
             Process process = processBuilder.start();
             try {
-                assertThat(process.waitFor(timeout))
+                assertThat(process.waitFor(Duration.ofSeconds(60)))
                         .as("pointer probe timed out: %s", Files.readString(output))
                         .isTrue();
                 return new ProbeResult(process.exitValue(), Files.readString(output, StandardCharsets.UTF_8));

@@ -90,9 +90,13 @@ the [memory budget](MEMORY_USAGE.md#the-memory-budget).
 
 ## Tests
 
-- `TestDfaReverseSearch` covers direct reverse matching.
-- `TestDfaReversePosition` checks exact two-phase boundaries, assertions,
-  Unicode, and empty matches.
-- `TestDfaContextFlags` covers context outside the searched window.
+- `TestDfaSearchBoundaries` pins direct forward ends and reverse starts,
+  including UTF-8 byte positions, anchors, and empty matches, context at a
+  logical region's edges, and the anchor flags a reversed program swaps.
+- `TestDfaSelfLoopScans` covers the reverse DFA's self-loop scans and skips.
+- `Tester` checks the forward and reverse DFA boundaries of every case in the
+  upstream and random corpora.
+- `TestUpstreamDfa` and `TestDfaFailureRecovery` cover context outside the
+  searched window.
 - `TestPublicEngineAgreement` compares the public cascade with direct engines
   across full and non-zero windows.

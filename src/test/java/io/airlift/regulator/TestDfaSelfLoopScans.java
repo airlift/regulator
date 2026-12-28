@@ -18,8 +18,10 @@ import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.List;
 
 import static io.airlift.regulator.Re2BenchmarkRunner.compileProg;
+import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestDfaSelfLoopScans
@@ -113,6 +115,128 @@ public class TestDfaSelfLoopScans
         }
     }
 
+    @Test
+    public void testAnchoredSearchWithStopScansMatchingSelfLoop()
+    {
+        // Object rows hold no match transitions, so the confirmation scans the rest of a matching
+        // self-loop, such as the run of \w+, on the int table.
+        Prog prog = Compiler.compile(RegexpParser.parse(utf8Slice("\\w+"), Regexp.LIKE_PERL).regexp(), false, 0);
+        Slice text = utf8Slice("x".repeat(10_000) + " ");
+
+        assertThat(Dfa.searchAnchoredWithStop(prog, text, 0, text.length(), 0, text.length())).isEqualTo(10_000);
+        assertThat(prog.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH).matchingSelfLoopScanCount()).isPositive();
+    }
+
+    @Test
+    public void testAnchoredSearchWithStopContinuesAfterCacheGrowth()
+    {
+        // The warm-ups fill the cache tables to just below their next growth. The long `x` run then
+        // passes the matching loop's stepped prefix, so the scan computes the loop's exit-byte set;
+        // the loop stays on one range, `x`, so the run is scanned in the stay form, but computing
+        // the set added transitions that grew the tables. The confirmation then continues through
+        // states allocated after that growth, so it must read the grown tables.
+        Prog prog = Re2.compile(utf8Slice("(?:[ab]*a[ab]{4}|abx*![A-Z]+|abx*\\B)")).forwardProgramForDiagnostics();
+        for (String warm : List.of("abxxxxxxxxxx", "b".repeat(300), "abbbbbba", "aabbabaa", "aaabbabb")) {
+            Slice input = utf8Slice(warm);
+            Dfa.searchAnchoredWithStop(prog, input, 0, input.length(), 0, input.length());
+        }
+        Dfa.DfaInstance dfa = prog.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
+        int transitionsLength = dfa.cacheTablesForTesting().transitions.length;
+        int matchingSelfLoopScanCount = dfa.matchingSelfLoopScanCount();
+
+        Slice text = utf8Slice("ab" + "x".repeat(300) + "!AAA");
+        assertThat(Dfa.searchAnchoredWithStop(prog, text, 0, text.length(), 0, text.length())).isEqualTo(306);
+        assertThat(dfa.cacheTablesForTesting().transitions.length).isGreaterThan(transitionsLength);
+        assertThat(dfa.matchingSelfLoopScanCount()).isGreaterThan(matchingSelfLoopScanCount);
+    }
+
+    @Test
+    public void testConfirmationWithStopCrossesLongSelfLoops()
+    {
+        // The host, path, query, and fragment loops of this URI pattern are matching self-loops:
+        // the host loop exits on whitespace, /, ? and #, the path loop on whitespace, ? and #, the
+        // query loop on whitespace and #, and the fragment loop on whitespace.
+        String uri = "[\\w]+://[^/\\s?#]+[^\\s?#]+(?:\\?[^\\s#]*)?(?:#[^\\s]*)?";
+        String url = "http://" + "h".repeat(1_000) + ".com/" + "p/".repeat(500) + "?" + "q".repeat(1_000) + "#" + "f".repeat(1_000);
+        String text = "x " + url + " tail";
+        assertConfirmation(uri, text, 2, text.length(), 2 + url.length());
+        // A window that ends inside a loop or just before an exit byte matches through its end.
+        for (int end : List.of(500, text.indexOf(".com"), text.indexOf('?'), text.indexOf('?') + 500, text.indexOf('#'), text.length() - 100)) {
+            assertConfirmation(uri, text, 2, end, end);
+        }
+
+        // Inside a quoted string the DFA is in a self-loop that is not a match state. It matches
+        // through the closing quote, stops after a line break, where it dies, or stops at the
+        // window end.
+        for (String quoted : List.of("\"[^\"\\\\\\r\\n]*\"", "\"[^\"\\n]*\"")) {
+            String body = "x \"" + "s".repeat(1_000);
+            assertConfirmation(quoted, body + "\" y", 2, body.length() + 2, body.length() + 1);
+            assertConfirmationStop(quoted, body + "\n\" y", 2, body.length() + 3, body.length() + 1);
+            assertConfirmationStop(quoted, body + "\" y", 2, 500, 500);
+        }
+    }
+
+    @Test
+    public void testReverseMatchingSelfLoopUsesDirectScan()
+    {
+        // A dot-all loop scans to the search start, a dot loop stops at the newline, and a loop
+        // the program compiles as a repetition that cannot match empty scans like the first.
+        for (ReverseScanCase testCase : List.of(
+                new ReverseScanCase("(?s).*", "x".repeat(10_000), 0),
+                new ReverseScanCase(".*", "before\nsuffix", "before\n".length()),
+                new ReverseScanCase("(?s:.)+", "x".repeat(10_000), 0))) {
+            Prog reverse = Compiler.compile(RegexpParser.parse(utf8Slice(testCase.pattern()), Regexp.LIKE_PERL).regexp(), true, 0);
+            Slice text = utf8Slice(testCase.text());
+
+            assertThat(Dfa.search(reverse, text, 0, text.length(), true, Prog.MatchKind.LONGEST_MATCH, true))
+                    .as(testCase.pattern())
+                    .isEqualTo(testCase.expected());
+            assertThat(reverse.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH).matchingSelfLoopScanCount())
+                    .as(testCase.pattern())
+                    .isPositive();
+        }
+        assertThat(Compiler.compile(RegexpParser.parse(utf8Slice("(?s:.)+"), Regexp.LIKE_PERL).regexp(), true, 0).canMatchEmpty()).isFalse();
+    }
+
+    @Test
+    public void testReverseSearchSkipsTrailingSelfLoop()
+    {
+        // Read backward, the cloud-flare ReDoS pattern's trailing run loops in a non-matching state
+        // that leaves only on `=`, a newline, or in UTF-8 a byte outside ASCII, so the search skips
+        // to the last of them, once a search has computed the transitions the probe follows. UTF-8
+        // takes the high-byte scan and Latin-1 the plain one. A 100-byte search takes the object
+        // loop, a 10,000-byte one the absolute-pointer loop.
+        for (int flags : new int[] {Regexp.LIKE_PERL, Regexp.LIKE_PERL | Regexp.LATIN1}) {
+            ParseResult parsed = RegexpParser.parse(utf8Slice(".*.*=.*"), flags);
+            Prog reverse = Compiler.compile(parsed.regexp(), true, 0);
+            Dfa.DfaInstance dfa = reverse.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+            for (int runLength : new int[] {100, 10_000}) {
+                int absolutePointerSearchCount = dfa.absolutePointerBackwardSearchCount();
+                String run = "x".repeat(runLength);
+                assertReverseSkip(reverse, utf8Slice("a\nb=" + run), 0, 2, true);
+                // In UTF-8 a character outside ASCII ends the skip, and the search steps through it
+                // and the rest; in Latin-1 its bytes are part of the run.
+                assertReverseSkip(reverse, utf8Slice("a=" + run + "é" + run), 0, 0, true);
+                // A run that reaches the search start leaves only the end-of-text transition, which
+                // reads the byte before the start as context.
+                assertReverseSkip(reverse, utf8Slice("=" + run), 1, Dfa.SEARCH_NO_MATCH, true);
+                // A match within the probe leaves the search as it was.
+                assertReverseSkip(reverse, utf8Slice(run + "="), 0, 0, false);
+                assertThat(dfa.absolutePointerBackwardSearchCount() > absolutePointerSearchCount)
+                        .as("flags=%s runLength=%s", flags, runLength)
+                        .isEqualTo(runLength == 10_000);
+            }
+            // A search of the minimum 64 bytes skips, and a shorter one leaves the search as it was.
+            assertReverseSkip(reverse, utf8Slice("=" + "x".repeat(63)), 0, 0, true);
+            assertReverseSkip(reverse, utf8Slice("=" + "x".repeat(62)), 0, 0, false);
+        }
+
+        // Read backward, `=[A-Z]*` loops on capitals and leaves on every other byte, too many for
+        // the exit form. The backward scans read only the exit form, so the search steps the run.
+        Prog stayForm = Compiler.compile(RegexpParser.parse(utf8Slice("=[A-Z]*"), Regexp.LIKE_PERL).regexp(), true, 0);
+        assertReverseSkip(stayForm, utf8Slice("=" + "B".repeat(1_000)), 0, 0, false);
+    }
+
     // A program that stays on any byte until one of `exitByteCount` exit bytes, warmed so its
     // DFA exists, and checked to be on the unpaired self-loop route.
     private static Prog selfLoopProgram(int exitByteCount)
@@ -144,6 +268,48 @@ public class TestDfaSelfLoopScans
     {
         return Dfa.search(program, input, false, Prog.MatchKind.FIRST_MATCH, true);
     }
+
+    private static void assertConfirmation(String pattern, String text, int start, int end, int matchEnd)
+    {
+        assertThat(searchAnchoredWithStop(pattern, text, start, end))
+                .as("%s [%s, %s)", pattern, start, end)
+                .isEqualTo(matchEnd);
+    }
+
+    private static void assertConfirmationStop(String pattern, String text, int start, int end, int stop)
+    {
+        long result = searchAnchoredWithStop(pattern, text, start, end);
+        assertThat(result)
+                .as("%s [%s, %s)", pattern, start, end)
+                .isLessThanOrEqualTo(-2);
+        assertThat(Dfa.anchoredStopPosition(result))
+                .as("%s [%s, %s) stop", pattern, start, end)
+                .isEqualTo(stop);
+    }
+
+    private static long searchAnchoredWithStop(String pattern, String text, int start, int end)
+    {
+        Prog prog = RustRegexp.compile(utf8Slice(pattern), RustRegexp.Options.defaults().setBytes(true).setUnicode(false)).forwardProgramForDiagnostics();
+        Slice input = utf8Slice(text);
+        return Dfa.searchAnchoredWithStop(prog, input, 0, input.length(), start, end);
+    }
+
+    private static void assertReverseSkip(Prog reverse, Slice text, int start, long expected, boolean skips)
+    {
+        Dfa.DfaInstance dfa = reverse.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        assertThat(Dfa.search(reverse, text, start, text.length(), true, Prog.MatchKind.LONGEST_MATCH, true))
+                .as("length=%s", text.length())
+                .isEqualTo(expected);
+        int skipCount = dfa.reverseSelfLoopExitByteScanCount();
+        assertThat(Dfa.search(reverse, text, start, text.length(), true, Prog.MatchKind.LONGEST_MATCH, true))
+                .as("length=%s", text.length())
+                .isEqualTo(expected);
+        assertThat(dfa.reverseSelfLoopExitByteScanCount() > skipCount)
+                .as("length=%s", text.length())
+                .isEqualTo(skips && VectorSupport.isAvailable());
+    }
+
+    private record ReverseScanCase(String pattern, String text, long expected) {}
 
     private enum InputShape
     {

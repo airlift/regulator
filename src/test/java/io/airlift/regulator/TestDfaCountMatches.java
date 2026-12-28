@@ -1511,15 +1511,7 @@ public class TestDfaCountMatches
     {
         String filler = "ab\u00e9\u00ff".repeat(1_024);
         for (String input : new String[] {filler, filler + "x" + filler, filler + "\n" + filler + "y\n" + filler}) {
-            Re2 pattern = Re2.compile(utf8Slice(".*(x|y).*"), Re2.Options.latin1());
-            Slice source = Slices.wrappedBuffer(input.getBytes(ISO_8859_1));
-            long expected = input.lines().filter(line -> line.contains("x") || line.contains("y")).count();
-            assertThat(pattern.count(source)).isEqualTo(expected);
-            assertThat(countSelfLoopScanCount(pattern, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
-
-            Prog program = Re2.compile(utf8Slice(".*(x|y).*"), Re2.Options.latin1()).forwardProgramForDiagnostics();
-            assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH)).isEqualTo(expected);
-            assertThat(countSelfLoopScanCount(program, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
+            assertLatin1SelfLoopCount(".*(x|y).*", input, input.lines().filter(line -> line.contains("x") || line.contains("y")).count());
         }
     }
 
@@ -1529,18 +1521,9 @@ public class TestDfaCountMatches
         // With a non-greedy prefix, the x or y thread leads the queue after the exit byte. In
         // Latin-1 dot-all mode every later byte matches, so the walk after the scan reaches the
         // full-match state and the match extends to the end of the text.
-        String expression = "(?s).*?(x|y).*";
         String filler = "ab\n\u00e9\u00ff".repeat(1_024);
         for (String input : new String[] {filler + "x" + filler, filler + "y" + filler + "x" + filler, filler + "y", filler}) {
-            Slice source = Slices.wrappedBuffer(input.getBytes(ISO_8859_1));
-            long expected = input.contains("x") || input.contains("y") ? 1 : 0;
-            Re2 pattern = Re2.compile(utf8Slice(expression), Re2.Options.latin1());
-            assertThat(pattern.count(source)).isEqualTo(expected);
-            assertThat(countSelfLoopScanCount(pattern, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
-
-            Prog program = Re2.compile(utf8Slice(expression), Re2.Options.latin1()).forwardProgramForDiagnostics();
-            assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH)).isEqualTo(expected);
-            assertThat(countSelfLoopScanCount(program, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
+            assertLatin1SelfLoopCount("(?s).*?(x|y).*", input, input.contains("x") || input.contains("y") ? 1 : 0);
         }
     }
 
@@ -1626,70 +1609,40 @@ public class TestDfaCountMatches
     }
 
     @Test
-    public void testStartByteScanSetPromotedAfterDensePrefix()
+    public void testStartByteScanSetPromotion()
     {
         String expression = "([a-z]+)-([0-9]+)";
         byte[] bytes = new byte[32_768 + 16];
         Arrays.fill(bytes, (byte) 'a');
         Arrays.fill(bytes, 7, 7 + 32_768, (byte) '.');
         System.arraycopy("abcdefghijkl-1".getBytes(US_ASCII), 0, bytes, 7, 14);
-        Slice[] sources = {Slices.wrappedBuffer(bytes, 7, 32_768), utf8Slice("abcdefghijkl-1" + ".".repeat(32_754))};
-        for (Slice source : sources) {
+        List<PromotionCase> cases = List.of(
+                // The sample from the text start lands on the twelve candidates of the first match,
+                // dense enough that no wider sample is taken, and selects the scalar scan. The sample
+                // after that match sees only filler, so the rest of the count uses the range scanner.
+                new PromotionCase(Slices.wrappedBuffer(bytes, 7, 32_768), 1),
+                new PromotionCase(utf8Slice("abcdefghijkl-1" + ".".repeat(32_754)), 1),
+                // The 64-byte sample from the text start holds four candidates, a borderline density.
+                // The wider sample holds only those four candidates in 256 bytes, below its limit of
+                // 16, so the search that finds the match and the one after it use the range scanner.
+                new PromotionCase(utf8Slice("abcd-1" + ".".repeat(32_762)), 2),
+                // The sample from the text start selects the scalar scan. Resampling after the first
+                // match requires 4 KiB remaining, so only the longer filler promotes the range
+                // scanner.
+                new PromotionCase(utf8Slice("abcdefghijkl-1" + ".".repeat(4_095)), 0),
+                new PromotionCase(utf8Slice("abcdefghijkl-1" + ".".repeat(4_096)), 1));
+        for (PromotionCase testCase : cases) {
+            Slice source = testCase.source();
             Prog program = compile(expression);
             Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-
-            // The sample from the text start lands on the twelve candidates of the first match,
-            // dense enough that no wider sample is taken, and selects the scalar scan. The sample
-            // after that match sees only filler, so the rest of the count uses the range scanner.
-            for (int iteration = 0; iteration < 3; iteration++) {
-                int rangeScanCount = dfa.contiguousRangeScanCount();
-                assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH))
-                        .isEqualTo(trinoMatcherCount(expression, source))
-                        .isEqualTo(1);
-                assertThat(dfa.contiguousRangeScanCount() - rangeScanCount).isEqualTo(VectorSupport.isAvailable() ? 1 : 0);
-            }
-        }
-    }
-
-    @Test
-    public void testEveryMatchCountSettlesBorderlineStartSample()
-    {
-        String expression = "([a-z]+)-([0-9]+)";
-        Slice source = utf8Slice("abcd-1" + ".".repeat(32_762));
-        Prog program = compile(expression);
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-
-        // The 64-byte sample from the text start holds four candidates, a borderline density.
-        // The wider sample holds only those four candidates in 256 bytes, below its limit of 16,
-        // so the search that finds the match and the one after it use the range scanner.
-        for (int iteration = 0; iteration < 3; iteration++) {
-            int rangeScanCount = dfa.contiguousRangeScanCount();
-            assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH))
-                    .isEqualTo(trinoMatcherCount(expression, source))
-                    .isEqualTo(1);
-            assertThat(dfa.contiguousRangeScanCount() - rangeScanCount).isEqualTo(VectorSupport.isAvailable() ? 2 : 0);
-        }
-    }
-
-    @Test
-    public void testStartByteScanSetPromotionThreshold()
-    {
-        String expression = "([a-z]+)-([0-9]+)";
-        // The sample from the text start selects the scalar scan. Resampling after the first
-        // match requires 4 KiB remaining, so only the longer filler promotes the range scanner.
-        for (int fillerLength : new int[] {4_095, 4_096}) {
-            Slice source = utf8Slice("abcdefghijkl-1" + ".".repeat(fillerLength));
-            Prog program = compile(expression);
-            Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-
             for (int iteration = 0; iteration < 3; iteration++) {
                 int rangeScanCount = dfa.contiguousRangeScanCount();
                 assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH))
                         .isEqualTo(trinoMatcherCount(expression, source))
                         .isEqualTo(1);
                 assertThat(dfa.contiguousRangeScanCount() - rangeScanCount)
-                        .as("fillerLength=%s", fillerLength)
-                        .isEqualTo(fillerLength < 4_096 || !VectorSupport.isAvailable() ? 0 : 1);
+                        .as("%s bytes", source.length())
+                        .isEqualTo(VectorSupport.isAvailable() ? testCase.rangeScans() : 0);
             }
         }
     }
@@ -1825,6 +1778,18 @@ public class TestDfaCountMatches
         assertThat(dfa.byteScanFallbackCount()).as(expression).isEqualTo(expectedFallbackCount);
     }
 
+    private static void assertLatin1SelfLoopCount(String expression, String input, long expected)
+    {
+        Slice source = Slices.wrappedBuffer(input.getBytes(ISO_8859_1));
+        Re2 pattern = Re2.compile(utf8Slice(expression), Re2.Options.latin1());
+        assertThat(pattern.count(source)).isEqualTo(expected);
+        assertThat(countSelfLoopScanCount(pattern, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
+
+        Prog program = Re2.compile(utf8Slice(expression), Re2.Options.latin1()).forwardProgramForDiagnostics();
+        assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH)).isEqualTo(expected);
+        assertThat(countSelfLoopScanCount(program, Dfa.DfaInstance.Kind.FIRST_MATCH) > 0).isEqualTo(VectorSupport.isAvailable());
+    }
+
     private static void assertSelfLoopScanCount(String expression, Slice source, long expected, int expectedScanCount)
     {
         assertSelfLoopScanCount(expression, source, expected, scanCount -> assertThat(scanCount)
@@ -1954,6 +1919,8 @@ public class TestDfaCountMatches
     }
 
     private record LineInput(Slice source, int matchingLines) {}
+
+    private record PromotionCase(Slice source, int rangeScans) {}
 
     // The UTF-8 offset of each index of text that starts a character, and of its end.
     private static int[] utf8Offsets(String text)
