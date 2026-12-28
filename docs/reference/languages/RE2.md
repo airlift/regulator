@@ -102,6 +102,9 @@ longer or differently numbered atoms than upstream `FilteredRE2`
 patterns and inputs as raw Latin-1 bytes (`0x00`–`0xFF`), one byte per
 character. Patterns need not be valid UTF-8, `.` and negated classes match
 single bytes, case folding is ASCII-only, and empty matches advance by one byte.
+Capture names also read one character per byte: the byte `FF` in a name is
+`ÿ`, a valid name character that capture-name maps report in UTF-8, while a
+UTF-8 encoded `ÿ` is the invalid `Ã¿`.
 Latin-1 patterns have no scan plan and do not generate bytecode.
 
 ## Supported constructs

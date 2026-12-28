@@ -67,8 +67,23 @@ public class TestRe2ErrorCode
         cases.add(new ErrorCase(new byte[] {'z', 'z', '\\', 'x', '{', '0', '0', (byte) 0xFF, '}'}, RegexpParseErrorCode.BAD_UTF8, new byte[0]));
         cases.add(new ErrorCase(new byte[] {'z', 'z', '(', '?', 'P', '<', 'n', 'a', 'm', 'e', (byte) 0xFF, '>', 'a', 'b', 'c', ')'}, RegexpParseErrorCode.BAD_UTF8, new byte[0]));
 
-        Re2.Options options = Re2.Options.defaults();
+        assertErrorCases(cases, Re2.Options.defaults());
+    }
 
+    @Test
+    public void testLatin1ErrorCodeAndArg()
+    {
+        List<ErrorCase> cases = new ArrayList<>();
+        // Upstream reads each Latin-1 byte as one character, so the UTF-8 encoding of ÿ is the
+        // two name characters Ã and ¿, and ² is not a name character.
+        cases.add(new ErrorCase(latin1Bytes("(?P<a\u00C3\u00BF>x)"), RegexpParseErrorCode.BAD_NAMED_CAPTURE, latin1Bytes("(?P<a\u00C3\u00BF>")));
+        cases.add(new ErrorCase(latin1Bytes("(?P<a\u00B2>x)"), RegexpParseErrorCode.BAD_NAMED_CAPTURE, latin1Bytes("(?P<a\u00B2>")));
+
+        assertErrorCases(cases, Re2.Options.latin1());
+    }
+
+    private static void assertErrorCases(List<ErrorCase> cases, Re2.Options options)
+    {
         for (ErrorCase test : cases) {
             assertThatThrownBy(() -> Re2.compile(Slices.wrappedBuffer(test.pattern()), options))
                     .as("expected parse failure for: %s", new String(test.pattern(), StandardCharsets.ISO_8859_1))
@@ -94,5 +109,10 @@ public class TestRe2ErrorCode
     private static byte[] utf8Bytes(String value)
     {
         return value.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] latin1Bytes(String value)
+    {
+        return value.getBytes(StandardCharsets.ISO_8859_1);
     }
 }
