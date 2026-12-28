@@ -498,7 +498,7 @@ public class TestExpressionAnalysis
         }
     }
 
-    // Reads the upstream pattern list the way TestUpstreamCompileDump does: comments are skipped
+    // Reads the upstream pattern list the way TestUpstreamCompile does: comments are skipped
     // and the empty pattern is kept.
     private static List<String> readPatterns(String resourcePath)
     {

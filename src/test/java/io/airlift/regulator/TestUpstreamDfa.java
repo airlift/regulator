@@ -562,7 +562,7 @@ public class TestUpstreamDfa
     ///
     /// @param n the length of substrings to cover (must be between 1 and 29)
     /// @return the De Bruijn string
-    private static String deBruijnString(int n)
+    static String deBruijnString(int n)
     {
         if (n < 1 || n > 29) {
             throw new IllegalArgumentException("n must be between 1 and 29");

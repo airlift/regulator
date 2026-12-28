@@ -20,12 +20,14 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Ported from upstream RE2: re2/testing/parse_test.cc.
-public class TestUpstreamParseDump
+public class TestUpstreamParse
 {
     private record Case(String pattern, String expectedDump) {}
 
@@ -346,6 +348,116 @@ public class TestUpstreamParseDump
         assertByteCases(cases);
     }
 
+    @Test
+    public void testUpstreamParseBadCases()
+    {
+        // Sourced from upstream re2/testing/parse_test.cc badtests[].
+        List<Slice> bad = new ArrayList<>();
+        for (String pattern : List.of(
+                "(",
+                ")",
+                "(a",
+                "(a|b|",
+                "(a|b",
+                "[a-z",
+                "([a-z)",
+                "x{1001}",
+                "(?P<name>a",
+                "(?P<name>",
+                "(?P<name",
+                "(?P<x y>a)",
+                "(?P<>a)",
+                "(?<name>a",
+                "(?<name>",
+                "(?<name",
+                "(?<x y>a)",
+                "(?<>a)",
+                "[a-Z]",
+                "(?i)[a-Z]",
+                "a{100000}",
+                "a{100000,}",
+                "((((((((((x{2}){2}){2}){2}){2}){2}){2}){2}){2}){2})",
+                "(((x{7}){11}){13})",
+                "\\Q\\E*")) {
+            bad.add(Slices.utf8Slice(pattern));
+        }
+        // The raw-byte cases: 0xFF alone, in a class, escaped in a class, and escaped.
+        bad.add(Slices.wrappedBuffer(new byte[] {(byte) 0xFF}));
+        bad.add(Slices.wrappedBuffer(new byte[] {'[', (byte) 0xFF, ']'}));
+        bad.add(Slices.wrappedBuffer(new byte[] {'[', '\\', (byte) 0xFF, ']'}));
+        bad.add(Slices.wrappedBuffer(new byte[] {'\\', (byte) 0xFF}));
+
+        for (Slice pattern : bad) {
+            for (int flags : new int[] {Regexp.PERL_EXTENSIONS, 0}) {
+                assertThatThrownBy(() -> RegexpParser.parse(pattern, flags))
+                        .as("expected invalid pattern %s with flags 0x%x", HexFormat.of().formatHex(pattern.getBytes()), flags)
+                        .isInstanceOf(RegexpParseException.class);
+            }
+        }
+    }
+
+    @Test
+    public void testUpstreamParseErrorArguments()
+    {
+        assertError("test(?P<name", RegexpParseErrorCode.BAD_NAMED_CAPTURE, "(?P<name");
+        assertError("test(?P<space bar>z)", RegexpParseErrorCode.BAD_NAMED_CAPTURE, "(?P<space bar>");
+        assertError("test(?<name", RegexpParseErrorCode.BAD_NAMED_CAPTURE, "(?<name");
+        assertError("test(?<space bar>z)", RegexpParseErrorCode.BAD_NAMED_CAPTURE, "(?<space bar>");
+
+        assertError("(?=foo).*", RegexpParseErrorCode.BAD_PERL_OP, "(?=");
+        assertError("(?!foo).*", RegexpParseErrorCode.BAD_PERL_OP, "(?!");
+        assertError("(?<=foo).*", RegexpParseErrorCode.BAD_PERL_OP, "(?<=");
+        assertError("(?<!foo).*", RegexpParseErrorCode.BAD_PERL_OP, "(?<!");
+    }
+
+    // Adapted from upstream RE2: re2/parse.cc and re2/testing/search_test.cc.
+    @Test
+    public void testOctalEscapes()
+    {
+        parse("\\141", Regexp.LIKE_PERL); // 'a'
+        parse("\\060", Regexp.LIKE_PERL); // '0'
+        parse("\\0600", Regexp.LIKE_PERL); // '0' + '0'
+        parse("\\608", Regexp.LIKE_PERL); // '0' + '8'
+        parse("\\01", Regexp.LIKE_PERL); // byte 1
+        parse("\\018", Regexp.LIKE_PERL); // byte 1 + '8'
+
+        // Single non-zero octal digit would be a backreference (unsupported), so it's a bad escape.
+        assertBadEscape("\\1", Regexp.LIKE_PERL);
+        assertBadEscape("\\1a", Regexp.LIKE_PERL);
+
+        // \400 is 256 in octal. This is allowed in UTF-8 mode but rejected in Latin-1 mode.
+        parse("\\400", Regexp.LIKE_PERL);
+        assertBadEscape("\\400", Regexp.LIKE_PERL | Regexp.LATIN1);
+    }
+
+    // Adapted from upstream RE2: re2/parse.cc and re2/testing/search_test.cc.
+    @Test
+    public void testHexEscapes()
+    {
+        parse("\\x61", Regexp.LIKE_PERL); // 'a'
+        parse("\\x{61}", Regexp.LIKE_PERL); // 'a'
+        parse("\\x{00000061}", Regexp.LIKE_PERL); // 'a'
+
+        // Reject values above the rune maximum for the configured encoding.
+        assertBadEscape("\\x{110000}", Regexp.LIKE_PERL);
+        assertBadEscape("\\x{100}", Regexp.LIKE_PERL | Regexp.LATIN1);
+    }
+
+    @Test
+    public void testUpstreamParseOnlyPerlAndOnlyPosixCases()
+    {
+        // Sourced from upstream re2/testing/parse_test.cc only_perl[].
+        for (String pattern : List.of("[a-b-c]", "\\Qabc\\E", "\\Q*+?{[\\E", "\\Q\\\\E", "\\Q\\\\\\E", "\\Q\\\\\\\\E", "\\Q\\\\\\\\\\E", "(?:a)", "(?P<name>a)", "(?<name>a)")) {
+            assertThatThrownBy(() -> parse(pattern, 0)).as("NoParseFlags should reject: %s", pattern).isInstanceOf(RegexpParseException.class);
+            assertThat(parse(pattern, Regexp.PERL_EXTENSIONS)).as("Perl extensions should accept: %s", pattern).isNotNull();
+        }
+        // Sourced from upstream re2/testing/parse_test.cc only_posix[].
+        for (String pattern : List.of("a++", "a**", "a?*", "a+*", "a{1}*")) {
+            assertThatThrownBy(() -> parse(pattern, Regexp.PERL_EXTENSIONS)).as("Perl extensions should reject: %s", pattern).isInstanceOf(RegexpParseException.class);
+            assertThat(parse(pattern, 0)).as("NoParseFlags should accept: %s", pattern).isNotNull();
+        }
+    }
+
     private static void assertCases(List<Case> cases, int flags, boolean testToString)
     {
         List<Regexp> regexps = new ArrayList<>(cases.size());
@@ -433,5 +545,21 @@ public class TestUpstreamParseDump
     {
         ParseResult result = RegexpParser.parse(pattern, flags);
         return result.regexp();
+    }
+
+    private static void assertError(String pattern, RegexpParseErrorCode expectedCode, String expectedErrorArg)
+    {
+        assertThatThrownBy(() -> parse(pattern, Regexp.LIKE_PERL))
+                .isInstanceOfSatisfying(RegexpParseException.class, parseException -> {
+                    assertThat(parseException.errorCode()).isEqualTo(expectedCode);
+                    assertThat(parseException.invalidPatternSegment().toStringUtf8()).isEqualTo(expectedErrorArg);
+                });
+    }
+
+    private static void assertBadEscape(String pattern, int flags)
+    {
+        assertThatThrownBy(() -> parse(pattern, flags))
+                .isInstanceOfSatisfying(RegexpParseException.class, parseException ->
+                        assertThat(parseException.errorCode()).isEqualTo(RegexpParseErrorCode.BAD_ESCAPE));
     }
 }

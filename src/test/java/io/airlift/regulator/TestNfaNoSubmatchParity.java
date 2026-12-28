@@ -20,15 +20,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 
 import java.nio.charset.StandardCharsets;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Random;
 
+import static io.airlift.regulator.GoldenJsonl.decodeHex;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestNfaNoSubmatchParity
 {
-    private static final HexFormat HEX_FORMAT = HexFormat.of();
     private static final int FLAGS = Regexp.LIKE_PERL | Regexp.LATIN1;
 
     @Test
@@ -277,11 +276,6 @@ public class TestNfaNoSubmatchParity
         Prog prog = Compiler.compile(parsed.regexp(), false, 0);
         assertThat(prog).as("compile: %s", pattern).isNotNull();
         return prog;
-    }
-
-    private static Slice decodeHex(String value)
-    {
-        return Slices.wrappedBuffer(value.equals("-") ? new byte[0] : HEX_FORMAT.parseHex(value));
     }
 
     private static Slice latin1(String value)
