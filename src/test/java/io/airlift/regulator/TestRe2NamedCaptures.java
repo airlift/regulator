@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,6 +119,24 @@ public class TestRe2NamedCaptures
         PatternInfo neverCapture = Re2.parse(utf8("(?P<name>a)(b)"), Re2.Options.defaults().setNeverCapture(true));
         assertThat(neverCapture.capturingGroupCount()).isZero();
         assertThat(neverCapture.namedCapturingGroups()).isEmpty();
+    }
+
+    @Test
+    public void testLatin1Names()
+    {
+        // Upstream converts a Latin-1 pattern to UTF-8 before it validates names, so each byte
+        // is one name character, and the name is reported in its UTF-8 form.
+        for (String name : List.of("a\u00FF", "a\u00E9")) {
+            Slice pattern = Slices.wrappedBuffer(("(?P<" + name + ">x)").getBytes(StandardCharsets.ISO_8859_1));
+            Re2 re = Re2.compile(pattern, Re2.Options.latin1());
+            assertThat(re.capturingGroupCount()).isEqualTo(1);
+            assertThat(re.namedCapturingGroups()).isEqualTo(Map.of(name, 1));
+            assertThat(re.capturingGroupNames()).isEqualTo(Map.of(1, name));
+
+            MatchResult match = re.matchesResult(utf8("x"));
+            assertThat(match).isNotNull();
+            assertThat(match.groupUtf8(name)).isEqualTo("x");
+        }
     }
 
     private static Slice utf8(String value)

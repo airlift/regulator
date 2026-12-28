@@ -749,9 +749,11 @@ final class RegexpParser
             }
 
             // Validate name runes now that we know it's syntactically terminated by the delimiter.
+            // Upstream converts a Latin-1 pattern to UTF-8 before parsing, so each Latin-1 byte
+            // is one name character, and the name is reported in its UTF-8 form.
             index = nameStart;
             while (index < nameEnd) {
-                int rune = readUtf8RuneInName();
+                int rune = readRune(flags);
                 if (!isValidCaptureNameRune(rune)) {
                     // Match upstream: error_arg is the full "(?P<...>" / "(?<...>" capture header.
                     throw error(RegexpParseErrorCode.BAD_NAMED_CAPTURE, Slices.wrappedBuffer(bytes, groupStart, (nameEnd - groupStart) + 1));
@@ -760,22 +762,10 @@ final class RegexpParser
             // Consume the delimiter.
             index = nameEnd + 1;
             hasCaptureNames = true;
+            if ((flags & Regexp.LATIN1) != 0) {
+                return Slices.utf8Slice(new String(bytes, nameStart, nameLength, StandardCharsets.ISO_8859_1));
+            }
             return Slices.wrappedBuffer(bytes, nameStart, nameLength);
-        }
-
-        private int readUtf8RuneInName()
-        {
-            long decoded = Utf8.decode(bytes, index, end);
-            int width = Utf8.decodedWidth(decoded);
-            if (width == 0) {
-                throw error(RegexpParseErrorCode.BAD_UTF8, null);
-            }
-            int codePoint = Utf8.decodedCodePoint(decoded);
-            if (width == 1 && codePoint == Utf8.RUNE_ERROR && (bytes[index] & 0xFF) >= 0x80) {
-                throw error(RegexpParseErrorCode.BAD_UTF8, null);
-            }
-            index += width;
-            return codePoint;
         }
 
         private static boolean isValidCaptureNameRune(int rune)
