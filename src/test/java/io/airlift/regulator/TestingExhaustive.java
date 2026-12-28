@@ -18,6 +18,7 @@ import io.airlift.slice.Slices;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +58,10 @@ final class TestingExhaustive
         gen.generate();
 
         StringGenerator strings = new StringGenerator(maxStrLen, alphabet);
+        List<Slice> texts = new ArrayList<>();
+        while (strings.hasNext()) {
+            texts.add(strings.next());
+        }
 
         Slice wrapperPrefix = null;
         Slice wrapperSuffix = null;
@@ -68,30 +73,34 @@ final class TestingExhaustive
             }
         }
 
-        List<String> failures = new ArrayList<>();
+        List<Slice> regexps = new ArrayList<>();
         for (Slice regexp : gen.regexps()) {
-            Slice testRegexp = regexp;
-            if (wrapperPrefix != null) {
-                testRegexp = Slices.wrappedBuffer(ByteArrays.concat(wrapperPrefix, regexp, wrapperSuffix));
-            }
-
-            Tester tester = new Tester(testRegexp, Tester.Config.fullMatrix());
-            if (tester.error()) {
-                failures.add("regexp=" + toUtf8(testRegexp) + " error: " + tester.failureMessage());
-                continue;
-            }
-
-            strings.reset();
-            while (strings.hasNext()) {
-                Slice text = strings.next();
-                if (!tester.testInput(text)) {
-                    failures.add("regexp=" + toUtf8(testRegexp) + " " + tester.failureMessage());
-                    break;
-                }
-            }
+            regexps.add(wrapperPrefix == null ? regexp : Slices.wrappedBuffer(ByteArrays.concat(wrapperPrefix, regexp, wrapperSuffix)));
         }
 
+        // The regexps are independent, so they run in parallel; the ordered stream keeps the
+        // failures in generator order.
+        List<String> failures = regexps.parallelStream()
+                .map(regexp -> failure(regexp, texts))
+                .filter(Objects::nonNull)
+                .toList();
+
         assertThat(failures).isEmpty();
+    }
+
+    // Returns null when every text agrees.
+    private static String failure(Slice regexp, List<Slice> texts)
+    {
+        Tester tester = new Tester(regexp, Tester.Config.fullMatrix());
+        if (tester.error()) {
+            return "regexp=" + toUtf8(regexp) + " error: " + tester.failureMessage();
+        }
+        for (Slice text : texts) {
+            if (!tester.testInput(text)) {
+                return "regexp=" + toUtf8(regexp) + " " + tester.failureMessage();
+            }
+        }
+        return null;
     }
 
     private static String toUtf8(Slice bytes)
