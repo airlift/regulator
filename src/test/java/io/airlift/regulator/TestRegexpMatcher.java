@@ -28,6 +28,7 @@ import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static io.airlift.regulator.TestDfaCountMatches.stateExplosionInput;
 import static io.airlift.regulator.TestingPatternShapes.assertNoProgramSearch;
 import static io.airlift.regulator.TestingPatternShapes.assertProgramSearchUnless;
 import static java.nio.charset.StandardCharsets.US_ASCII;
@@ -282,17 +283,6 @@ public class TestRegexpMatcher
         assertThatThrownBy(() -> matcher.group(1))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("group index out of range: 1");
-    }
-
-    private static byte[] stateExplosionInput(int length)
-    {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
-        }
-        return input;
     }
 
     @Test

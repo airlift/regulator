@@ -15,15 +15,21 @@ package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD;
 
-public class TestCompilerDominatorElision
+public class TestCompiler
 {
+    // The class compiles to 67 instructions before flattening.
+    private static final long MINIMUM_PROGRAM_MEMORY = Compiler.PROGRAM_OVERHEAD_BYTES + 67L * Compiler.UNFLATTENED_INSTRUCTION_BYTES;
+
     @Test
     public void testLargeLiteralAlternationUsesDominatorFreeRoute()
     {
@@ -115,6 +121,29 @@ public class TestCompilerDominatorElision
         assertThat(structure.dominatorEdgesScanned()).isLessThanOrEqualTo(2L * programSize);
     }
 
+    @Test
+    @Timeout(value = 5, threadMode = SEPARATE_THREAD)
+    public void testCompilingRepeatedUtf8DotIsLinear()
+    {
+        // This used to hang while compiling "^.........$" (nine dots) in UTF-8 mode.
+        for (String pattern : List.of("^.$", "^..$", "^...$", "^....$", "^.........$")) {
+            Prog program = Compiler.compile(RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp(), false, 0);
+            assertThat(program.size()).as(pattern).isGreaterThan(0);
+        }
+    }
+
+    @Test
+    public void testUnicodeCharacterClassMemoryBudget()
+    {
+        Regexp regexp = unicodeCharacterClass();
+
+        for (boolean reversed : new boolean[] {false, true}) {
+            assertThatThrownBy(() -> Compiler.compile(regexp, reversed, MINIMUM_PROGRAM_MEMORY - 1))
+                    .isInstanceOf(RegexpCompileMemoryLimitException.class);
+            assertThat(Compiler.compile(regexp, reversed, MINIMUM_PROGRAM_MEMORY).size()).isEqualTo(44);
+        }
+    }
+
     private static String largeAlternation(String... leadingAlternatives)
     {
         StringBuilder pattern = new StringBuilder();
@@ -184,5 +213,32 @@ public class TestCompilerDominatorElision
                 forwardMemory,
                 Compiler.CompileStage.OPTIMIZED);
         return Compiler.shouldSkipDominatorPass(normalized, false, optimized.size());
+    }
+
+    private static Regexp unicodeCharacterClass()
+    {
+        RuneRange[] ranges = {
+                new RuneRange(0x80, 0xBF),
+                new RuneRange(0x100, 0x17F),
+                new RuneRange(0x180, 0x24F),
+                new RuneRange(0x370, 0x3FF),
+                new RuneRange(0x400, 0x4FF),
+                new RuneRange(0x500, 0x52F),
+                new RuneRange(0x590, 0x5FF),
+                new RuneRange(0x600, 0x6FF),
+                new RuneRange(0x900, 0x97F),
+                new RuneRange(0x3040, 0x309F),
+                new RuneRange(0x30A1, 0x30FF),
+                new RuneRange(0x4E00, 0x9FFF),
+                new RuneRange(0x10000, 0x100FF),
+                new RuneRange(0x10400, 0x1044F),
+                new RuneRange(0x1F300, 0x1F5FF),
+                new RuneRange(0x20000, 0x2A6DF),
+        };
+        int runeCount = 0;
+        for (RuneRange range : ranges) {
+            runeCount += range.high() - range.low() + 1;
+        }
+        return Regexp.charClass(Regexp.LIKE_PERL, new CharClass(false, runeCount, ranges));
     }
 }

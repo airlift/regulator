@@ -16,8 +16,6 @@ package io.airlift.regulator;
 import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
-import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -33,6 +31,7 @@ import static io.airlift.regulator.Dfa.DfaInstance.TestingFailurePoint.STATE_DAT
 import static io.airlift.regulator.Dfa.DfaInstance.TestingFailurePoint.STATE_REFERENCE_ARRAY_GROWTH;
 import static io.airlift.regulator.Dfa.DfaInstance.TestingFailurePoint.STATE_REFERENCE_ROW_ALLOCATION;
 import static io.airlift.regulator.Dfa.DfaInstance.TestingFailurePoint.TRANSITION_ARRAY_GROWTH;
+import static io.airlift.regulator.TestDfaCountMatches.stateExplosionInput;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -247,17 +246,6 @@ public class TestDfaFailureAtomicity
         finally {
             task.cancel(false);
         }
-    }
-
-    private static byte[] stateExplosionInput(int length)
-    {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(StandardCharsets.US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
-        }
-        return input;
     }
 
     private record Fixture(Prog program, Dfa.DfaInstance dfa, Slice input) {}

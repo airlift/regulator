@@ -1969,21 +1969,22 @@ public class TestDfaCountMatches
         return offsets;
     }
 
-    private static byte[] stateExplosionInput(int length)
+    /// Short words of the letters a to t, digits, and punctuation, with an x every 997 bytes.
+    static byte[] stateExplosionInput(int length)
     {
         return stateExplosionInput(length, 997);
     }
 
-    // Random text with an x, which can end a match, every `xSpacing` bytes. With a spacing of 64,
-    // finds over it are short searches, which build the pointer table, and each adds few enough
-    // states to reset the DFA at most once.
-    private static byte[] stateExplosionInput(int length, int xSpacing)
+    /// Random text with an x, which can end a match, every `xSpacing` bytes, or none when the
+    /// spacing is not positive. With a spacing of 64, finds over it are short searches, which build
+    /// the pointer table, and each adds few enough states to reset the DFA at most once.
+    static byte[] stateExplosionInput(int length, int xSpacing)
     {
         Random random = new Random(42);
         byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
         byte[] input = new byte[length];
         for (int index = 0; index < input.length; index++) {
-            input[index] = index % xSpacing == xSpacing - 1 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
+            input[index] = xSpacing > 0 && index % xSpacing == xSpacing - 1 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
         }
         return input;
     }

@@ -25,11 +25,11 @@ import java.util.stream.Stream;
 
 import static io.airlift.regulator.Dfa.DfaInstance.Kind.FIRST_MATCH;
 import static io.airlift.regulator.Dfa.DfaInstance.Kind.LONGEST_MATCH;
+import static io.airlift.regulator.TestDfaCountMatches.stateExplosionInput;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static java.lang.Math.toIntExact;
-import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -305,7 +305,7 @@ public class TestDfaRetainedState
         for (int textSize : new int[] {1_538, 16_384}) {
             int expectedStateCount = textSize == 1_538 ? 1_536 : 3_980;
             Re2 pattern = Re2.compile(Slices.utf8Slice(STATE_GROWTH), Re2.Options.latin1().setMaxMemory(STATE_GROWTH_FILL_MEMORY));
-            Slice text = Slices.wrappedBuffer(stateGrowthText(textSize));
+            Slice text = Slices.wrappedBuffer(stateExplosionInput(textSize));
             RegexpMatcher matcher = pattern.matcher(text);
             if (textSize == 1_538) {
                 assertThat(matcher.find()).isFalse();
@@ -349,7 +349,7 @@ public class TestDfaRetainedState
         // holds the doubling without a reset, and the charge grows by exactly the retained bytes
         // the new table and state add. A second DFA built the same way grows the same way.
         for (int attempt = 0; attempt < 2; attempt++) {
-            byte[] input = stateGrowthText(1_539);
+            byte[] input = stateExplosionInput(1_539);
             Re2 pattern = Re2.compile(Slices.utf8Slice(STATE_GROWTH), Re2.Options.latin1().setMaxMemory(4L << 20));
             assertThat(pattern.matcher(Slices.wrappedBuffer(input, 0, 1_538)).find()).isFalse();
             Dfa.DfaInstance dfa = pattern.forwardProgramForDiagnostics().getCachedDfa(FIRST_MATCH);
@@ -582,25 +582,7 @@ public class TestDfaRetainedState
     // new state.
     private static Slice unmatchedStateExplosionText(int length)
     {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = alphabet[random.nextInt(alphabet.length)];
-        }
-        return Slices.wrappedBuffer(input);
-    }
-
-    // Like unmatchedStateExplosionText, but with an x, which can end a match, every 997 bytes.
-    private static byte[] stateGrowthText(int length)
-    {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
-        }
-        return input;
+        return Slices.wrappedBuffer(stateExplosionInput(length, 0));
     }
 
     private static Object[] grownRowReachableFrom(Dfa.CacheTables tables, int nextSize)

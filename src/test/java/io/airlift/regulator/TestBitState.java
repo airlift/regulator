@@ -23,7 +23,7 @@ import java.lang.reflect.Field;
 import static io.airlift.regulator.Re2BenchmarkRunner.compileProg;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestBitStateWorkspace
+public class TestBitState
 {
     @Test
     public void testScratchStorageIsReusedAndReset()
