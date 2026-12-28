@@ -712,7 +712,9 @@ public class TestScanKernel
     /// every group to give exactly the result of `expected` on each source. Positions start at
     /// the first two code points and one past the source's byte length, and replacement
     /// templates reference no group, the first, and all of them. With `attempts`, the generated
-    /// attempt must also give the interpreter's raw result at every start.
+    /// attempt must also give the interpreter's raw result at every start. Matcher calls that
+    /// throw, on groups out of range or with no current match, are compared only on the first
+    /// matching source and the first other source.
     private static void verifySameOperations(String description, TrinoRegexp actual, TrinoRegexp expected, List<Slice> sources, boolean attempts)
             throws Throwable
     {
@@ -723,9 +725,16 @@ public class TestScanKernel
             allGroups.append('$').append(group).append('|');
         }
         List<Slice> replacements = List.of(utf8Slice("<>"), utf8Slice(groupCount == 0 ? "<$0>" : "<$1>"), utf8Slice(allGroups.append('>').toString()));
+        // Each exception fills a stack trace, so only two sources trace the calls that throw
+        boolean tracedMatchingExceptions = false;
+        boolean tracedOtherExceptions = false;
         for (Slice source : sources) {
             String sourceDescription = description + " on " + HexFormat.of().formatHex(source.getBytes());
-            assertThat(actual.contains(source)).as(sourceDescription).isEqualTo(expected.contains(source));
+            boolean contains = expected.contains(source);
+            assertThat(actual.contains(source)).as(sourceDescription).isEqualTo(contains);
+            boolean traceExceptions = contains ? !tracedMatchingExceptions : !tracedOtherExceptions;
+            tracedMatchingExceptions |= contains;
+            tracedOtherExceptions |= !contains;
             long count = expected.count(source);
             assertThat(actual.count(source)).as(sourceDescription).isEqualTo(count);
             for (long start : positionStarts(source)) {
@@ -745,7 +754,7 @@ public class TestScanKernel
                 assertThat(replaceOutcome(() -> actual.replace(source, callback))).as(sourceDescription).isEqualTo(replaceOutcome(() -> expected.replace(source, callback)));
             }
             for (int retained : new int[] {0, groupCount}) {
-                assertThat(matcherTrace(actual, retained, source)).as(sourceDescription).containsExactlyElementsOf(matcherTrace(expected, retained, source));
+                assertThat(matcherTrace(actual, retained, source, traceExceptions)).as(sourceDescription).containsExactlyElementsOf(matcherTrace(expected, retained, source, traceExceptions));
             }
             if (attempts) {
                 verifySameAttempts(sourceDescription, actual.attemptHandleForDiagnostics(), expected.re2().scanPlan(), source, groupCount);
@@ -777,20 +786,25 @@ public class TestScanKernel
         }
     }
 
-    /// Returns what a matcher retaining `retained` groups reports: each group's start, end,
-    /// and text, or the exception it throws, before the first find, after each find, after the
-    /// last, and again after a reset.
-    private static List<String> matcherTrace(TrinoRegexp regexp, int retained, Slice source)
+    /// Returns what a matcher retaining `retained` groups reports: each group's start, end, and
+    /// text after each find that matches, and the same again after a reset. With `exceptions`,
+    /// it also reports the groups before the first find, after the find that fails, and out of
+    /// range, as the exception each call throws.
+    private static List<String> matcherTrace(TrinoRegexp regexp, int retained, Slice source, boolean exceptions)
     {
         TrinoRegexpMatcher matcher = regexp.matcher(source, retained);
         List<String> trace = new ArrayList<>();
         trace.add("groupCount " + matcher.groupCount());
-        traceGroups(trace, matcher, retained);
+        if (exceptions) {
+            traceGroups(trace, matcher, retained, true);
+        }
         for (int round = 0; round < 2; round++) {
             while (true) {
                 boolean found = matcher.find();
                 trace.add("find " + found);
-                traceGroups(trace, matcher, retained);
+                if (found || exceptions) {
+                    traceGroups(trace, matcher, retained, exceptions);
+                }
                 if (!found) {
                     break;
                 }
@@ -802,9 +816,11 @@ public class TestScanKernel
         return trace;
     }
 
-    private static void traceGroups(List<String> trace, TrinoRegexpMatcher matcher, int retained)
+    private static void traceGroups(List<String> trace, TrinoRegexpMatcher matcher, int retained, boolean outOfRange)
     {
-        for (int group = -1; group <= retained + 1; group++) {
+        int first = outOfRange ? -1 : 0;
+        int last = outOfRange ? retained + 1 : retained;
+        for (int group = first; group <= last; group++) {
             int index = group;
             trace.add(group + " matched " + outcome(() -> matcher.matched(index)));
             trace.add(group + " start " + outcome(() -> matcher.start(index)));
