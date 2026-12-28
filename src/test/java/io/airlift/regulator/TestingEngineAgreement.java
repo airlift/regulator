@@ -77,10 +77,10 @@ final class TestingEngineAgreement
                             int[] onePass = slots == 0 ? null : new int[slots];
                             int[] reference = slots == 0 ? null : new int[slots];
                             boolean expected = program.canBitState() ? BitState.search(program, context, start, end, true, matchKind, reference) : Nfa.search(program, context, start, end, true, matchKind, reference);
-                            String description = "%s on %s [%s, %s) %s, %s slots, %s".formatted(pattern, hex, start, end, matchKind, slots, label);
-                            assertThat(OnePass.search(program, context, start, end, true, matchKind, onePass)).as(description).isEqualTo(expected);
+                            // AssertJ formats the description only when the assertion fails
+                            assertThat(OnePass.search(program, context, start, end, true, matchKind, onePass)).as("%s on %s [%s, %s) %s, %s slots, %s", pattern, hex, start, end, matchKind, slots, label).isEqualTo(expected);
                             if (expected && slots != 0) {
-                                assertThat(onePass).as(description).containsExactly(reference);
+                                assertThat(onePass).as("%s on %s [%s, %s) %s, %s slots, %s", pattern, hex, start, end, matchKind, slots, label).containsExactly(reference);
                             }
                         }
                     }
