@@ -144,6 +144,21 @@ public class TestCompiler
         }
     }
 
+    @Test
+    public void testCountedRepetitionCompilesWithoutLoop()
+    {
+        // A counted repetition compiles without a loop, so in a longest-match reverse search of a
+        // program that cannot match empty, no state matches on a self-loop.
+        Prog counted = Compiler.compile(RegexpParser.parse(utf8Slice("(?s:.){1,12}"), Regexp.LIKE_PERL).regexp(), true, 0);
+        Prog repeated = Compiler.compile(RegexpParser.parse(utf8Slice("(?s:.)+"), Regexp.LIKE_PERL).regexp(), true, 0);
+
+        assertThat(counted.hasLoop()).isFalse();
+        assertThat(repeated.hasLoop()).isTrue();
+        // A Java count of a body that can match empty stays counted, and an unbounded one loops on
+        // its last copy.
+        assertThat(JavaRegexp.compile(utf8Slice("(?:a?b?){2,}c")).forwardProgramForDiagnostics().hasLoop()).isTrue();
+    }
+
     private static String largeAlternation(String... leadingAlternatives)
     {
         StringBuilder pattern = new StringBuilder();

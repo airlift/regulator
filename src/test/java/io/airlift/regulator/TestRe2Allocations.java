@@ -13,13 +13,11 @@
  */
 package io.airlift.regulator;
 
-import com.sun.management.ThreadMXBean;
 import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
-import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,6 +30,8 @@ import java.util.stream.IntStream;
 import static io.airlift.regulator.TestingAllocations.MAXIMUM_WINDOW_RUNS;
 import static io.airlift.regulator.TestingAllocations.assertAllocatesAtMostOnceCompiled;
 import static io.airlift.regulator.TestingAllocations.assertAllocatesNothingOnceCompiled;
+import static io.airlift.regulator.TestingAllocations.minimumAllocatedBytes;
+import static io.airlift.regulator.TestingAllocations.threadAllocatedBytes;
 import static io.airlift.regulator.TestingPatternShapes.shape;
 import static io.airlift.regulator.TrinoLikePattern.Plan.CONTAINS;
 import static io.airlift.regulator.TrinoLikePattern.Plan.LITERAL_GAPS;
@@ -44,10 +44,6 @@ public class TestRe2Allocations
     @Test
     public void testBooleanPlansDoNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         Re2 contains = Re2.compile(Slices.utf8Slice("(?s:.*foo.*)"));
         Re2 literal = Re2.compile(Slices.utf8Slice("foo"));
         Re2 normalizedLiteral = Re2.compile(Slices.utf8Slice("foo{1}"));
@@ -109,10 +105,6 @@ public class TestRe2Allocations
     @Test
     public void testBooleanDfaSearchDoesNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         Re2 pattern = Re2.compile(Slices.utf8Slice("([a-z]+)-([0-9]+)"));
         Slice source = Slices.utf8Slice("................................................................");
 
@@ -136,10 +128,6 @@ public class TestRe2Allocations
     @Test
     public void testDfaBudgetBelowMinimumDoesNotBuildDfaPerSearch()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // At 5,120 bytes the forward DFA gets less than its minimum. At the first budget that
         // reaches the minimum, which depends on the VM's layout, it gets its minimum but not its
         // start-byte tables, so the DFA fails to initialize. Either way counting runs on the NFA.
@@ -161,10 +149,9 @@ public class TestRe2Allocations
                 if (maxMemory == 5120) {
                     // Below its minimum, the first lookup rejects the DFA before it builds the
                     // work queues a failed DFA would rebuild on every search.
-                    long threadId = Thread.currentThread().threadId();
-                    long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+                    long allocatedBefore = threadAllocatedBytes();
                     Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-                    long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+                    long allocatedBytes = threadAllocatedBytes() - allocatedBefore;
                     assertThat(dfa).isNull();
                     assertThat(allocatedBytes).as("first DFA lookup").isLessThan(1024);
                 }
@@ -221,10 +208,6 @@ public class TestRe2Allocations
     @Test
     public void testLiteralSetFindDoesNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // A dictionary of more than 64 words, under a budget too small for the longest-match DFA
         // beside its literal set, finds on the set. The ordinary engine would build a DFA that
         // cannot initialize on every call and then search without it, allocating both times.
@@ -287,10 +270,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoBeginLineCountDoesNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         TrinoRegexp pattern = TrinoRegexp.compile(Slices.utf8Slice("(?m)^[a-z]+"));
         TrinoRegexp emptyPattern = TrinoRegexp.compile(Slices.utf8Slice("(?m)^"));
         Slice source = Slices.utf8Slice("one\ntwo\n");
@@ -315,10 +294,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoReplaceWithoutMatchAllocatesNoTemplate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         TrinoRegexp pattern = TrinoRegexp.compile(Slices.utf8Slice("qqq"));
         Slice source = Slices.utf8Slice("The quick brown fox jumps over the lazy dog");
         Slice replacement = Slices.utf8Slice("<$0>");
@@ -344,10 +319,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoReplaceReusesParsedTemplate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         TrinoRegexp pattern = TrinoRegexp.compile(Slices.utf8Slice("[,;]"));
         Slice source = Slices.utf8Slice("alpha,beta");
         Slice replacement = Slices.utf8Slice("-".repeat(TrinoReplacementPlan.MAXIMUM_CACHED_REPLACEMENT_LENGTH));
@@ -376,10 +347,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoDenseReplaceBoundsMatchRecords()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         Slice source = Slices.utf8Slice("a".repeat(1 << 18));
         long sourceLength = source.length();
         // Geometric output growth allocates under four times the result plus the bounded records.
@@ -394,10 +361,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoDenseReplaceOutputFollowsResultLength()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // Each match in the dense prefix is written straight to the output buffer; the final match
         // then deletes the long tail, so the result is only the prefix's unmatched bytes.
         Slice source = Slices.utf8Slice("xa".repeat(2049) + "b".repeat(1 << 20));
@@ -475,10 +438,6 @@ public class TestRe2Allocations
     @Test
     public void testScanPlanCountHandoffAllocatesOncePerCall()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // Each of the three searches hands off to the ordinary engine, which reports the match end
         // in group storage. A count call allocates that storage once, an int[2] of 24 bytes with
         // compressed class pointers, rather than once per handoff.
@@ -552,33 +511,9 @@ public class TestRe2Allocations
         return program.dfaMemory() / 2 >= Dfa.DfaInstance.minimumMemory(program, Dfa.DfaInstance.Kind.FIRST_MATCH);
     }
 
-    /// Runs `operations` three times, checks each result, and returns the fewest bytes the
-    /// current thread allocated in one run. An allocation per operation appears in every run. A
-    /// one-time allocation does not: when a counter overflow requests a C2 compile, the compile
-    /// broker loads the method's signature classes on the requesting thread, which can add tens of
-    /// kilobytes to one run.
-    private static long minimumAllocatedBytes(long expectedResult, LongSupplier operations)
-    {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        long threadId = Thread.currentThread().threadId();
-        long minimumAllocatedBytes = Long.MAX_VALUE;
-        for (int run = 0; run < 3; run++) {
-            long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
-            long result = operations.getAsLong();
-            long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
-            assertThat(result).isEqualTo(expectedResult);
-            minimumAllocatedBytes = Math.min(minimumAllocatedBytes, allocatedBytes);
-        }
-        return minimumAllocatedBytes;
-    }
-
     @Test
     public void testTrinoLikePlansDoNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         for (boolean generateBytecode : new boolean[] {false, true}) {
             TrinoLikePattern.Options options = TrinoLikePattern.Options.defaults().setGenerateBytecode(generateBytecode);
             TrinoLikePattern contains = TrinoLikePattern.compile(Slices.utf8Slice("%needle%"), options);
@@ -646,10 +581,6 @@ public class TestRe2Allocations
     @Test
     public void testTinyCallerBufferCaptureDoesNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         Re2 pattern = Re2.compile(Slices.utf8Slice("([a-z]+)-([0-9]+)"));
         Slice source = Slices.utf8Slice("................abc-123.........................................");
         int[] groups = new int[6];
@@ -675,10 +606,6 @@ public class TestRe2Allocations
     @Test
     public void testOversizedCallerBufferTracksOnlyPatternGroups()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // The capture engines sized their state by the caller's buffer, so about 200,000 extra pairs
         // past the pattern's one group cost megabytes of capture slots on every search.
         Re2 pattern = Re2.compile(Slices.utf8Slice("((?:a|ab)*b)"));
@@ -756,10 +683,9 @@ public class TestRe2Allocations
         Re2 belowSurviving = Re2.compile(Slices.utf8Slice("(q){0}".repeat(4_000) + "(a)"), Re2.Options.defaults().setMaxMemory(4_847));
         int[] belowSurvivingGroups = new int[8_006];
         Arrays.fill(belowSurvivingGroups, sentinel);
-        long threadId = Thread.currentThread().threadId();
-        long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        long allocatedBefore = threadAllocatedBytes();
         boolean belowSurvivingMatched = belowSurviving.matchesInto(Slices.EMPTY_SLICE, belowSurvivingGroups);
-        long belowSurvivingAllocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        long belowSurvivingAllocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(belowSurvivingMatched).isFalse();
         assertThat(belowSurvivingAllocatedBytes).isLessThanOrEqualTo(tightForwardMemory);
         assertThat(belowSurvivingGroups).containsOnly(-1);
@@ -769,14 +695,14 @@ public class TestRe2Allocations
         Slice belowSurvivingSource = Slices.utf8Slice("a");
         int[] exactGroups = new int[8_004];
         assertThat(belowSurviving.findInto(belowSurvivingSource, exactGroups)).isTrue();
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         boolean exactMatched = belowSurviving.findInto(belowSurvivingSource, exactGroups);
-        long exactAllocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        long exactAllocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(exactMatched).isTrue();
         Arrays.fill(belowSurvivingGroups, sentinel);
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         belowSurvivingMatched = belowSurviving.findInto(belowSurvivingSource, belowSurvivingGroups);
-        belowSurvivingAllocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        belowSurvivingAllocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(belowSurvivingMatched).isTrue();
         assertThat(belowSurvivingAllocatedBytes).isLessThanOrEqualTo(exactAllocatedBytes + 64);
         int[] belowSurvivingExpected = new int[8_006];
@@ -792,9 +718,9 @@ public class TestRe2Allocations
         // tracks only group zero.
         Re2 removedGroups = Re2.compile(Slices.utf8Slice("(a){0}".repeat(4_000) + "^"), Re2.Options.defaults().setMaxMemory(4_847));
         int[] removedGroupsOffsets = new int[8_004];
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         boolean removedGroupsFound = removedGroups.findInto(Slices.EMPTY_SLICE, removedGroupsOffsets);
-        long removedGroupsAllocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        long removedGroupsAllocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(removedGroupsFound).isTrue();
         assertThat(removedGroupsAllocatedBytes).isLessThanOrEqualTo(tightForwardMemory);
         int[] removedGroupsExpected = new int[8_004];
@@ -807,10 +733,6 @@ public class TestRe2Allocations
     @Test
     public void testCaptureSearchStaysWithinForwardShare()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // (a?) repeated 2,000 times on 2,000 a's holds about 6,000 capture threads, each with all
         // 4,002 slots: about 96 MB of slots a search, past a 96 MiB budget's 64 MiB forward share.
         // At 4,000 repetitions under that budget, or 1,500 under the default, the forward DFA's
@@ -841,12 +763,11 @@ public class TestRe2Allocations
                 new CaptureSearch("Trino regexp_extract", trino.re2().forwardProgramForDiagnostics(), () -> trino.extract(text, groups), Slices.utf8Slice("a")));
 
         long forwardMemory = CompiledPattern.forwardMemory(maxMemory);
-        long threadId = Thread.currentThread().threadId();
         for (CaptureSearch search : searches) {
             assertThat(search.search().get()).as(search.name()).isEqualTo(search.expected());
-            long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+            long allocatedBefore = threadAllocatedBytes();
             Object result = search.search().get();
-            long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+            long allocatedBytes = threadAllocatedBytes() - allocatedBefore;
             assertThat(result).as(search.name()).isEqualTo(search.expected());
             // The slack covers what the call allocates beside the capture search: the matcher or
             // result, its group array, and this test's copy of the offsets.
@@ -857,26 +778,21 @@ public class TestRe2Allocations
     @Test
     public void testBitStateStaysWithinForwardShare()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         // On a's, each position pushes five BitState jobs that stay on the stack until the match
         // ends. At the 419,429 bytes the bitmap alone allowed under a 96 MiB budget, a fresh
         // matcher's direct BitState capture took 67 MB, past that budget's 64 MiB forward share.
         Slice pattern = Slices.utf8Slice("(?:(a)|a)*");
         Re2.Options options = Re2.Options.defaults().setMaxMemory(96L << 20);
         long forwardMemory = CompiledPattern.forwardMemory(options.maxMemory());
-        long threadId = Thread.currentThread().threadId();
 
         // An anchored search still takes the longest text BitState accepts, and allocates within
         // the share. An unanchored search takes a shorter text.
         Re2 edge = Re2.compile(pattern, options);
         int edgeLength = edge.forwardProgramForDiagnostics().anchoredBitStateTextMaxSize();
         RegexpMatcher edgeMatcher = edge.matcher(Slices.utf8Slice("a".repeat(edgeLength)));
-        long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        long allocatedBefore = threadAllocatedBytes();
         boolean edgeMatched = edgeMatcher.matches();
-        long allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        long allocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(edgeMatched).isTrue();
         assertThat(edgeMatcher.bitStateWorkspaceInitializedForDiagnostics()).isTrue();
         assertThat(edge.isReverseProgramComputed()).isFalse();
@@ -897,9 +813,9 @@ public class TestRe2Allocations
         assertThat(exactShare.canUseDirectBitStateCapture(exactShare.forwardProgramForDiagnostics(), exactShareLength + 1, 2)).isFalse();
         assertThat(Re2.compile(pattern, exactShareOptions).matcher(exactShareText).find()).isTrue();
         RegexpMatcher exactShareMatcher = exactShare.matcher(exactShareText);
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         boolean exactShareFound = exactShareMatcher.find();
-        allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        allocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(exactShareFound).isTrue();
         assertThat(allocatedBytes).isLessThanOrEqualTo(exactForwardMemory);
 
@@ -908,9 +824,9 @@ public class TestRe2Allocations
         Slice text = Slices.utf8Slice("a".repeat(419_429));
         assertThat(longer.canUseDirectBitStateCapture(longer.forwardProgramForDiagnostics(), text.length(), 2)).isFalse();
         RegexpMatcher matcher = longer.matcher(text);
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         int[] offsets = matcherOffsets(matcher, 1);
-        allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        allocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(offsets).containsExactly(0, 419_429, 419_428, 419_429);
         assertThat(allocatedBytes).isLessThanOrEqualTo(forwardMemory);
 
@@ -921,9 +837,9 @@ public class TestRe2Allocations
         Re2 removedGroups = Re2.compile(Slices.utf8Slice("(?:(a)|a)*(?:" + "(b)".repeat(2_000) + "){0}"), Re2.Options.defaults().setMaxMemory(8_192));
         assertThat(removedGroups.forwardProgramForDiagnostics().captureSlotCount()).isEqualTo(4);
         RegexpMatcher removedGroupsMatcher = removedGroups.matcher(Slices.utf8Slice("a"));
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         boolean removedGroupsMatched = removedGroupsMatcher.matches();
-        allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        allocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(removedGroupsMatched).isTrue();
         assertThat(allocatedBytes).isLessThanOrEqualTo(smallForwardMemory);
         assertThat(removedGroupsMatcher.group(1)).isEqualTo(Slices.utf8Slice("a"));
@@ -939,9 +855,9 @@ public class TestRe2Allocations
         assertThat(allRemoved.forwardProgramForDiagnostics().captureSlotCount()).isEqualTo(2);
         int[] allRemovedGroups = new int[8_002];
         assertThat(Re2.compile(allRemovedPattern, Re2.Options.defaults().setMaxMemory(4_415)).findInto(Slices.EMPTY_SLICE, new int[8_002])).isTrue();
-        allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+        allocatedBefore = threadAllocatedBytes();
         boolean allRemovedFound = allRemoved.findInto(Slices.EMPTY_SLICE, allRemovedGroups);
-        allocatedBytes = threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore;
+        allocatedBytes = threadAllocatedBytes() - allocatedBefore;
         assertThat(allRemovedFound).isTrue();
         assertThat(allocatedBytes).isLessThanOrEqualTo(tightForwardMemory);
         int[] expectedGroups = new int[8_002];
@@ -976,18 +892,14 @@ public class TestRe2Allocations
         assertThat(regionProgram.bitStateJobsPerPosition()).isEqualTo(19);
         long regionSearchBytes = BitState.searchBytes(regionProgram, regionProgram.captureSlotCount(), 4);
         Slice regionText = Slices.utf8Slice("zaaaaz");
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-        long threadId = Thread.currentThread().threadId();
         // The fewest bytes over three fresh matchers leaves out one-time allocation, such as the
         // tables a program's first search builds.
         long regionAllocatedBytes = Long.MAX_VALUE;
         for (int run = 0; run < 3; run++) {
             RegexpMatcher regionMatcher = region.matcher(regionText).reset(regionText, 1, 5);
-            long allocatedBefore = threadBean.getThreadAllocatedBytes(threadId);
+            long allocatedBefore = threadAllocatedBytes();
             boolean regionFound = regionMatcher.find();
-            regionAllocatedBytes = Math.min(regionAllocatedBytes, threadBean.getThreadAllocatedBytes(threadId) - allocatedBefore);
+            regionAllocatedBytes = Math.min(regionAllocatedBytes, threadAllocatedBytes() - allocatedBefore);
             assertThat(regionFound).isTrue();
             assertThat(regionMatcher.bitStateWorkspaceInitializedForDiagnostics()).isTrue();
         }

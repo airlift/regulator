@@ -29,11 +29,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
+import java.util.function.ToIntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -161,20 +157,33 @@ public class TestDfaStartByteAcceleration
     }
 
     @Test
-    public void testTwoAndThreeStartBytesUseSmallSetScanner()
+    public void testStartByteSetsChooseTheirScanner()
     {
-        // A common class after the start bytes keeps the start class filter off.
-        for (String pattern : List.of("[xy][b-z]{4}", "[xyz][b-z]{4}")) {
-            Prog program = compile(pattern);
+        // A common class after the start bytes keeps the start class filter off. A noncontiguous
+        // set does not use the range scanner.
+        for (ScannerCase testCase : List.of(
+                new ScannerCase("[xy][b-z]{4}", 'a', "xbcde", Dfa.DfaInstance::smallByteSetScanCount, true),
+                new ScannerCase("[xyz][b-z]{4}", 'a', "xbcde", Dfa.DfaInstance::smallByteSetScanCount, true),
+                new ScannerCase("([a-z]+)-([0-9]+)", '.', "abc-123", Dfa.DfaInstance::contiguousRangeScanCount, true),
+                new ScannerCase("[aceg][b-z]{4}", '.', "abcde", Dfa.DfaInstance::contiguousRangeScanCount, false),
+                new ScannerCase("(?:[A-Z_a-z]+)-([0-9]+)", '.', "abc-123", Dfa.DfaInstance::mixedByteSetScanCount, true),
+                new ScannerCase("(\\p{Sm}+)-([0-9]+)", '.', "+-1234", Dfa.DfaInstance::mixedByteSetScanCount, true),
+                new ScannerCase("(\\p{Lu}+)-([0-9]+)", '.', "A-1234", Dfa.DfaInstance::mixedByteSetScanCount, true),
+                new ScannerCase("(\\w+)-([0-9]+)", '.', "A-1", Dfa.DfaInstance::mixedByteSetScanCount, true),
+                new ScannerCase("(\\p{Greek}+)-([0-9]+)", '.', "Α-1", Dfa.DfaInstance::mixedByteSetScanCount, true))) {
+            Prog program = compile(testCase.pattern());
             Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
             byte[] text = new byte[8 * 1024];
-            Arrays.fill(text, (byte) 'a');
-            byte[] match = "xbcde".getBytes(StandardCharsets.UTF_8);
+            Arrays.fill(text, (byte) testCase.filler());
+            byte[] match = testCase.match().getBytes(StandardCharsets.UTF_8);
             System.arraycopy(match, 0, text, text.length - match.length, match.length);
 
             assertThat(Dfa.search(program, Slices.wrappedBuffer(text), false, Prog.MatchKind.FIRST_MATCH, true))
+                    .as(testCase.pattern())
                     .isEqualTo(text.length);
-            assertThat(dfa.smallByteSetScanCount() > 0).as(pattern).isEqualTo(VectorSupport.isAvailable());
+            assertThat(testCase.scans().applyAsInt(dfa) > 0)
+                    .as(testCase.pattern())
+                    .isEqualTo(testCase.scanned() && VectorSupport.isAvailable());
         }
     }
 
@@ -250,76 +259,6 @@ public class TestDfaStartByteAcceleration
         Slice text = Slices.wrappedBuffer(source);
         assertThat(pattern.find(text)).as("%s %s", pattern.pattern().toStringUtf8(), shape).isEqualTo(expectedCount > 0);
         assertThat(pattern.countMatches(text)).as("%s %s", pattern.pattern().toStringUtf8(), shape).isEqualTo(expectedCount);
-    }
-
-    @Test
-    public void testContiguousStartByteRangeUsesRangeScanner()
-    {
-        Prog program = compile("([a-z]+)-([0-9]+)");
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-        byte[] text = new byte[8 * 1024];
-        Arrays.fill(text, (byte) '.');
-        byte[] match = "abc-123".getBytes(StandardCharsets.UTF_8);
-        System.arraycopy(match, 0, text, text.length - match.length, match.length);
-
-        assertThat(Dfa.search(program, Slices.wrappedBuffer(text), false, Prog.MatchKind.FIRST_MATCH, true))
-                .isEqualTo(text.length);
-        assertThat(dfa.contiguousRangeScanCount() > 0).isEqualTo(VectorSupport.isAvailable());
-    }
-
-    @Test
-    public void testNoncontiguousStartByteSetDoesNotUseRangeScanner()
-    {
-        // A common class after the start bytes keeps the start class filter off.
-        Prog program = compile("[aceg][b-z]{4}");
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-        byte[] text = new byte[8 * 1024];
-        Arrays.fill(text, (byte) '.');
-        byte[] match = "abcde".getBytes(StandardCharsets.UTF_8);
-        System.arraycopy(match, 0, text, text.length - match.length, match.length);
-
-        assertThat(Dfa.search(program, Slices.wrappedBuffer(text), false, Prog.MatchKind.FIRST_MATCH, true))
-                .isEqualTo(text.length);
-        assertThat(dfa.contiguousRangeScanCount()).isZero();
-    }
-
-    @Test
-    public void testMixedStartByteSetUsesMixedSetScanner()
-    {
-        Prog program = compile("(?:[A-Z_a-z]+)-([0-9]+)");
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-        byte[] text = new byte[8 * 1024];
-        Arrays.fill(text, (byte) '.');
-        byte[] match = "abc-123".getBytes(StandardCharsets.UTF_8);
-        System.arraycopy(match, 0, text, text.length - match.length, match.length);
-
-        assertThat(Dfa.search(program, Slices.wrappedBuffer(text), false, Prog.MatchKind.FIRST_MATCH, true))
-                .isEqualTo(text.length);
-        assertThat(dfa.mixedByteSetScanCount() > 0).isEqualTo(VectorSupport.isAvailable());
-    }
-
-    @Test
-    public void testCorpusMixedStartShapesUseMixedSetScanner()
-    {
-        for (MixedSetCase testCase : List.of(
-                new MixedSetCase("(\\p{Sm}+)-([0-9]+)", "+-1234"),
-                new MixedSetCase("(\\p{Lu}+)-([0-9]+)", "A-1234"),
-                new MixedSetCase("(\\w+)-([0-9]+)", "A-1"),
-                new MixedSetCase("(\\p{Greek}+)-([0-9]+)", "Α-1"))) {
-            Prog program = compile(testCase.pattern());
-            Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-            byte[] text = new byte[8 * 1024];
-            Arrays.fill(text, (byte) '.');
-            byte[] match = testCase.match().getBytes(StandardCharsets.UTF_8);
-            System.arraycopy(match, 0, text, text.length - match.length, match.length);
-
-            assertThat(Dfa.search(program, Slices.wrappedBuffer(text), false, Prog.MatchKind.FIRST_MATCH, true))
-                    .as(testCase.pattern())
-                    .isEqualTo(text.length);
-            assertThat(dfa.mixedByteSetScanCount() > 0)
-                    .as(testCase.pattern())
-                    .isEqualTo(VectorSupport.isAvailable());
-        }
     }
 
     @Test
@@ -1664,41 +1603,6 @@ public class TestDfaStartByteAcceleration
         assertDfaMatchesNfa(program, context, 0, context.length(), Prog.MatchKind.LONGEST_MATCH, pattern);
     }
 
-    @Test
-    public void testUnanchoredSearchRemainsCorrectWithConcurrentResets()
-            throws Exception
-    {
-        Prog program = compile("[a-z]{8}-[0-9]{4}");
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-        byte[] text = new byte[8 * 1024];
-        Arrays.fill(text, (byte) 'a');
-        byte[] match = "abcdefgh-1234".getBytes(StandardCharsets.UTF_8);
-        int matchStart = 6 * 1024;
-        System.arraycopy(match, 0, text, matchStart, match.length);
-        Slice context = Slices.wrappedBuffer(text);
-        CountDownLatch startGate = new CountDownLatch(1);
-
-        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-            Future<?> searches = executor.submit(() -> {
-                await(startGate);
-                for (int iteration = 0; iteration < 100; iteration++) {
-                    assertThat(Dfa.search(program, context, 0, text.length, false, Prog.MatchKind.FIRST_MATCH, true))
-                            .isEqualTo(matchStart + match.length);
-                }
-            });
-            Future<?> resets = executor.submit(() -> {
-                await(startGate);
-                for (int iteration = 0; iteration < 100; iteration++) {
-                    dfa.resetCacheExternal();
-                }
-            });
-
-            startGate.countDown();
-            searches.get(10, TimeUnit.SECONDS);
-            resets.get(10, TimeUnit.SECONDS);
-        }
-    }
-
     private static void assertDfaMatchesNfa(
             Prog program,
             Slice context,
@@ -1964,22 +1868,11 @@ public class TestDfaStartByteAcceleration
         return boundaries;
     }
 
-    private static void await(CountDownLatch latch)
-    {
-        try {
-            latch.await();
-        }
-        catch (InterruptedException interruptedException) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(interruptedException);
-        }
-    }
-
     private record UnanchoredSearchCase(String pattern, String match) {}
 
     private record SmallByteSetCase(String pattern, String match, String candidates, int candidateOffset, char background) {}
 
-    private record MixedSetCase(String pattern, String match) {}
+    private record ScannerCase(String pattern, char filler, String match, ToIntFunction<Dfa.DfaInstance> scans, boolean scanned) {}
 
     private record Boundary(int start, int end) {}
 

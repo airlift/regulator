@@ -217,19 +217,6 @@ public class TestDfaPairedTransitions
     }
 
     @Test
-    public void testPairedMatchContinuationPreservesPriority()
-    {
-        Prog program = compileProg("^x*(ab|a)");
-        Slice input = utf8Slice("x".repeat(300) + "abz");
-
-        assertThat(Dfa.search(program, input, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
-        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
-        assertThat(dfa.pairedTransitionMemory()).isPositive();
-        assertThat(dfa.pairedMatchContinuationCount()).isPositive();
-        assertThat(Dfa.search(program, input, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
-    }
-
-    @Test
     public void testPairedMatchContinuationAtSearchBoundary()
     {
         Prog program = compileProg("^x*(ab|a)");
@@ -561,28 +548,12 @@ public class TestDfaPairedTransitions
         Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
         assertThat(dfa.pairedTransitionMemory()).isPositive();
 
-        try (ExecutorService executor = Executors.newFixedThreadPool(5)) {
-            List<Future<?>> futures = new ArrayList<>();
-            for (int thread = 0; thread < 4; thread++) {
-                futures.add(executor.submit(() -> {
-                    for (int iteration = 0; iteration < 100; iteration++) {
-                        assertThat(Dfa.search(program, matchingInput, false, Prog.MatchKind.FIRST_MATCH, true))
-                                .isEqualTo(matchingInput.length());
-                        assertThat(Dfa.search(program, nonMatchingInput, false, Prog.MatchKind.FIRST_MATCH, true))
-                                .isEqualTo(Dfa.SEARCH_NO_MATCH);
-                    }
-                }));
-            }
-            futures.add(executor.submit(() -> {
-                for (int iteration = 0; iteration < 100; iteration++) {
-                    dfa.resetCacheExternal();
-                }
-            }));
-
-            for (Future<?> future : futures) {
-                future.get(30, TimeUnit.SECONDS);
-            }
-        }
+        assertSearchesDuringResets(dfa, () -> {
+            assertThat(Dfa.search(program, matchingInput, false, Prog.MatchKind.FIRST_MATCH, true))
+                    .isEqualTo(matchingInput.length());
+            assertThat(Dfa.search(program, nonMatchingInput, false, Prog.MatchKind.FIRST_MATCH, true))
+                    .isEqualTo(Dfa.SEARCH_NO_MATCH);
+        });
 
         assertThat(Dfa.search(program, matchingInput, false, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(matchingInput.length());
         assertThat(dfa.pairedTransitionMemory()).isPositive();
@@ -601,13 +572,26 @@ public class TestDfaPairedTransitions
         assertThat(dfa.pairedTransitionMemory()).isPositive();
         assertThat(dfa.pairedMatchContinuationCount()).isPositive();
 
+        assertSearchesDuringResets(dfa, () -> {
+            assertThat(Dfa.search(program, matchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
+            assertThat(Dfa.search(program, shorterMatchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(301);
+        });
+
+        assertThat(Dfa.search(program, matchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
+        assertThat(dfa.pairedTransitionMemory()).isPositive();
+        assertThat(dfa.pairedMatchContinuationCount()).isPositive();
+    }
+
+    // Four threads repeat the searches 100 times while a fifth resets the cache 100 times.
+    private static void assertSearchesDuringResets(Dfa.DfaInstance dfa, Runnable searches)
+            throws Exception
+    {
         try (ExecutorService executor = Executors.newFixedThreadPool(5)) {
             List<Future<?>> futures = new ArrayList<>();
             for (int thread = 0; thread < 4; thread++) {
                 futures.add(executor.submit(() -> {
                     for (int iteration = 0; iteration < 100; iteration++) {
-                        assertThat(Dfa.search(program, matchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
-                        assertThat(Dfa.search(program, shorterMatchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(301);
+                        searches.run();
                     }
                 }));
             }
@@ -621,10 +605,6 @@ public class TestDfaPairedTransitions
                 future.get(30, TimeUnit.SECONDS);
             }
         }
-
-        assertThat(Dfa.search(program, matchingInput, true, Prog.MatchKind.FIRST_MATCH, true)).isEqualTo(302);
-        assertThat(dfa.pairedTransitionMemory()).isPositive();
-        assertThat(dfa.pairedMatchContinuationCount()).isPositive();
     }
 
     private static Prog compileJavaProgram(String pattern)
