@@ -16,8 +16,12 @@ package io.airlift.regulator;
 import io.airlift.slice.Slice;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class VectorScannerProbe
@@ -132,7 +136,101 @@ public final class VectorScannerProbe
         check(utf8Slice("text").equals(header.extract(headers, 1)), "(?i)content-type:([^;]+);: extract failed");
         check(header.count(headers) == 2, "(?i)content-type:([^;]+);: count failed");
 
+        checkPrefixAndDfaScans(expectedVectorScans);
+
         System.out.printf("OK %s%n", expectedVectorScans ? "vector" : "scalar");
+    }
+
+    /// Checks that prefix acceleration and the DFA's start-byte, literal-filter, and self-loop
+    /// scans take the Vector API exactly when `expectedVectorScans` is set, and SWAR otherwise.
+    private static void checkPrefixAndDfaScans(boolean expectedVectorScans)
+    {
+        byte[] prefix = "Шерлок Холмс".getBytes(UTF_8);
+        byte[] data = new byte[4_096 + prefix.length];
+        System.arraycopy(prefix, 0, data, data.length - prefix.length, prefix.length);
+
+        Prog program = new Prog();
+        program.configurePrefixAccel(wrappedBuffer(prefix), false);
+
+        Prog.PrefixAccelStrategy expectedStrategy = expectedVectorScans
+                ? Prog.PrefixAccelStrategy.FUSED_VECTOR
+                : Prog.PrefixAccelStrategy.FUSED_SWAR;
+        check(program.prefixAccelStrategy(data.length) == expectedStrategy, "unexpected prefix strategy");
+        check(program.prefixAccel(data, 0, data.length) == data.length - prefix.length, "prefix scan failed");
+
+        Prog foldCaseProgram = new Prog();
+        foldCaseProgram.configurePrefixAccel(utf8Slice("sherlock"), true);
+        byte[] foldCaseMatch = "SHERLOCK".getBytes(US_ASCII);
+        byte[] foldCaseData = new byte[4_096];
+        Arrays.fill(foldCaseData, (byte) 'x');
+        System.arraycopy(foldCaseMatch, 0, foldCaseData, foldCaseData.length - foldCaseMatch.length, foldCaseMatch.length);
+        check(foldCaseProgram.usesVectorForFoldCasePrefix(foldCaseData.length) == expectedVectorScans, "unexpected folded prefix strategy");
+        check(foldCaseProgram.prefixAccel(foldCaseData, 0, foldCaseData.length) == foldCaseData.length - foldCaseMatch.length, "folded prefix scan failed");
+
+        // A single folded byte, a letter or not, takes the byte-set search with vectors and SWAR
+        // without them.
+        for (String oneBytePrefix : List.of("q", "@")) {
+            Prog oneByteProgram = new Prog();
+            oneByteProgram.configurePrefixAccel(utf8Slice(oneBytePrefix), true);
+            byte[] oneByteData = new byte[4_096];
+            Arrays.fill(oneByteData, (byte) 'x');
+            oneByteData[oneByteData.length - 1] = (byte) oneBytePrefix.toUpperCase(Locale.ROOT).charAt(0);
+            check(oneByteProgram.usesVectorForSingleBytePrefix(oneByteData.length) == expectedVectorScans, "unexpected folded one-byte prefix strategy");
+            check(oneByteProgram.prefixAccel(oneByteData, 0, oneByteData.length) == oneByteData.length - 1, "folded one-byte prefix scan failed");
+        }
+
+        // Trino's (?i)Holmes has no folded prefix, only a folded run that every match starts with,
+        // whose scan the compiler weighs against the preferred vector width.
+        TrinoRegexp foldedRunPattern = TrinoRegexp.compile(utf8Slice("(?i)Holmes"));
+        check(foldedRunPattern.count(utf8Slice("Sherlock Holmes, HOLME\u017F, holmes")) == 3, "folded run count failed");
+
+        // A common class after the start bytes keeps the start class filter off.
+        ParseResult parsed = RegexpParser.parse(utf8Slice("[xy][b-z]{4}"), Regexp.LIKE_PERL);
+        Prog smallSetProgram = Compiler.compile(parsed.regexp(), false, 0);
+        Dfa.DfaInstance dfa = smallSetProgram.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
+        byte[] smallSetData = new byte[4_096];
+        Arrays.fill(smallSetData, (byte) 'a');
+        smallSetData[smallSetData.length - 1] = 'y';
+        check(dfa.findStartByteCandidate(smallSetData, 0, smallSetData.length) == smallSetData.length - 1, "small byte set scan failed");
+        check((dfa.smallByteSetScanCount() > 0) == expectedVectorScans, "unexpected small byte set strategy");
+
+        ParseResult mixedSetParsed = RegexpParser.parse(utf8Slice("(?:[A-Z_a-z]+)-([0-9]+)"), Regexp.LIKE_PERL);
+        Prog mixedSetProgram = Compiler.compile(mixedSetParsed.regexp(), false, 0);
+        Dfa.DfaInstance mixedSetDfa = mixedSetProgram.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
+        byte[] mixedSetData = new byte[4_096];
+        Arrays.fill(mixedSetData, (byte) '.');
+        byte[] mixedSetMatch = "abc-123".getBytes(US_ASCII);
+        System.arraycopy(mixedSetMatch, 0, mixedSetData, mixedSetData.length - mixedSetMatch.length, mixedSetMatch.length);
+        check(Dfa.search(mixedSetProgram, wrappedBuffer(mixedSetData), false, Prog.MatchKind.FIRST_MATCH, true) == mixedSetData.length,
+                "mixed byte set scan failed");
+        check((mixedSetDfa.mixedByteSetScanCount() > 0) == expectedVectorScans, "unexpected mixed byte set strategy");
+
+        ParseResult literalFilterParsed = RegexpParser.parse(utf8Slice("(?i)Sherlock|Holmes|Watson"), Regexp.LIKE_PERL);
+        Prog literalFilterProgram = Compiler.compile(literalFilterParsed.regexp(), false, 0);
+        Dfa.DfaInstance literalFilterDfa = literalFilterProgram.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH);
+        byte[] literalFilterData = new byte[4_096];
+        Arrays.fill(literalFilterData, (byte) 's');
+        byte[] literalFilterMatch = "watson".getBytes(US_ASCII);
+        System.arraycopy(literalFilterMatch, 0, literalFilterData, literalFilterData.length - literalFilterMatch.length, literalFilterMatch.length);
+        check(Dfa.search(literalFilterProgram, wrappedBuffer(literalFilterData), false, Prog.MatchKind.FIRST_MATCH, true) == literalFilterData.length,
+                "start literal filter scan failed");
+        check((literalFilterDfa.startLiteralFilter() != null) == expectedVectorScans, "unexpected start literal filter strategy");
+
+        String suffix = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(20);
+        ParseResult selfLoopParsed = RegexpParser.parse(utf8Slice("\\C*x" + suffix + "$"), Regexp.LIKE_PERL);
+        Prog selfLoopProgram = Compiler.compile(selfLoopParsed.regexp(), false, 0);
+        byte[] selfLoopWarmupData = new byte[1024 + suffix.length()];
+        Arrays.fill(selfLoopWarmupData, (byte) 'a');
+        byte[] selfLoopMatch = ("x" + suffix).getBytes(US_ASCII);
+        System.arraycopy(selfLoopMatch, 0, selfLoopWarmupData, selfLoopWarmupData.length - selfLoopMatch.length, selfLoopMatch.length);
+        check(Dfa.search(selfLoopProgram, wrappedBuffer(selfLoopWarmupData), false, Prog.MatchKind.FIRST_MATCH, true) == selfLoopWarmupData.length,
+                "self-loop warmup failed");
+        byte[] selfLoopData = new byte[128 * 1024];
+        Arrays.fill(selfLoopData, (byte) 'a');
+        check(Dfa.search(selfLoopProgram, wrappedBuffer(selfLoopData), false, Prog.MatchKind.FIRST_MATCH, true) == Dfa.SEARCH_NO_MATCH,
+                "self-loop exit scan changed the match result");
+        Dfa.DfaInstance selfLoopDfa = selfLoopProgram.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        check((selfLoopDfa.selfLoopExitByteScanCount() > 0) == expectedVectorScans, "unexpected self-loop exit strategy");
     }
 
     private static void verify(String expression, String operations, String requiredLiteral, String text, String group, int count)

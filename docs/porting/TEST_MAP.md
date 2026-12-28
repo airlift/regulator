@@ -59,8 +59,9 @@ compares each pattern and text across the following cases.
   and empty matches. Malformed UTF-8 cases check overlong, surrogate,
   out-of-range, stray, and truncated sequences under dot, delimiter runs,
   counted runs, trailing tails, and delimited captures. They include searches
-  past rejected bytes and strict ends after a tail. `TestRe2ScanPlan` lists
-  the UTF-8 patterns that select a scan plan with longest matching off.
+  past rejected bytes and strict ends after a tail.
+  `TestCrossLanguageScanPlan` lists the UTF-8 patterns that select a scan plan
+  with longest matching off.
   `TestUpstreamPublicMatch` runs their golden cases on those plans.
 - **Byte boundaries** pair first and longest results and cover nonzero
   windows, anchors, malformed and truncated UTF-8, split sequences, and Latin-1.

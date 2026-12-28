@@ -350,7 +350,7 @@ public class TestScanKernel
         }
         assertThat(kinds).contains("LITERAL", "OPTIONAL", "RE2_DELIMITED_CAPTURE", "END", "RUN", "RE2_RUN", "RE2_SET_RUN", "SAVE", "FORK");
         // The RE2 pattern class of each attempt kind, whose run steps read characters as RE2 does.
-        // TestRe2ScanPlan compares their results with the ordinary engine.
+        // TestCrossLanguageScanPlan compares their results with the ordinary engine.
         Set<String> re2Kinds = new LinkedHashSet<>();
         for (String expression : List.of("^https?://([^/]+)/.*$", "^https?://([^/]+)/", "^x([^/]+)", "x([^/]+)", "([^:]+):", "^x([^/\\x{85}]+)")) {
             Re2 re2 = Re2.compile(utf8Slice(expression), Re2.Options.defaults().setGenerateBytecode(true));
@@ -359,8 +359,8 @@ public class TestScanKernel
             re2Kinds.addAll(List.of(re2.scanPlan().operationsForDiagnostics().split(",")));
         }
         assertThat(re2Kinds).contains("RE2_RUN", "RE2_SET_RUN", "RE2_DELIMITED_CAPTURE");
-        // A Java end, whose class checks the final line terminator. TestJavaScanPlan compares its
-        // results with the JDK.
+        // A Java end, whose class checks the final line terminator. TestCrossLanguageScanPlan
+        // compares its results with the JDK.
         JavaRegexp javaEnd = JavaRegexp.compile(utf8Slice("^x([a-z]+)$"), JavaRegexp.Options.defaults().setGenerateBytecode(true));
         assertThat(javaEnd.usesGeneratedBytecode()).isTrue();
         invoked.addAll(invokedMethods(patternClassfile(PatternRoutes.of(javaEnd))));
@@ -411,7 +411,8 @@ public class TestScanKernel
             verifySameOperations(expression, compiled, interpreted, randomSources(expression.length(), symbols, MALFORMED_SEQUENCES), true);
         }
         // The class of an RE2 pattern, whose emission logic Java and Rust patterns share, probes
-        // the byte its plan probes. TestRe2ScanPlan compares its results with the ordinary engine.
+        // the byte its plan probes. TestCrossLanguageScanPlan compares its results with the
+        // ordinary engine.
         String expression = "été=([^/]+)/";
         Re2 re2 = Re2.compile(utf8Slice(expression), Re2.Options.defaults().setByteFrequencies(TestingByteFrequencies.learnedJsonRecords()).setGenerateBytecode(true));
         assertThat(re2.usesGeneratedBytecode()).as(expression).isTrue();
