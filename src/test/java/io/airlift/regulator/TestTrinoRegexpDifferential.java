@@ -218,6 +218,30 @@ public class TestTrinoRegexpDifferential
     }
 
     @Test
+    public void testRemovedGroupsMatchJoni()
+    {
+        // Simplification removes the group of `(a){0}` and of an alternative that cannot match,
+        // leaving the shape of the whole-input capture plan or of the dot-star literal span. The
+        // group never matches. With generation on, a pattern this keeps off the dot-star class can
+        // reach the generated class.
+        List<Slice> sources = List.of(utf8Slice(""), utf8Slice("abc"), utf8Slice("xxfooyy\nzzfooww"));
+        for (String pattern : List.of(
+                "(?s)^(.*)$|(a)[^\\s\\S]",
+                "(?s)^(.*)(?:(a)[^\\s\\S])?$",
+                "(?s)^(?:(a)[^\\s\\S])?(.*)$",
+                ".*foo.*(?:(a){0})",
+                ".*foo.*|(a)[^\\s\\S]",
+                "(?:(a){0}).*foo.*",
+                ".*foo.*(?<g>a){0}")) {
+            Regex oracle = joniPattern(pattern);
+            for (boolean generateBytecode : List.of(false, true)) {
+                TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(pattern), TrinoRegexp.Options.defaults().setGenerateBytecode(generateBytecode));
+                verifyOperations(pattern, regexp, source -> joniMatches(oracle, source), sources);
+            }
+        }
+    }
+
+    @Test
     public void testTerminalFinalLineEndMatchesJoni()
     {
         // The only assertion of these patterns that the DFA cannot run is a `$` that ends every

@@ -42,6 +42,11 @@ final class WholeInputCapturePlan
         if (!analyzer.append(expression, 0) || !analyzer.begin || !analyzer.consumed || !analyzer.end) {
             return null;
         }
+        // A group that simplification removed, as from `(a){0}` or an alternative that cannot
+        // match, never matches, but the plan would report it empty at the start.
+        if (analyzer.survivingGroupCount != captureCount) {
+            return null;
+        }
         analyzer.atEnd[1] = true;
         return new WholeInputCapturePlan(analyzer.atEnd, analyzer.acceptsEveryByte);
     }
@@ -72,6 +77,8 @@ final class WholeInputCapturePlan
     private static final class Analyzer
     {
         private final boolean[] atEnd;
+        private final boolean[] survivingGroups;
+        private int survivingGroupCount;
         private boolean begin;
         private boolean consumed;
         private boolean end;
@@ -80,6 +87,7 @@ final class WholeInputCapturePlan
         private Analyzer(int captureCount)
         {
             atEnd = new boolean[2 * (captureCount + 1)];
+            survivingGroups = new boolean[captureCount + 1];
         }
 
         private boolean append(Regexp expression, int depth)
@@ -100,9 +108,14 @@ final class WholeInputCapturePlan
                     yield valid;
                 }
                 case CAPTURE -> {
-                    int index = expression.captureIndex() * 2;
+                    int group = expression.captureIndex();
+                    int index = group * 2;
                     if (index < 2 || index + 1 >= atEnd.length) {
                         yield false;
+                    }
+                    if (!survivingGroups[group]) {
+                        survivingGroups[group] = true;
+                        survivingGroupCount++;
                     }
                     atEnd[index] = consumed;
                     boolean valid = append(expression.child(0), depth + 1);

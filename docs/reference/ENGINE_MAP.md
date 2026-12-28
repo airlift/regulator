@@ -278,7 +278,7 @@ pattern needs (`CompiledPattern.requiredProgramBudget`,
 | 3 | `BeginLineTrinoRegexp` | The pattern is a lone Trino `^` |
 | 4 | [`FullCaseFoldAlternationTrinoRegexp`](#literal-alternation) | The plain literal alternation declined and `LiteralAlternationSpanMatcher.analyzeFullCaseFold` accepts a `(?i)` alternation of ASCII literals; reserved with `CompiledPattern.tryReserveForwardDfaMemory`. Needs the Vector API |
 | 5 | [`OrderedLiteralTrinoRegexp`](#ordered-literals) | `CompiledPattern.createOrderedLiteralMatcher` accepts and `CompiledPattern.tryReserveForwardDfaMemory` succeeds |
-| 6 | [`DotStarLiteralTrinoRegexp`](#dot-star-literal-span) | Analysis kept a dot-star literal matcher |
+| 6 | [`DotStarLiteralTrinoRegexp`](#dot-star-literal-span) | Analysis kept a dot-star literal matcher and the pattern declares no group, not even one simplification removed, as from `(a){0}` |
 | 7 | [`ExactLiteralTrinoRegexp`](#exact-literal) | `CompiledPattern.hasExactLiteralSpan` |
 | 8 | [`FixedWidthByteTrinoRegexp`](#fixed-width-byte-span) | `FixedWidthByteSpanMatcher.createTrinoRegexp` returns a matcher that never bails, and that is the retained one if it steps aside for the engine's scans |
 | 9 | [`CharacterClassTrinoRegexp`](#class-run-counter) | `CompiledPattern.hasCharacterClassSpan`: a compact class counter or a class repeat |
@@ -1606,7 +1606,9 @@ widens over the dots. Dots with other stops, such as Java's default dot and
 Rust's CRLF dot, take `DotStarLiteralSpanMatcher.MultipleStops` (at most 8
 stops, at most 3 of them ASCII). Serves counts, group-zero matcher finds, and
 unanchored one-shot calls; anchored calls keep the ordinary engine. Trino's
-form is `DotStarLiteralTrinoRegexp`.
+form is `DotStarLiteralTrinoRegexp`, which also needs a pattern that declares
+no group; RE2, Java and Rust keep the span for a removed group because their
+one-shot calls clear the groups.
 [Dot-star literal span](OPTIMIZATION_CATALOG.md#dot-star-literal-span).
 
 #### Ordered literals
@@ -1733,10 +1735,13 @@ word runs (`WordRunMatcher`), checked before the program runs.
 #### Whole-input capture plan
 
 `WholeInputCapturePlan` places 1 to 1,024 captures at the endpoints of
-one greedy star over any character or byte between text anchors. The
-search must cover the whole context. Unless the star accepts every byte,
-the plan requires valid UTF-8. If `Utf8.firstInvalidOffset` finds invalid
-input in that case, ordinary matching continues.
+one greedy star over any character or byte between text anchors. Every
+declared group must survive simplification: a pattern whose group was
+removed, as from `(a){0}` or an alternative that cannot match, has no
+plan, and the later steps report the group unmatched. The search must
+cover the whole context. Unless the star accepts every byte, the plan
+requires valid UTF-8. If `Utf8.firstInvalidOffset` finds invalid input
+in that case, ordinary matching continues.
 
 ### Scan plans
 

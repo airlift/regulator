@@ -99,7 +99,11 @@ public class TestOutlierSemantics
                 "(?s)^((.*?)(()))$",
                 "^((.*)()()($))",
                 "(?sm)^((.*)()()($))",
-                "(?sd)^((.*)()()($))")) {
+                "(?sd)^((.*)()()($))",
+                // Simplification removes the group in an alternative that cannot match.
+                "(?s)^(.*)$|(a)[^\\s\\S]",
+                "(?s)^(.*)(?:(a)[^\\s\\S])?$",
+                "(?s)^(?:(a)[^\\s\\S])?(.*)$")) {
             for (String text : List.of("", "abc", "\n", "abc\r\n", "a\nb", "δ💰\u0085", "a\u2028b\u2029")) {
                 assertJavaMatches(pattern, text);
             }
