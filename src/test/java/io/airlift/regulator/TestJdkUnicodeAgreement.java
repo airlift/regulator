@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.function.IntPredicate;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
+import java.util.stream.IntStream;
 
 import static io.airlift.regulator.CharClass.RUNEMAX;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -57,6 +58,15 @@ public class TestJdkUnicodeAgreement
 
     // The code points whose Age is at most the JDK's Unicode version.
     private static final BitSet ASSIGNED_BY_JDK = codePointsOfAges(AGES.subList(0, AGES.indexOf(JDK_UNICODE_VERSION) + 1));
+
+    // The JDK's script and block of every code point, looked up once rather than once for each
+    // script or block.
+    private static final Character.UnicodeScript[] JDK_SCRIPTS = IntStream.rangeClosed(0, RUNEMAX)
+            .mapToObj(Character.UnicodeScript::of)
+            .toArray(Character.UnicodeScript[]::new);
+    private static final Character.UnicodeBlock[] JDK_BLOCKS = IntStream.rangeClosed(0, RUNEMAX)
+            .mapToObj(Character.UnicodeBlock::of)
+            .toArray(Character.UnicodeBlock[]::new);
 
     // Changes Unicode made to older characters after the JDK's version, and how many code points
     // each changes.
@@ -177,7 +187,7 @@ public class TestJdkUnicodeAgreement
     public void testScriptsAgreeWithCharacterUnicodeScript()
     {
         for (Character.UnicodeScript script : Character.UnicodeScript.values()) {
-            assertRanges(JavaUnicodeProperties.lookup("sc=" + script.name()), codePoint -> Character.UnicodeScript.of(codePoint) == script, script.name());
+            assertRanges(JavaUnicodeProperties.lookup("sc=" + script.name()), codePoint -> JDK_SCRIPTS[codePoint] == script, script.name());
         }
 
         // A short or long name that UnicodeScript.forName rejects names a script Unicode added
@@ -198,7 +208,7 @@ public class TestJdkUnicodeAgreement
     {
         for (Character.UnicodeBlock block : jdkBlocks()) {
             String propertyName = "In" + block;
-            assertRanges(JavaUnicodeProperties.lookup(propertyName), codePoint -> Character.UnicodeBlock.of(codePoint) == block, propertyName);
+            assertRanges(JavaUnicodeProperties.lookup(propertyName), codePoint -> JDK_BLOCKS[codePoint] == block, propertyName);
         }
 
         // A spelling of a Blocks.txt name that UnicodeBlock.forName rejects is a block Unicode added
