@@ -1062,14 +1062,18 @@ public class TestRe2Allocations
     @Test
     public void testMatcherBitStateCaptureAllocatesOnlyInvocationState()
     {
-        Re2 pattern = Re2.compile(Slices.utf8Slice("(a)(b)(c)(d)(e)"));
-        Slice source = Slices.utf8Slice("abcde");
+        // (a|ab)(c|bcd) is not one-pass, so the match runs BitState
+        Re2 pattern = Re2.compile(Slices.utf8Slice("(a|ab)(c|bcd)(d*)(e)(f)"));
+        Slice source = Slices.utf8Slice("abcdef");
         RegexpMatcher matcher = pattern.matcher(source);
 
         for (int iteration = 0; iteration < 20_000; iteration++) {
             matcher.reset(source);
             assertThat(matcher.matches()).isTrue();
         }
+        assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isTrue();
+        assertThat(matcher.nfaWorkspaceInitializedForDiagnostics()).isFalse();
 
         assertAllocatesAtMostOnceCompiled("testMatcherBitStateCaptureAllocatesOnlyInvocationState", MAXIMUM_WINDOW_RUNS, 10_000, 128L * 10_000, () -> {
             int matchCount = 0;
@@ -1085,23 +1089,30 @@ public class TestRe2Allocations
 
     @Test
     public void testMatcherNfaCaptureAllocatesOnlyInvocationState()
+            throws ReflectiveOperationException
     {
-        Re2 pattern = Re2.compile(Slices.utf8Slice("(a{100})(b{100})(c{100})(d{100})(e{100})(f{100})"));
+        // The pattern is not one-pass and the text is longer than the anchored BitState limit,
+        // so the match runs the NFA
+        Re2 pattern = Re2.compile(Slices.utf8Slice("(a|ab)(c|bcd)(d*)(e{300})(f{300})(g{300})"));
         Slice source = Slices.utf8Slice(
-                "a".repeat(100) +
-                        "b".repeat(100) +
-                        "c".repeat(100) +
-                        "d".repeat(100) +
-                        "e".repeat(100) +
-                        "f".repeat(100));
+                "abcd" +
+                        "d".repeat(2_600) +
+                        "e".repeat(300) +
+                        "f".repeat(300) +
+                        "g".repeat(300));
         RegexpMatcher matcher = pattern.matcher(source);
 
         for (int iteration = 0; iteration < 20_000; iteration++) {
             matcher.reset(source);
             assertThat(matcher.matches()).isTrue();
         }
+        assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(matcher.nfaWorkspaceInitializedForDiagnostics()).isTrue();
 
-        assertAllocatesAtMostOnceCompiled("testMatcherNfaCaptureAllocatesOnlyInvocationState", MAXIMUM_WINDOW_RUNS, 10_000, 128L * 10_000, () -> {
+        // Each match allocates only its NFA invocation, whose size depends on the object layout
+        long invocationSize = SizeOf.instanceSize(Class.forName("io.airlift.regulator.Nfa$NfaImpl"));
+        assertAllocatesAtMostOnceCompiled("testMatcherNfaCaptureAllocatesOnlyInvocationState", MAXIMUM_WINDOW_RUNS, 10_000, invocationSize * 10_000, () -> {
             int matchCount = 0;
             for (int iteration = 0; iteration < 10_000; iteration++) {
                 matcher.reset(source);
