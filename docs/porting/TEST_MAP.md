@@ -81,7 +81,7 @@ that Regulator does not use. Check the last column for exceptions.
 | Upstream file | Coverage | Java evidence | Scope and exceptions |
 |---|---|---|---|
 | `string_generator_test.cc` | Ported corpus | `io.airlift.regulator.TestStringGenerator` | None identified. |
-| `regexp_test.cc` | Ported corpus | `io.airlift.regulator.TestRegexpAst`, `TestRegexpWalker`, `TestRegexpDump` | Manual reference-count tests are not applicable to Java. |
+| `regexp_test.cc` | Ported corpus | `io.airlift.regulator.TestRegexp`, `TestUpstreamParse` (dump format) | Manual reference-count tests are not applicable to Java. |
 | `parse_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamParse`, `TestRegexpParser` | None identified. |
 | `simplify_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamSimplifyToString`, `TestSimplifier` | Verify future upstream additions when the pin changes. |
 | `compile_test.cc` | Ported corpus | `io.airlift.regulator.TestUpstreamCompile`, with the compiler bug regressions, and `TestUpstreamCompileMemoryBudget` | None identified. |

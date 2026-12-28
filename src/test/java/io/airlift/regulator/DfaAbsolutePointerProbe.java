@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.regulator.Dfa.DfaInstance.Kind.FIRST_MATCH;
 import static io.airlift.regulator.Dfa.DfaInstance.Kind.LONGEST_MATCH;
 import static io.airlift.regulator.Re2BenchmarkRunner.compileProg;
+import static io.airlift.regulator.TestDfaCountMatches.stateExplosionInput;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
@@ -934,17 +935,6 @@ public final class DfaAbsolutePointerProbe
         expectTestingFailure(() -> Dfa.search(program, growingInput, false, Prog.MatchKind.FIRST_MATCH, true));
         check(dfa.testingSnapshotBeforeFailure().equals(dfa.failureAtomicitySnapshot()), "failed cache growth changed storage or accounting");
         Dfa.search(program, growingInput, false, Prog.MatchKind.FIRST_MATCH, true);
-    }
-
-    private static byte[] stateExplosionInput(int length)
-    {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(StandardCharsets.US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
-        }
-        return input;
     }
 
     private static int countTaggedTransitions(Dfa.DfaInstance dfa)

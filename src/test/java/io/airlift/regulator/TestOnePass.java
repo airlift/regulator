@@ -32,8 +32,10 @@ import static io.airlift.regulator.TestingTrinoJoni.joniPattern;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestOnePassCaptureFinalization
+public class TestOnePass
 {
+    private static final String ALPHANUMERIC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
     @Test
     public void testCaptureFinalizationModes()
     {
@@ -44,16 +46,6 @@ public class TestOnePassCaptureFinalization
         assertThat(OnePass.captureFinalization(threeCaptureGroups, Prog.MatchKind.FULL_MATCH, 2)).isEqualTo(DIRECT_REBASE);
         assertThat(OnePass.captureFinalization(threeCaptureGroups, Prog.MatchKind.FIRST_MATCH, 0)).isEqualTo(SCRATCH_COPY);
         assertThat(OnePass.captureFinalization(null, Prog.MatchKind.FULL_MATCH, 0)).isEqualTo(SCRATCH_COPY);
-    }
-
-    @Test
-    public void testDirectCaptureRebasesNonZeroSearchOrigin()
-    {
-        Prog program = compileProg("([0-9]+)");
-        Slice context = utf8Slice("xx123yy");
-        int[] groups = new int[4];
-        assertThat(OnePass.search(program, context, 2, 5, true, Prog.MatchKind.FULL_MATCH, groups)).isTrue();
-        assertThat(groups).containsExactly(0, 3, 0, 3);
     }
 
     /// Programs with more capture slots than a base action encodes take the extended loop, whose
@@ -147,6 +139,90 @@ public class TestOnePassCaptureFinalization
         }
     }
 
+    // One-pass node tables start at the bound for small programs and grow to it on demand for
+    // large ones. The next two programs need more nodes than the initial capacity, so the growth
+    // path must keep every earlier node and action intact.
+    @Test
+    public void testNodeTablesGrowForLongLiteral()
+    {
+        // 310 byte ranges over about 63 byte classes: the initial capacity of 130 nodes grows to
+        // 260 and then to the 311 the program needs.
+        String literal = ALPHANUMERIC.repeat(5);
+        Prog program = compile("(" + literal + ")");
+        assertThat(program.isOnePass()).isTrue();
+        assertNodeTablesGrewTwice(program);
+
+        int[] groups = new int[4];
+        assertThat(OnePass.search(program, utf8Slice(literal), true, Prog.MatchKind.FULL_MATCH, groups)).isTrue();
+        assertThat(groups).containsExactly(0, 310, 0, 310);
+        assertThat(OnePass.search(program, utf8Slice(literal.substring(0, literal.length() - 1) + "!"), true, Prog.MatchKind.FULL_MATCH, groups)).isFalse();
+        assertThat(OnePass.search(program, utf8Slice("!" + literal.substring(1)), true, Prog.MatchKind.FULL_MATCH, groups)).isFalse();
+    }
+
+    @Test
+    public void testNodeTablesGrowWithExtendedCaptures()
+    {
+        // Twenty-five groups need 52 capture slots, more than a base one-pass action encodes, so
+        // the extended-capture tables grow as well. Each group is a twelve-character chunk of the
+        // alphabet; the start advances by twelve modulo 50 so every chunk fits in the 62 characters
+        // and consecutive chunks differ.
+        StringBuilder pattern = new StringBuilder();
+        StringBuilder text = new StringBuilder();
+        for (int group = 0; group < 25; group++) {
+            String chunk = ALPHANUMERIC.substring((group * 12) % 50, (group * 12) % 50 + 12);
+            pattern.append('(').append(chunk).append(')');
+            text.append(chunk);
+        }
+        Prog program = compile(pattern.toString());
+        assertThat(program.isOnePass()).isTrue();
+        assertThat(program.supportsOnePassCaptureSlots(52)).isTrue();
+        assertNodeTablesGrewTwice(program);
+
+        int[] groups = new int[52];
+        assertThat(OnePass.search(program, utf8Slice(text.toString()), true, Prog.MatchKind.FULL_MATCH, groups)).isTrue();
+        assertThat(groups[0]).isEqualTo(0);
+        assertThat(groups[1]).isEqualTo(300);
+        for (int group = 1; group <= 25; group++) {
+            assertThat(groups[2 * group]).as("group %s start", group).isEqualTo((group - 1) * 12);
+            assertThat(groups[2 * group + 1]).as("group %s end", group).isEqualTo(group * 12);
+        }
+        assertThat(OnePass.search(program, utf8Slice(text.substring(0, text.length() - 1) + "!"), true, Prog.MatchKind.FULL_MATCH, groups)).isFalse();
+    }
+
+    @Test
+    public void testMatcherOwnsAndReusesCaptureScratch()
+            throws ReflectiveOperationException
+    {
+        Re2 pattern = Re2.compile(utf8Slice("(?<first>a+)-(?<second>b+)"));
+        assertThat(pattern.forwardProgramForDiagnostics().isOnePass()).isTrue();
+
+        Slice firstInput = utf8Slice("aaa-bb trailing");
+        RegexpMatcher matcher = pattern.matcher(firstInput);
+        Field workspaceField = field(RegexpMatcher.class, "onePassWorkspace");
+        assertThat(workspaceField.get(matcher)).isNull();
+        assertThat(field(RegexpMatcher.class, "bitStateWorkspace").get(matcher)).isNull();
+        assertThat(field(RegexpMatcher.class, "nfaWorkspace").get(matcher)).isNull();
+
+        assertThat(matcher.lookingAt()).isTrue();
+        assertMatch(matcher, firstInput, 0, 6, 0, 3, 4, 6);
+        Object workspace = workspaceField.get(matcher);
+        assertThat(workspace).isNotNull();
+        assertThat(field(RegexpMatcher.class, "bitStateWorkspace").get(matcher)).isNull();
+        assertThat(field(RegexpMatcher.class, "nfaWorkspace").get(matcher)).isNull();
+        Object captures = field(OnePass.Workspace.class, "captures").get(workspace);
+        Object matchCaptures = field(OnePass.Workspace.class, "matchCaptures").get(workspace);
+        assertThat(captures).isNotNull();
+        assertThat(matchCaptures).isNotNull();
+        assertThat(matchCaptures).isNotSameAs(captures);
+
+        Slice secondInput = utf8Slice("a-bbbb trailing");
+        matcher.reset(secondInput);
+        assertThat(matcher.lookingAt()).isTrue();
+        assertMatch(matcher, secondInput, 0, 6, 0, 1, 2, 6);
+        assertThat(field(OnePass.Workspace.class, "captures").get(workspace)).isSameAs(captures);
+        assertThat(field(OnePass.Workspace.class, "matchCaptures").get(workspace)).isSameAs(matchCaptures);
+    }
+
     // Whether the matcher's OnePass searches allocated their capture scratch, which only a search
     // other than a full match does.
     private static boolean hasCaptureScratch(RegexpMatcher matcher)
@@ -184,6 +260,40 @@ public class TestOnePassCaptureFinalization
             text.append(alphabet.charAt(random.nextInt(alphabet.length())));
         }
         return text.toString();
+    }
+
+    // More states than twice the initial capacity proves two growths; the retained step table
+    // holds exactly the final states.
+    private static void assertNodeTablesGrewTwice(Prog program)
+    {
+        int initialNodeCapacity = Prog.onePassInitialNodeCapacity(program.bytemapRange());
+        assertThat(program.onePassStateCount()).isGreaterThan(2 * initialNodeCapacity);
+        assertThat(program.onePassStep()).hasSize(program.onePassStateCount() * program.bytemapRange());
+    }
+
+    private static Prog compile(String pattern)
+    {
+        return Compiler.compile(RegexpParser.parse(utf8Slice(pattern), Regexp.LIKE_PERL).regexp(), false, 0);
+    }
+
+    private static void assertMatch(
+            RegexpMatcher matcher,
+            Slice input,
+            int matchStart,
+            int matchEnd,
+            int firstStart,
+            int firstEnd,
+            int secondStart,
+            int secondEnd)
+    {
+        assertThat(matcher.start()).isEqualTo(matchStart);
+        assertThat(matcher.end()).isEqualTo(matchEnd);
+        assertThat(matcher.start(1)).isEqualTo(firstStart);
+        assertThat(matcher.end(1)).isEqualTo(firstEnd);
+        assertThat(matcher.start(2)).isEqualTo(secondStart);
+        assertThat(matcher.end(2)).isEqualTo(secondEnd);
+        assertThat(matcher.group(1)).isEqualTo(input.slice(firstStart, firstEnd - firstStart));
+        assertThat(matcher.group(2)).isEqualTo(input.slice(secondStart, secondEnd - secondStart));
     }
 
     private record ExtendedCase(String pattern, List<String> samples) {}

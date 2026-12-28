@@ -37,11 +37,11 @@ import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.Predicate;
 
+import static io.airlift.regulator.TestDfaCountMatches.stateExplosionInput;
 import static io.airlift.regulator.TestingPatternShapes.compileAtSmallestDfaBudget;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
-import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -1123,17 +1123,5 @@ public class TestPositionNfa
     private static RustRegexp rustBytes(String expression)
     {
         return RustRegexp.compile(utf8Slice(expression), RustRegexp.Options.bytes().setUnicode(false));
-    }
-
-    /// Short words of the letters a to t, digits, and punctuation, with an x every 997 bytes.
-    private static byte[] stateExplosionInput(int length)
-    {
-        Random random = new Random(42);
-        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
-        byte[] input = new byte[length];
-        for (int index = 0; index < input.length; index++) {
-            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
-        }
-        return input;
     }
 }

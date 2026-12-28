@@ -19,13 +19,13 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Includes tests ported from upstream RE2: re2/testing/regexp_test.cc.
-// Ported from upstream RE2: re2/testing/regexp_test.cc.
-public class TestRegexpAst
+public class TestRegexp
 {
     @Test
     public void testLiteralAndLiteralString()
@@ -46,24 +46,6 @@ public class TestRegexpAst
     {
         assertThatThrownBy(() -> Regexp.concat(0, List.of(Regexp.emptyMatch(0))))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    public void testEqualsAndHashCode()
-    {
-        Regexp left = Regexp.concat(0, List.of(
-                Regexp.literal(0, 'a'),
-                Regexp.capture(0, Regexp.literal(0, 'b'), 1, null)));
-        Regexp right = Regexp.concat(0, List.of(
-                Regexp.literal(0, 'a'),
-                Regexp.capture(0, Regexp.literal(0, 'b'), 1, null)));
-        Regexp different = Regexp.concat(0, List.of(
-                Regexp.literal(0, 'a'),
-                Regexp.capture(0, Regexp.literal(0, 'c'), 1, null)));
-
-        assertThat(left).isEqualTo(right);
-        assertThat(left.hashCode()).isEqualTo(right.hashCode());
-        assertThat(left).isNotEqualTo(different);
     }
 
     @Test
@@ -157,6 +139,81 @@ public class TestRegexpAst
                 .regexp();
 
         assertThat(regexp.captureNames()).isEqualTo(Map.of(1, "g1", 3, "g2", 4, "g1"));
+    }
+
+    @Test
+    public void testCopyCalledForAdjacentDuplicateChildren()
+    {
+        Regexp leaf = Regexp.emptyMatch(0);
+        Regexp concat = Regexp.concat(0, List.of(leaf, leaf));
+
+        AtomicInteger copies = new AtomicInteger();
+        RegexpWalker<Integer> walker = new RegexpWalker<>()
+        {
+            @Override
+            protected PreVisitResult<Integer> preVisit(Regexp re, Integer parentArg)
+            {
+                return new PreVisitResult<>(parentArg + 1, false);
+            }
+
+            @Override
+            protected Integer postVisit(Regexp re, Integer parentArg, Integer preArg, List<Integer> childArgs)
+            {
+                return preArg;
+            }
+
+            @Override
+            protected Integer copy(Integer arg)
+            {
+                copies.incrementAndGet();
+                return arg;
+            }
+
+            @Override
+            protected Integer shortVisit(Regexp re, Integer parentArg)
+            {
+                throw new AssertionError("unexpected shortVisit");
+            }
+        };
+
+        walker.walk(concat, 0);
+        assertThat(copies.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testExponentialVisitLimitCountsNodes()
+    {
+        Regexp leaf = Regexp.emptyMatch(0);
+        Regexp concat = Regexp.concat(0, List.of(leaf, leaf, leaf));
+        AtomicInteger visits = new AtomicInteger();
+        AtomicInteger shortVisits = new AtomicInteger();
+
+        RegexpWalker<Integer> walker = new RegexpWalker<>()
+        {
+            @Override
+            protected PreVisitResult<Integer> preVisit(Regexp regexp, Integer parentArg)
+            {
+                visits.incrementAndGet();
+                return new PreVisitResult<>(parentArg, false);
+            }
+
+            @Override
+            protected Integer postVisit(Regexp regexp, Integer parentArg, Integer preArg, List<Integer> childArgs)
+            {
+                return preArg;
+            }
+
+            @Override
+            protected Integer shortVisit(Regexp regexp, Integer parentArg)
+            {
+                shortVisits.incrementAndGet();
+                return parentArg;
+            }
+        };
+
+        walker.walkExponential(concat, 0, 3);
+        assertThat(visits).hasValue(3);
+        assertThat(shortVisits).hasValue(1);
     }
 
     private static void assertEqualWithEqualHash(Regexp left, Regexp right)
