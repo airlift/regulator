@@ -1446,7 +1446,9 @@ final class JavaRegexpParser
                 int sequenceStart = index;
                 consumeByte('\\');
                 if (atEnd()) {
-                    throw error(RegexpParseErrorCode.MISSING_BRACKET, patternSegment(sequenceStart, end - sequenceStart));
+                    // As in the JDK, a backslash that ends the pattern reads as U+0000, so the class
+                    // is then unclosed, or a range ending there below its start is illegal.
+                    return 0;
                 }
                 int escapedByte = consumeByte();
                 // As in the JDK's escape(), accept the known escapes and any character other than an

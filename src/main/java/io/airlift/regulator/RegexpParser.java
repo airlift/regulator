@@ -1032,6 +1032,9 @@ final class RegexpParser
             if (peekByte() == '\\') {
                 int sequenceStart = index;
                 consumeByte('\\');
+                if (atEnd()) {
+                    throw error(RegexpParseErrorCode.TRAILING_BACKSLASH, null);
+                }
                 int escapedByte = consumeByte();
                 // Mirror upstream ParseEscape() behavior: accept escapes for known sequences,
                 // accept escaped non-alnum ASCII as itself, otherwise error.
