@@ -23,32 +23,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestBaselinePublicApiBenchmarks
 {
     @Test
-    void testJavaRegexpBenchmark()
-    {
-        BenchmarkJavaRegexpPublicApi benchmark = new BenchmarkJavaRegexpPublicApi();
-        BenchmarkJavaRegexpPublicApi.CompileData compileData = new BenchmarkJavaRegexpPublicApi.CompileData();
-        compileData.setup();
-        assertThat(benchmark.compile(compileData)).isNotNull();
-        for (int sourceLength : new int[] {64, 32_768}) {
-            for (String outcome : new String[] {"match", "noMatch"}) {
-                BenchmarkJavaRegexpPublicApi.BenchmarkData data = new BenchmarkJavaRegexpPublicApi.BenchmarkData();
-                data.sourceLength = sourceLength;
-                data.outcome = outcome;
-                data.setup();
-
-                boolean expected = outcome.equals("match");
-                assertThat(benchmark.find(data)).isEqualTo(expected);
-                assertThat(benchmark.lookingAt(data)).isFalse();
-                assertThat(benchmark.matches(data)).isFalse();
-                assertThat(benchmark.findInRange(data)).isEqualTo(expected);
-                assertThat(benchmark.findInto(data)).isEqualTo(expected);
-                assertThat(benchmark.findResult(data) != null).isEqualTo(expected);
-                assertThat(benchmark.matcherFind(data)).isEqualTo(expected);
-            }
-        }
-    }
-
-    @Test
     void testPatternCollectionBenchmark()
     {
         BenchmarkPatternCollections benchmark = new BenchmarkPatternCollections();

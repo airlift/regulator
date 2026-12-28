@@ -17,12 +17,16 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.zip.GZIPInputStream;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestLiteralSearchKernel
@@ -36,6 +40,28 @@ public class TestLiteralSearchKernel
         // with compressed references.
         assertThat(instanceSize(LiteralSearchKernel.class)).isEqualTo(instanceSize(KernelFields.class));
     }
+
+    @Test
+    public void testSubtitleCorpusCounts()
+            throws IOException
+    {
+        // Pinned native RE2 counts of each language's name for Sherlock Holmes over its whole
+        // OpenSubtitles sample, case-sensitive and not.
+        for (CorpusCount corpus : List.of(
+                new CorpusCount("Sherlock Holmes", "en-sampled.txt.gzip", 513, 522),
+                new CorpusCount("Шерлок Холмс", "ru-sampled.txt.gzip", 724, 746),
+                new CorpusCount("夏洛克·福尔摩斯", "zh-sampled.txt.gzip", 30, 30))) {
+            Slice source;
+            try (InputStream input = new GZIPInputStream(requireNonNull(TestLiteralSearchKernel.class.getResourceAsStream("/io/airlift/regulator/literal-corpus/" + corpus.fileName())))) {
+                source = Slices.wrappedBuffer(input.readAllBytes());
+            }
+            Slice literal = Slices.utf8Slice(corpus.literal());
+            assertThat(Re2.compile(literal).countMatches(source)).as(corpus.fileName()).isEqualTo(corpus.count());
+            assertThat(Re2.compile(literal, Re2.Options.defaults().setCaseSensitive(false)).countMatches(source)).as(corpus.fileName()).isEqualTo(corpus.caseInsensitiveCount());
+        }
+    }
+
+    private record CorpusCount(String literal, String fileName, long count, long caseInsensitiveCount) {}
 
     @Test
     public void testBoundedOffsetSearch()

@@ -367,6 +367,39 @@ public class TestTrinoLikeCorpus
 
         assertThat(TrinoLikePattern.compile(Slices.utf8Slice("\\%"), TrinoLikePattern.Options.defaults().setEscape('\\')).planForDiagnostics())
                 .isEqualTo(EQUALS);
+        // An escaped underscore is a literal, so the pattern is a prefix.
+        TrinoLikePattern escapedUnderscore = TrinoLikePattern.compile(Slices.utf8Slice("user\\_%"), TrinoLikePattern.Options.defaults().setEscape('\\'));
+        assertThat(escapedUnderscore.planForDiagnostics()).isEqualTo(STARTS_WITH);
+        assertThat(escapedUnderscore.matches(Slices.utf8Slice("user_name"))).isTrue();
+        assertThat(escapedUnderscore.matches(Slices.utf8Slice("username"))).isFalse();
+
+        // Everyday patterns compile with a backslash escape.
+        for (String pattern : List.of(
+                "%needle%",
+                "prefix%",
+                "%suffix",
+                "exact match",
+                "_",
+                "%",
+                "a_b_c",
+                "%foo%bar%",
+                "%a__b%",
+                "prefix%middle%suffix",
+                "___%",
+                "%x",
+                "%alpha%omega%",
+                "%😀%",
+                "http://%.example.com/%",
+                "ERROR%",
+                "%2024-__-__%",
+                "abc",
+                "%a%b%c%d%e%",
+                "%needle",
+                "%éè%",
+                "____-__-__",
+                "%.jpg")) {
+            assertThat(TrinoLikePattern.compile(Slices.utf8Slice(pattern), TrinoLikePattern.Options.defaults().setEscape('\\'))).as(pattern).isNotNull();
+        }
     }
 
     @Test

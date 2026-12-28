@@ -22,6 +22,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -675,6 +676,67 @@ public class TestTrinoRegexpFunctions
         assertThat(captured.replace(utf8("coolfunctionname!"), groups -> groups.getFirst()))
                 .isEqualTo(utf8("coolfunctionname!"));
     }
+
+    @Test
+    public void testLateMatchOperations()
+    {
+        // Each pattern against a run of filler that matches nowhere, or only in its last bytes,
+        // before a final line feed for the patterns that end at $. The public operations and the
+        // general engine agree, and extract and replace find exactly the late match.
+        Slice replacement = Slices.utf8Slice("_".repeat(128));
+        List<LateMatchCase> cases = List.of(
+                new LateMatchCase("[;x]", 'a', "x", false),
+                new LateMatchCase("([a-z]+)-([0-9]+)", '.', "abc-123", false),
+                new LateMatchCase("a$", 'b', "a", true),
+                new LateMatchCase("[a-z]+$", '1', "abc", true),
+                new LateMatchCase("(?:foo|bar)+$", '.', "foobar", true),
+                // The space before the letter is the word boundary.
+                new LateMatchCase("\\ba\\b", 'b', " a", false));
+        for (LateMatchCase lateMatchCase : cases) {
+            TrinoRegexp regexp = TrinoRegexp.compile(Slices.utf8Slice(lateMatchCase.pattern()));
+            for (int sourceLength : new int[] {1024, 32768}) {
+                for (boolean match : new boolean[] {false, true}) {
+                    byte[] sourceBytes = new byte[sourceLength];
+                    Arrays.fill(sourceBytes, (byte) lateMatchCase.fill());
+                    int end = lateMatchCase.finalLineFeed() ? sourceLength - 1 : sourceLength;
+                    if (lateMatchCase.finalLineFeed()) {
+                        sourceBytes[end] = '\n';
+                    }
+                    byte[] matchBytes = lateMatchCase.match().getBytes(UTF_8);
+                    if (match) {
+                        System.arraycopy(matchBytes, 0, sourceBytes, end - matchBytes.length, matchBytes.length);
+                    }
+                    Slice source = Slices.wrappedBuffer(sourceBytes);
+                    String description = "%s %s %s".formatted(lateMatchCase.pattern(), sourceLength, match ? "late match" : "no match");
+                    Slice expectedExtract = match ? Slices.utf8Slice(lateMatchCase.match().strip()) : null;
+                    Slice expectedReplacement = source;
+                    if (match) {
+                        DynamicSliceOutput output = new DynamicSliceOutput(sourceLength + replacement.length());
+                        output.writeBytes(source, 0, end - expectedExtract.length());
+                        output.writeBytes(replacement);
+                        output.writeBytes(source, end, sourceLength - end);
+                        expectedReplacement = output.slice();
+                    }
+
+                    assertThat(regexp.contains(source)).as(description).isEqualTo(match);
+                    assertThat(regexp.re2().matchInto(source, CompiledPattern.Anchor.UNANCHORED, null)).as(description).isEqualTo(match);
+                    assertThat(regexp.extract(source)).as(description).isEqualTo(expectedExtract);
+                    assertThat(regexp.replace(source, replacement)).as(description).isEqualTo(expectedReplacement);
+                }
+            }
+        }
+
+        // A four-byte text whose final line is the class run, or holds none of it.
+        TrinoRegexp finalLineClass = TrinoRegexp.compile(Slices.utf8Slice("[a-z]+$"));
+        for (String text : List.of("111\n", "abc\n")) {
+            Slice source = Slices.utf8Slice(text);
+            boolean expected = text.startsWith("a");
+            assertThat(finalLineClass.re2().lookingAt(source)).as(text).isEqualTo(expected);
+            assertThat(finalLineClass.re2().matchInto(source, CompiledPattern.Anchor.ANCHOR_START, null)).as(text).isEqualTo(expected);
+        }
+    }
+
+    private record LateMatchCase(String pattern, char fill, String match, boolean finalLineFeed) {}
 
     @Test
     public void testLargeUnicodeRepeatUsesCompactProgram()

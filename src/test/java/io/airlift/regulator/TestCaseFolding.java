@@ -14,12 +14,16 @@
 package io.airlift.regulator;
 
 import io.airlift.regulator.UnicodeDatabase.CodePointMappings;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.IntPredicate;
 
 import static io.airlift.regulator.CharClass.RUNEMAX;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestCaseFolding
 {
@@ -99,6 +103,27 @@ public class TestCaseFolding
         assertClosedUnderCaseFolding(CaseFolding.JAVA, JavaUnicodeProperties.lookup("IsWord")::contains, "Java \\w");
         assertClosedUnderCaseFolding(CaseFolding.JAVA, UnicodeGroups::isWord, "Java \\b");
         assertClosedUnderCaseFolding(CaseFolding.TRINO, EmptyOp::isUnicodeWord, "Trino \\b");
+    }
+
+    // Each front end's case-insensitive flag, with Java's Unicode case on, matches the other case
+    // of fold-heavy patterns. K lies outside the non-ASCII range but matches it through U+212A
+    // KELVIN SIGN; Java and Trino do not fold a bare \p{L}, so Σ checks only its membership.
+    @Test
+    public void testFrontEndsMatchOtherCase()
+    {
+        Map<String, String> otherCases = Map.of(
+                "\\p{L}", "Σ",
+                "[\\x{80}-\\x{10FFFF}]", "K",
+                "Les élèves étudient l'économie européenne à Genève", "LES ÉLÈVES ÉTUDIENT L'ÉCONOMIE EUROPÉENNE À GENÈVE",
+                "Η γρήγορη καφέ αλεπού πηδάει πάνω από τον τεμπέλη σκύλο", "Η ΓΡΉΓΟΡΗ ΚΑΦΈ ΑΛΕΠΟΎ ΠΗΔΆΕΙ ΠΆΝΩ ΑΠΌ ΤΟΝ ΤΕΜΠΈΛΗ ΣΚΎΛΟ",
+                "Съешь же ещё этих мягких французских булок да выпей чаю", "СЪЕШЬ ЖЕ ЕЩЁ ЭТИХ МЯГКИХ ФРАНЦУЗСКИХ БУЛОК ДА ВЫПЕЙ ЧАЮ",
+                "hello κόσμε", "HELLO ΚΌΣΜΕ");
+        for (Map.Entry<String, String> entry : otherCases.entrySet()) {
+            Slice text = Slices.utf8Slice(entry.getValue());
+            assertThat(Re2.compile(Slices.utf8Slice("(?i)" + entry.getKey())).find(text)).as("RE2 %s", entry.getKey()).isTrue();
+            assertThat(JavaRegexp.compile(Slices.utf8Slice("(?iu)" + entry.getKey())).find(text)).as("Java %s", entry.getKey()).isTrue();
+            assertThat(TrinoRegexp.compile(Slices.utf8Slice("(?i)" + entry.getKey())).contains(text)).as("Trino %s", entry.getKey()).isTrue();
+        }
     }
 
     // Each orbit is a cycle, so comparing every code point with its successor compares the whole

@@ -13,6 +13,7 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
@@ -20,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +45,31 @@ public class TestProgCompileEquivalence
 
             assertEquivalent(pattern, false, parsed.regexp());
             assertEquivalent(pattern, true, parsed.regexp());
+        }
+    }
+
+    @Test
+    public void testEveryCompileStageAcceptsThePatterns()
+    {
+        // Each stage of the compiler, the analyses beside it, and the public RE2 and Trino
+        // compiles accept every pattern, as Trino's Joni does.
+        List<String> patterns = new ArrayList<>(List.of(PATTERNS));
+        patterns.addAll(List.of("[a-z]+-[0-9]+", "[a-z]{8}-[0-9]{4}"));
+        for (String pattern : patterns) {
+            Slice slice = Slices.utf8Slice(pattern);
+            ParseResult parsed = RegexpParser.parse(slice, Regexp.LIKE_PERL);
+            Regexp normalized = Simplifier.simplify(parsed.regexp(), parsed.caseFolding());
+            assertThat(normalized).as(pattern).isNotNull();
+            assertThat(ExpressionAnalysis.analyzeNormalized(normalized, parsed.caseFolding())).as(pattern).isNotNull();
+            parsed.regexp().requiredPrefix(parsed.caseFolding());
+            assertThat(MatchLength.analyze(parsed.regexp(), parsed.caseFolding())).as(pattern).isNotNull();
+            for (Compiler.CompileStage stage : List.of(Compiler.CompileStage.RAW, Compiler.CompileStage.OPTIMIZED, Compiler.CompileStage.FLATTENED, Compiler.CompileStage.BYTEMAP)) {
+                assertThat(Compiler.compileNormalizedForBenchmark(normalized, false, 0, stage)).as("%s %s", pattern, stage).isNotNull();
+            }
+            assertThat(Compiler.compileNormalized(normalized, false, 0)).as(pattern).isNotNull();
+            assertThat(Re2.compile(slice)).as(pattern).isNotNull();
+            assertThat(TrinoRegexp.compile(slice)).as(pattern).isNotNull();
+            assertThat(TestingTrinoJoni.joniPattern(pattern)).as(pattern).isNotNull();
         }
     }
 

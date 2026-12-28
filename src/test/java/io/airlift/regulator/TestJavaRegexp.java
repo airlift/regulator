@@ -20,6 +20,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -29,6 +30,7 @@ import java.util.stream.Stream;
 
 import static io.airlift.regulator.TestingEngineAgreement.truncatedLeads;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestJavaRegexp
@@ -168,6 +170,33 @@ public class TestJavaRegexp
     // Properties, word boundaries, and character names hold Unicode 18.0 data on every JVM. Unicode
     // 18.0 added U+0558 MODIFIER LETTER ARMENIAN SMALL EH, a letter, and the Seal script, which
     // starts at U+3D000.
+    @Test
+    public void testNamedCaptureOperationsOnLongText()
+    {
+        // A named word-number pair in the middle of filler, or none, at 64 bytes and 32 KiB. The
+        // text starts and ends with filler, so lookingAt and matches always fail.
+        JavaRegexp regexp = JavaRegexp.compile(utf8Slice("(?<word>[a-z]+)-(?<number>[0-9]+)"));
+        for (int sourceLength : new int[] {64, 32_768}) {
+            for (boolean match : new boolean[] {true, false}) {
+                byte[] bytes = new byte[sourceLength];
+                Arrays.fill(bytes, (byte) '.');
+                if (match) {
+                    byte[] pair = "abc-123".getBytes(StandardCharsets.UTF_8);
+                    System.arraycopy(pair, 0, bytes, sourceLength / 2, pair.length);
+                }
+                Slice source = wrappedBuffer(bytes);
+                String description = sourceLength + (match ? " match" : " no match");
+                assertThat(regexp.find(source)).as(description).isEqualTo(match);
+                assertThat(regexp.lookingAt(source)).as(description).isFalse();
+                assertThat(regexp.matches(source)).as(description).isFalse();
+                assertThat(regexp.find(source, 1, source.length() - 1)).as(description).isEqualTo(match);
+                assertThat(regexp.findInto(source, new int[6])).as(description).isEqualTo(match);
+                assertThat(regexp.findResult(source) != null).as(description).isEqualTo(match);
+                assertThat(regexp.matcher(source).find()).as(description).isEqualTo(match);
+            }
+        }
+    }
+
     @Test
     public void testUnicode18DataOnEveryJvm()
     {

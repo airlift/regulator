@@ -49,6 +49,64 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestExpressionAnalysis
 {
+    /// Patterns accepted by the RE2, Trino, and Java frontends with the same source text.
+    private static final List<String> SHARED_REGEXP_CORPUS = List.of(
+            "(.*)-(\\d+)-of-(\\d+)",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ$",
+            "[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ$",
+            "([ -~])*(A)(B)(C)(D)(E)(F)(G)(H)(I)(J)(K)(L)(M)(N)(O)(P)(Q)(R)(S)(T)(U)(V)(W)(X)(Y)(Z)$",
+            "[0-9]+.(.*)",
+            "(?i)ABCDEFGHIJKLMNOPQRSTUVWXYZ$",
+            "([a-z]+)-([0-9]+)",
+            "[a-z]{8}-[0-9]{4}",
+            "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}",
+            "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            "([A-Za-z_][A-Za-z0-9_]*)=([^ ]+)",
+            "\"([^\"]*)\"",
+            "ERROR|WARN|FATAL",
+            "\\s+",
+            "\\p{L}+",
+            ".*coolfunctionname.*",
+            "literal",
+            "\\d{3}/\\d{3}/\\d{4}",
+            "https?://[^\\s/$.?#][^\\s]*",
+            "^(\\d{4}-\\d{2}-\\d{2}) (\\d{2}:\\d{2}:\\d{2}),(\\d{3}) \\[(\\w+)\\] (\\w+) (.*)$",
+            "(?i)(select|insert|update|delete)\\s+",
+            "\\b(foo|bar|baz|qux)\\b",
+            "^[a-zA-Z_][a-zA-Z0-9_]*$",
+            "(\\w+)@(\\w+)\\.com",
+            "[\\p{Lu}\\p{Ll}]+\\d*",
+            "(?s).*?<title>(.*?)</title>",
+            "a{2,5}b{3}c?d*",
+            "\\d{1,3}(,\\d{3})*(\\.\\d+)?",
+            "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \\d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \\d{4}",
+            "[^\\x00-\\x7F]+",
+            "x$",
+            "[,;]",
+            ";",
+            "\\bX",
+            "(?i)hello world",
+            "^(?:GET|POST|PUT|DELETE) /[^ ]* HTTP/1\\.[01]$",
+            "[0-9]{3}-[0-9]{2}-[0-9]{4}",
+            "(a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p)+",
+            "[[:alpha:]][[:alnum:]]*",
+            "(?:\\d+\\.){3}\\d+:\\d{1,5}",
+            "\\$[0-9]+(\\.[0-9]{2})?",
+            "(?i)\\.(jpe?g|png|gif|webp)$");
+
+    @Test
+    public void testSharedCorpusCompilesInEachLanguage()
+    {
+        for (String pattern : SHARED_REGEXP_CORPUS) {
+            Slice slice = utf8Slice(pattern);
+            assertThat(Re2.compile(slice)).as("RE2 %s", pattern).isNotNull();
+            assertThat(TrinoRegexp.compile(slice)).as("Trino %s", pattern).isNotNull();
+            assertThat(JavaRegexp.compile(slice)).as("Java %s", pattern).isNotNull();
+        }
+    }
+
     @Test
     public void testLengthAndExpressionFacts()
     {
@@ -131,15 +189,13 @@ public class TestExpressionAnalysis
         for (String workloadId : TestingEverydayTrinoRegexpBenchmarkInputs.workloadIds()) {
             everydayPatterns.add(TestingEverydayTrinoRegexpBenchmarkInputs.create(workloadId).pattern().toStringUtf8());
         }
-        Set<String> sharedPatterns = new LinkedHashSet<>(BenchmarkCompileCorpus.SHARED_REGEXP_CORPUS);
         assertThat(upstreamPatterns).hasSizeGreaterThanOrEqualTo(22);
         assertThat(everydayPatterns).hasSizeGreaterThanOrEqualTo(12);
-        assertThat(sharedPatterns).hasSizeGreaterThanOrEqualTo(42);
 
         Set<String> patterns = new LinkedHashSet<>();
         patterns.addAll(upstreamPatterns);
         patterns.addAll(everydayPatterns);
-        patterns.addAll(sharedPatterns);
+        patterns.addAll(SHARED_REGEXP_CORPUS);
         for (String pattern : patterns) {
             Slice slice = utf8Slice(pattern);
             for (ParseResult parsed : Arrays.asList(

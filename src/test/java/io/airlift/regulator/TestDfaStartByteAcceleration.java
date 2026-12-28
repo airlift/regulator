@@ -202,6 +202,57 @@ public class TestDfaStartByteAcceleration
     }
 
     @Test
+    public void testSmallByteSetConsumersFindAndCount()
+    {
+        // Patterns led, or followed at a fixed offset, by a small byte set, over 4 KiB of filler
+        // with no match, one at the end, a set byte every 13 bytes that begins none, or a match
+        // every 97 bytes.
+        for (SmallByteSetCase consumer : List.of(
+                new SmallByteSetCase("[xy][0-9]{4}", "x1234", "xy", 0, 'a'),
+                new SmallByteSetCase("[xyz][0-9]{4}", "x1234", "xyz", 0, 'a'),
+                new SmallByteSetCase("([a-z]+)-([0-9]+)", "abc-123", "abcdefghijklmnopqrstuvwxyz", 0, '.'),
+                new SmallByteSetCase("(?:[A-Z_a-z]+)-([0-9]+)", "abc-123", "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz", 0, '.'),
+                new SmallByteSetCase("Tom|Sawyer|Huckleberry|Finn", "Tom", "FHST", 0, '.'),
+                new SmallByteSetCase("(\\p{Sm}+)-([0-9]+)", "+-1234", "+", 0, '.'),
+                new SmallByteSetCase("(\\p{Lu}+)-([0-9]+)", "A-1234", "A", 0, '.'),
+                new SmallByteSetCase("(\\w+)-([0-9]+)", "A-1", "A", 0, '*'),
+                // 0xCE leads the two-byte Greek capitals.
+                new SmallByteSetCase("(\\p{Greek}+)-([0-9]+)", "\u0391-1", "\u00CE", 0, '.'),
+                new SmallByteSetCase("[a-z]{8}[01][0-9]{4}", "abcdefgh01234", "01", 8, 'a'),
+                new SmallByteSetCase("[a-z]{8}[012][0-9]{4}", "abcdefgh01234", "012", 8, 'a'))) {
+            Re2 pattern = Re2.compile(Slices.utf8Slice(consumer.pattern()));
+            byte[] match = consumer.match().getBytes(StandardCharsets.UTF_8);
+
+            byte[] absent = new byte[4_096];
+            Arrays.fill(absent, (byte) consumer.background());
+            byte[] lateMatch = absent.clone();
+            System.arraycopy(match, 0, lateMatch, lateMatch.length - match.length, match.length);
+            byte[] falsePositives = absent.clone();
+            for (int position = consumer.candidateOffset(); position < falsePositives.length; position += 13) {
+                falsePositives[position] = (byte) consumer.candidates().charAt((position / 13) % consumer.candidates().length());
+            }
+            byte[] repeated = absent.clone();
+            int repeatedCount = 0;
+            for (int position = 0; position + match.length <= repeated.length; position += 97) {
+                System.arraycopy(match, 0, repeated, position, match.length);
+                repeatedCount++;
+            }
+
+            assertSmallByteSetResult(pattern, "absent", absent, 0);
+            assertSmallByteSetResult(pattern, "late match", lateMatch, 1);
+            assertSmallByteSetResult(pattern, "dense false positives", falsePositives, 0);
+            assertSmallByteSetResult(pattern, "repeated match", repeated, repeatedCount);
+        }
+    }
+
+    private static void assertSmallByteSetResult(Re2 pattern, String shape, byte[] source, long expectedCount)
+    {
+        Slice text = Slices.wrappedBuffer(source);
+        assertThat(pattern.find(text)).as("%s %s", pattern.pattern().toStringUtf8(), shape).isEqualTo(expectedCount > 0);
+        assertThat(pattern.countMatches(text)).as("%s %s", pattern.pattern().toStringUtf8(), shape).isEqualTo(expectedCount);
+    }
+
+    @Test
     public void testContiguousStartByteRangeUsesRangeScanner()
     {
         Prog program = compile("([a-z]+)-([0-9]+)");
@@ -1925,6 +1976,8 @@ public class TestDfaStartByteAcceleration
     }
 
     private record UnanchoredSearchCase(String pattern, String match) {}
+
+    private record SmallByteSetCase(String pattern, String match, String candidates, int candidateOffset, char background) {}
 
     private record MixedSetCase(String pattern, String match) {}
 

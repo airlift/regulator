@@ -540,6 +540,52 @@ public class TestPrefixAcceleration
     }
 
     @Test
+    public void testLogLiteralProbes()
+    {
+        // Literal-led patterns over application and access log lines, where common letters stop a
+        // first-byte scan every few bytes, each compiled with the distribution learned from lines
+        // without any of the literals. SERVICE and TOKEN probe a rarer letter than their first
+        // byte; the rest keep it: USER and ERROR have no later byte four times rarer, GET, URL, and
+        // HTTPS begin with their rarest byte, and HTTPS searches lines dense with slashes, the
+        // byte a punctuation probe would choose. The RE2 and Trino results, the DFA's prefix
+        // scan, and the Trino plan's leading-literal probe agree on every line shape.
+        ByteFrequencies frequencies = logBackgroundFrequencies();
+        for (LogWorkload workload : LogWorkload.values()) {
+            Slice expression = Slices.utf8Slice(workload.expression);
+            Re2 re2 = Re2.compile(expression, Re2.Options.defaults().setByteFrequencies(frequencies));
+            Prog program = re2.forwardProgramForDiagnostics();
+            TrinoRegexp trino = TrinoRegexp.compile(expression, TrinoRegexp.Options.defaults().setByteFrequencies(frequencies));
+            assertThat(trino.re2().usesScanPlanForDiagnostics()).as(workload.name()).isTrue();
+            ParseResult parsed = TrinoRegexpParser.parse(expression, Regexp.LIKE_PERL);
+            ScanPlan plan = ScanPlan.analyze(parsed.regexp(), parsed.capturingGroupCount(), false, parsed.caseFolding(), frequencies);
+            assertThat(plan.leadingLiteralProbeOffsetForDiagnostics()).as(workload.name()).isEqualTo(workload.probeOffset);
+            for (boolean everyLine : new boolean[] {false, true}) {
+                String description = workload + (everyLine ? " every line" : " late match");
+                Slice input = logLines(workload, everyLine, 65_536);
+                long lines = input.toStringUtf8().chars().filter(character -> character == '\n').count();
+                long expectedCount = everyLine ? lines : 1;
+                Prog.PrefixAccelStrategy expectedStrategy = workload.probeOffset == 0 && program.usesVectorForSingleBytePrefix(input.length())
+                        ? Prog.PrefixAccelStrategy.FUSED_VECTOR
+                        : Prog.PrefixAccelStrategy.REPEATED_BYTE;
+                assertThat(program.canPrefixAccel()).as(description).isTrue();
+                assertThat(program.prefixAccelStrategy(input.length())).as(description).isEqualTo(expectedStrategy);
+                assertThat(program.prefixAccelProbeOffset()).as(description).isEqualTo(workload.probeOffset);
+                assertThat(re2.find(input)).as(description).isTrue();
+                assertThat(re2.count(input)).as(description).isEqualTo(expectedCount);
+                assertThat(trino.contains(input)).as(description).isTrue();
+                assertThat(trino.count(input)).as(description).isEqualTo(expectedCount);
+                assertThat(Dfa.search(program, input, false, Prog.MatchKind.FIRST_MATCH, true)).as(description).isPositive();
+            }
+        }
+
+        // An input under 1 KiB keeps the repeated first-byte scan even with the Vector API.
+        Re2 user = Re2.compile(Slices.utf8Slice(LogWorkload.USER.expression), Re2.Options.defaults().setByteFrequencies(frequencies));
+        Slice shortInput = logLines(LogWorkload.USER, true, 128);
+        assertThat(user.forwardProgramForDiagnostics().prefixAccelStrategy(128)).isEqualTo(Prog.PrefixAccelStrategy.REPEATED_BYTE);
+        assertThat(user.count(shortInput)).isEqualTo(shortInput.toStringUtf8().chars().filter(character -> character == '\n').count());
+    }
+
+    @Test
     public void testExactStrategyCutoff()
     {
         Prog program = configuredProgram(PREFIX, false);
@@ -1211,6 +1257,110 @@ public class TestPrefixAcceleration
         assertThat(program.prefixAccelMaximumLead()).as(description).isEqualTo(maximumLead);
         assertThat(program.prefixAccelFoldCaseFirstOffset()).as(description).isEqualTo(firstOffset);
         assertThat(program.prefixAccelFoldCaseSecondOffset()).as(description).isEqualTo(secondOffset);
+    }
+
+    // Whole log lines of the workload's format totalling at least `length` bytes. The workload's
+    // literal occurs once per line, or only in the last line, and nowhere else.
+    private static Slice logLines(LogWorkload workload, boolean everyLine, int length)
+    {
+        StringBuilder text = new StringBuilder(length + 256);
+        for (int line = 0; text.length() < length; line++) {
+            String plain = workload.line(line, "");
+            boolean last = text.length() + plain.length() >= length;
+            text.append(everyLine || last ? workload.line(line, " " + workload.occurrence(line)) : plain);
+        }
+        return Slices.wrappedBuffer(text.toString().getBytes(UTF_8));
+    }
+
+    // The distribution learned from 1,000 lines of each format without any workload's literal.
+    private static ByteFrequencies logBackgroundFrequencies()
+    {
+        ByteFrequencies.Builder builder = ByteFrequencies.builder();
+        for (int line = 0; line < 1_000; line++) {
+            builder.add(Slices.utf8Slice(applicationLogLine(line, "")));
+            builder.add(Slices.utf8Slice(accessLogLine(line, "")));
+        }
+        return builder.build();
+    }
+
+    private static String applicationLogLine(int line, String target)
+    {
+        String level = switch (line % 3) {
+            case 0 -> "INFO ";
+            case 1 -> "WARN ";
+            default -> "DEBUG";
+        };
+        String message = switch (line % 4) {
+            case 0 -> "session started for customer " + (line * 7919 % 100_000) + " in region us-east-" + (line % 4);
+            case 1 -> "retrying request " + line + ", server responded slowly after " + (line % 900) + " ms";
+            case 2 -> "cache miss for key order-" + (line * 31 % 10_000) + ", fetching from store replica " + (line % 3);
+            default -> "processed " + (line % 50) + " messages, queue depth " + (line % 200) + ", errors=0";
+        };
+        return String.format(Locale.ROOT, "2026-10-05 12:%02d:%02d.%03d %s [worker-%d] %s%s\n", line / 60 % 60, line % 60, line * 37 % 1000, level, line % 16, message, target);
+    }
+
+    // An access log line with about a dozen slashes and no lowercase h.
+    private static String accessLogLine(int line, String target)
+    {
+        String method = switch (line % 3) {
+            case 0 -> "POST";
+            case 1 -> "PUT";
+            default -> "DELETE";
+        };
+        return String.format(
+                Locale.ROOT,
+                "10.%d.%d.%d - - [05/Oct/2026:12:%02d:%02d +0000] \"%s /api/v2/accounts/%d/orders/%d/items?page=%d HTTP/1.1\" %d %d \"-\" \"curl/8.%d.0\"%s\n",
+                line % 4,
+                line * 7 % 256,
+                line * 13 % 256,
+                line / 60 % 60,
+                line % 60,
+                method,
+                line * 7919 % 100_000,
+                line * 31 % 10_000,
+                line % 9,
+                line % 5 == 0 ? 201 : 200,
+                512 + line * 37 % 4096,
+                line % 7,
+                target);
+    }
+
+    private enum LogWorkload
+    {
+        SERVICE("svc1://([^/ ]+)/", 1),
+        TOKEN("token=(\\w+)", 2),
+        USER("user=(\\w+)", 0),
+        ERROR("error: (\\d+)", 0),
+        GET("GET /(\\S+)", 0),
+        URL("https?://([^/ ]+)/", 0),
+        HTTPS("https://([^/ ]+)/", 0);
+
+        private final String expression;
+        private final int probeOffset;
+
+        LogWorkload(String expression, int probeOffset)
+        {
+            this.expression = expression;
+            this.probeOffset = probeOffset;
+        }
+
+        String line(int line, String target)
+        {
+            return this == HTTPS ? accessLogLine(line, target) : applicationLogLine(line, target);
+        }
+
+        String occurrence(int line)
+        {
+            return switch (this) {
+                case SERVICE -> "svc1://shard-" + (line % 8) + ".internal/orders";
+                case TOKEN -> "token=tk" + line;
+                case USER -> "user=account" + line;
+                case ERROR -> "error: " + (500 + line % 100);
+                case GET -> "GET /orders/" + line + ".json";
+                case URL -> "https://host" + (line % 10) + ".example/path";
+                case HTTPS -> "https://cdn" + (line % 10) + ".example/assets/app.js";
+            };
+        }
     }
 
     /// Texts that hold each spelling of a case-insensitive literal whose prefix scan searches for
