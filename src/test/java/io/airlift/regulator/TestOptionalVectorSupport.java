@@ -26,8 +26,16 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-public class TestOptionalVectorScanner
+/// The vector scanners load only with the Vector API module and a preferred vector of at least
+/// 16 bytes: [VectorScannerProbe] runs scan plans, prefix acceleration, and the DFA's scans in a
+/// forked JVM, which reports whether each took its vector or its scalar and SWAR form.
+public class TestOptionalVectorSupport
 {
+    private static final List<String> VECTOR_SCANNERS = List.of(
+            "io.airlift.regulator.VectorScanner source:",
+            "io.airlift.regulator.VectorByteSetScanner source:",
+            "io.airlift.regulator.VectorPrefixScanner source:");
+
     @Test
     public void testWithAndWithoutVectorModule()
             throws Exception
@@ -38,9 +46,10 @@ public class TestOptionalVectorScanner
         assertThat(disabled.classLoadLog())
                 .contains("io.airlift.regulator.ScanPlan source:")
                 .contains("io.airlift.regulator.ScanPlanRun source:")
-                .doesNotContain("io.airlift.regulator.VectorScanner source:")
-                .doesNotContain("io.airlift.regulator.VectorByteSetScanner source:")
                 .doesNotContain("jdk.incubator.vector.");
+        for (String scanner : VECTOR_SCANNERS) {
+            assertThat(disabled.classLoadLog()).doesNotContain(scanner);
+        }
 
         // With the module, the probe still takes the scalar scans if its preferred vector is too
         // small, such as under a limit in `JAVA_TOOL_OPTIONS`.
@@ -49,20 +58,23 @@ public class TestOptionalVectorScanner
         assertThat(enabled.exitCode()).as(enabled.output()).isZero();
         assertThat(enabled.output()).contains(vectorScans ? "OK vector" : "OK scalar");
         assertThat(enabled.classLoadLog()).contains("jdk.incubator.vector.ByteVector");
-        assertThat(enabled.classLoadLog().contains("io.airlift.regulator.VectorScanner source:")).isEqualTo(vectorScans);
-        assertThat(enabled.classLoadLog().contains("io.airlift.regulator.VectorByteSetScanner source:")).isEqualTo(vectorScans);
+        for (String scanner : VECTOR_SCANNERS) {
+            assertThat(enabled.classLoadLog().contains(scanner)).as(scanner).isEqualTo(vectorScans);
+        }
     }
 
     @Test
     public void testEightByteVectorsUseScalarScanners()
             throws Exception
     {
-        // The nibble-table scans need at least 16 lanes, so an 8-byte preferred vector
-        // keeps every scan scalar even with the module resolved.
+        // The vector and nibble-table scans need at least 16 lanes, so an 8-byte preferred vector
+        // keeps every scan off the Vector API even with the module resolved.
         ProbeResult smallVectors = runProbe(List.of("--add-modules", "jdk.incubator.vector", "-XX:MaxVectorSize=8"), false);
         assertThat(smallVectors.exitCode()).as(smallVectors.output()).isZero();
         assertThat(smallVectors.output()).contains("OK scalar");
-        assertThat(smallVectors.classLoadLog()).doesNotContain("io.airlift.regulator.VectorScanner source:").doesNotContain("io.airlift.regulator.VectorByteSetScanner source:");
+        for (String scanner : VECTOR_SCANNERS) {
+            assertThat(smallVectors.classLoadLog()).doesNotContain(scanner);
+        }
     }
 
     /// A forked probe JVM runs at this JVM's vector width, such as that of CI's 8-byte and 16-byte
@@ -78,7 +90,7 @@ public class TestOptionalVectorScanner
     private static ProbeResult runProbe(List<String> jvmArguments, boolean expectedVectorScans)
             throws IOException, InterruptedException
     {
-        Path classLoadLog = Files.createTempFile("vector-trino-class-load-", ".log");
+        Path classLoadLog = Files.createTempFile("vector-class-load-", ".log");
         try {
             List<String> command = new ArrayList<>();
             command.add(System.getProperty("java.home") + "/bin/java");

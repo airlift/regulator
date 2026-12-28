@@ -32,7 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
-import static io.airlift.regulator.TestRe2ScanPlan.bytes;
+import static io.airlift.regulator.TestCrossLanguageScanPlan.bytes;
 import static io.airlift.regulator.TestingPatternShapes.shape;
 import static io.airlift.regulator.TestingTrinoJoni.group;
 import static io.airlift.regulator.TestingTrinoJoni.joniMatches;
@@ -48,6 +48,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TestScanPlan
 {
     static final String URL = "^https?://(?:www\\.)?([^/]+)/.*$";
+    // A plan of 33 operations, one less than the limit, whose optionals retry near it.
+    private static final String OPERATION_LIMIT_PATTERN = "^" + "[ab]{1}:".repeat(13) + "(?:w)?(?:x)?(?:y)?(?:z)?([w-z]+):$";
+    // Fourteen literals before three delimited captures, a plan of 32 operations after compaction.
+    private static final String COMPACTED_PATTERN = "^" + "[ab]{1}:".repeat(14) + "([^/]+)/([^;]+);([^|]+)\\|$";
     // One admitted pattern for each scan executor. The template placeholder is capture group one.
     private static final List<ExecutorRoute> EXECUTOR_ROUTES = List.of(
             new ExecutorRoute(URL, "https://www.%s/path", true, false),
@@ -97,8 +101,6 @@ public class TestScanPlan
 
     private record ExpressionInput(String expression, String input) {}
 
-    private record ExpressionTemplates(String expression, List<String> templates) {}
-
     private record ExpressionAttempts(String expression, int attempts) {}
 
     private record PlanAdmission(String expression, boolean admitted) {}
@@ -113,7 +115,9 @@ public class TestScanPlan
 
     private record LiteralKernelCase(String expression, CompiledPattern.BooleanPlanKind find, String text, String group) {}
 
-    private record MalformedView(String expression, String template, boolean scanPlan) {}
+    private record MalformedView(String expression, String template, boolean planned) {}
+
+    private record MalformedCase(String expression, boolean planned, List<Slice> inputs) {}
 
     private record MalformedRow(String expression, String template, byte[] malformed, String match) {}
 
@@ -122,23 +126,61 @@ public class TestScanPlan
     @Test
     public void testPublicCallsBypassTheSemanticProgram()
     {
+        // With ordinary program execution unable to succeed, every public call still reports
+        // Joni's matches, so each runs on the plan: anchored, dot-all, unanchored, byte-set, and
+        // optional-capture plans, the last of which clears the groups of a skipped optional.
+        for (ExpressionInputs entry : List.of(
+                new ExpressionInputs(URL, List.of("https://www./path", "https://example.com/path")),
+                new ExpressionInputs("(?s)" + URL, List.of("https://www./path", "https://example.com/path")),
+                new ExpressionInputs("https?://([^/]+)/", List.of("prefix https://host/path")),
+                new ExpressionInputs("^([a-z0-9_]{2,8}):([^/:]{2,4})/$", List.of("abc_1:é😀/", "abc_1:é/", "abc_1:é😀界道語/")),
+                new ExpressionInputs("^(?:(a)(b))?ab([^/]+)/$", List.of("abhost/", "ababhost/")))) {
+            String expression = entry.expression();
+            Regex oracle = joniPattern(expression);
+            TrinoRegexp regexp = withoutOrdinaryEngine(expression);
+            assertThat(regexp.re2().usesScanPlanForDiagnostics()).as(expression).isTrue();
+            verifyOperations(expression + " without the ordinary engine", regexp, source -> joniMatches(oracle, source), entry.inputs().stream().map(TestScanPlan::view).toList(), true);
+        }
+        // Replacement templates read groups past the first, and a reused matcher clears the groups
+        // of an optional that a later match skips.
+        TrinoRegexp byteSet = withoutOrdinaryEngine("^([a-z0-9_]{2,8}):([^/:]{2,4})/$");
+        assertThat(byteSet.replace(utf8Slice("abc_1:é😀/"), utf8Slice("$2"))).isEqualTo(utf8Slice("é😀"));
+        TrinoRegexp optional = withoutOrdinaryEngine("^(?:(a)(b))?ab([^/]+)/$");
+        Slice skipped = utf8Slice("abhost/");
+        assertThat(optional.replace(skipped, utf8Slice("$1-$2-$3"))).isEqualTo(utf8Slice("--host"));
+        TrinoRegexpMatcher matcher = optional.matcher(skipped);
+        assertThat(matcher.find()).isTrue();
+        assertThat(matcher.group(1)).isNull();
+        assertThat(matcher.group(2)).isNull();
+        assertThat(matcher.group(3)).isEqualTo(utf8Slice("host"));
+        assertThat(matcher.reset(utf8Slice("ababhost/")).find()).isTrue();
+        assertThat(matcher.group(1)).isEqualTo(utf8Slice("a"));
+        assertThat(matcher.group(2)).isEqualTo(utf8Slice("b"));
+        assertThat(matcher.reset(skipped).find()).isTrue();
+        assertThat(matcher.start(1)).isEqualTo(-1);
+        assertThat(matcher.end(2)).isEqualTo(-1);
+        // Anchored plans compute no reverse program or first-match DFA, and an unanchored plan no
+        // candidate-start or group-zero cursor.
         for (String expression : List.of(URL, "(?s)" + URL)) {
             TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
-            assertThat(regexp.re2().usesScanPlanForDiagnostics()).isTrue();
-            // Make ordinary program execution unable to succeed; retaining a plan alone would
-            // not make these public calls pass this test.
-            disableOrdinaryEngine(regexp);
-            Slice source = utf8Slice("https://www./path");
-            assertThat(regexp.contains(source)).isTrue();
-            assertThat(regexp.extract(source, 1)).isEqualTo(utf8Slice("www."));
-            assertThat(regexp.replace(source, utf8Slice("$1"))).isEqualTo(utf8Slice("www."));
-            TrinoRegexpMatcher matcher = regexp.matcher(source);
-            assertThat(matcher.find()).isTrue();
-            assertThat(matcher.group(1)).isEqualTo(utf8Slice("www."));
-            TrinoRegexpMatcher boundaries = regexp.matcher(source, 0);
-            assertThat(boundaries.find()).isTrue();
-            assertThat(boundaries.end()).isEqualTo(source.length());
+            assertThat(regexp.extract(utf8Slice("https://www./path"), 1)).isEqualTo(utf8Slice("www."));
+            assertThat(regexp.contains(utf8Slice("https://example.com/path"))).isTrue();
+            assertThat(regexp.re2().reverseProgramIfComputedForDiagnostics()).isNull();
+            assertThat(regexp.re2().forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
         }
+        TrinoCompiledPattern unanchored = TrinoRegexp.compile(utf8Slice("https?://([^/]+)/")).re2();
+        assertThat(unanchored.createCandidateStartCursor()).isNull();
+        assertThat(unanchored.createGroupZeroForwardCursor()).isNull();
+    }
+
+    @Test
+    public void testStartAnchoredPlanCountsWithOneAttempt()
+    {
+        // A start-anchored plan matches at most once, so count makes one attempt; its end matches
+        // before a final LF.
+        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("^x([a-z]+)$"));
+        assertThat(regexp.re2().scanPlanCount()).isEqualTo(CompiledPattern.ScanPlanCount.SINGLE_ATTEMPT);
+        assertThat(regexp.count(utf8Slice("xab\n"))).isEqualTo(1);
     }
 
     @Test
@@ -186,19 +228,6 @@ public class TestScanPlan
     }
 
     @Test
-    public void testUrlUsesScanPlan()
-    {
-        for (String expression : List.of(URL, "(?s)" + URL)) {
-            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
-            assertThat(regexp.re2().usesScanPlanForDiagnostics()).isTrue();
-            assertThat(regexp.extract(utf8Slice("https://www./path"), 1)).isEqualTo(utf8Slice("www."));
-            assertThat(regexp.contains(utf8Slice("https://example.com/path"))).isTrue();
-            assertThat(regexp.re2().reverseProgramIfComputedForDiagnostics()).isNull();
-            assertThat(regexp.re2().forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
-        }
-    }
-
-    @Test
     public void testClickHouseAnchoredPartialPatternsUseScanPlan()
     {
         List<String> inputs = List.of(
@@ -219,11 +248,6 @@ public class TestScanPlan
             verifyAgainstJoni(expression, inputs);
         }
         assertThat(TrinoRegexp.compile(utf8Slice(URL)).re2().usesPartialScanPlanForDiagnostics()).isFalse();
-
-        ScanPlan plan = analyze("^https?://([^/]+)");
-        assertThat(plan).isNotNull();
-        assertThat(plan.isPartialMatch()).isTrue();
-        assertThat(plan.operationsForDiagnostics()).isEqualTo("LITERAL,OPTIONAL,LITERAL,RE2_RUN");
     }
 
     @Test
@@ -365,21 +389,6 @@ public class TestScanPlan
             assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics()).as(expression).isEqualTo(planned);
             verifyAgainstJoni(expression, entry.inputs(), planned);
         }
-
-        assertThat(scanOperations("^(?:ab){2}([^/]+)/$"))
-                .isEqualTo("LITERAL,RE2_DELIMITED_CAPTURE,END");
-        assertThat(scanOperations("^(?:ab){2,4}([^/]+)/$"))
-                .isEqualTo("LITERAL,OPTIONAL,OPTIONAL,RE2_DELIMITED_CAPTURE,END");
-
-        for (String expression : List.of(
-                "^(?:(a)b){2}([^/]+)/$",
-                "^(?:ab)+([^/]+)/$",
-                "^(?:ab){1,6}([^/]+)/$",
-                "^(?:ab){129}([^/]+)/$")) {
-            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics())
-                    .as(expression)
-                    .isFalse();
-        }
     }
 
     private static String scanOperations(String expression)
@@ -506,7 +515,6 @@ public class TestScanPlan
                 "missing",
                 "？wide=1"));
 
-        assertThat(scanOperations(expression)).isEqualTo("RUN,SAVE,RE2_RUN,SAVE,LITERAL");
         TrinoRegexpMatcher matcher = TrinoRegexp.compile(utf8Slice(expression)).matcher(utf8Slice("path?first=1&second=2"));
         assertThat(matcher.find()).isTrue();
         assertThat(matcher.group(1)).isEqualTo(utf8Slice("first"));
@@ -571,31 +579,6 @@ public class TestScanPlan
     }
 
     @Test
-    public void testUnanchoredSearchBypassesSemanticProgram()
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("https?://([^/]+)/"));
-        assertThat(regexp.re2().usesScanPlanForDiagnostics()).isTrue();
-        assertThat(regexp.re2().createCandidateStartCursor()).isNull();
-        assertThat(regexp.re2().createGroupZeroForwardCursor()).isNull();
-        disableOrdinaryEngine(regexp);
-
-        Slice source = utf8Slice("!prefix https://host/path?").slice(1, "prefix https://host/path".length());
-        assertThat(regexp.contains(source)).isTrue();
-        assertThat(regexp.extract(source, 1)).isEqualTo(utf8Slice("host"));
-        assertThat(regexp.replace(source, utf8Slice("$1"))).isEqualTo(utf8Slice("prefix hostpath"));
-        TrinoRegexpMatcher matcher = regexp.matcher(source);
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.start()).isEqualTo("prefix ".length());
-        assertThat(matcher.end()).isEqualTo("prefix https://host/".length());
-        assertThat(matcher.group(1)).isEqualTo(utf8Slice("host"));
-
-        TrinoRegexpMatcher boundaries = regexp.matcher(source, 0);
-        assertThat(boundaries.find()).isTrue();
-        assertThat(boundaries.start()).isEqualTo("prefix ".length());
-        assertThat(boundaries.end()).isEqualTo("prefix https://host/".length());
-    }
-
-    @Test
     public void testUnanchoredSearchDoesNotStartInsideUtf8CodePoint()
     {
         // Non-ASCII member bytes start candidates, including after ASCII bytes the scan skips.
@@ -628,10 +611,6 @@ public class TestScanPlan
             assertThat(pattern.usesScanPlanForDiagnostics()).as(expression).isTrue();
             ScanPlan plan = requireNonNull(analyze(expression));
             assertThat(plan.candidateAttemptsForDiagnostics(input)).as("%s candidate attempts", expression).isEqualTo(attempts.attempts());
-        }
-        // Longer leading runs keep the ordinary engine.
-        for (String expression : List.of("(\\d+)zz", "([0-9]+)a", "([a-c]{2,}):", "(?i)(\\d+)zz")) {
-            assertThat(analyze(expression)).as(expression).isNull();
         }
     }
 
@@ -1111,29 +1090,117 @@ public class TestScanPlan
     }
 
     @Test
-    public void testCaptureFreeLiteralPatternsKeepExistingRoute()
+    public void testPlanOperations()
     {
-        for (String expression : List.of("^foo", "^foo$", "^foo(?:bar)?")) {
-            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics())
-                    .as(expression)
-                    .isFalse();
-        }
+        // The operations each admitted shape compiles to. Builder compaction merges a URL's host
+        // and path into a delimited capture and a run; a bounded literal repetition becomes
+        // optional literals; rich capture runs keep their boundary saves; and both the optional
+        // body and its skip arm of the last row reach a nullable run.
+        record OperationsCase(String expression, String operations) {}
 
-        verifyAgainstJoni("^foo[0-9]+$", List.of("foo1", "foo123", "foo", "foo12x", "foo1\n"));
+        for (OperationsCase row : List.of(
+                new OperationsCase("^https?://([^/]+)", "LITERAL,OPTIONAL,LITERAL,RE2_RUN"),
+                new OperationsCase(URL, "LITERAL,OPTIONAL,LITERAL,OPTIONAL,RE2_DELIMITED_CAPTURE,RE2_RUN,END"),
+                new OperationsCase("(?s)" + URL, "LITERAL,OPTIONAL,LITERAL,OPTIONAL,RE2_DELIMITED_CAPTURE,RE2_RUN,END"),
+                new OperationsCase("^[a-z]?:([^/]+)/$", "RUN,LITERAL,RE2_DELIMITED_CAPTURE,END"),
+                new OperationsCase("^(?:ab){2}([^/]+)/$", "LITERAL,RE2_DELIMITED_CAPTURE,END"),
+                new OperationsCase("^(?:ab){2,4}([^/]+)/$", "LITERAL,OPTIONAL,OPTIONAL,RE2_DELIMITED_CAPTURE,END"),
+                new OperationsCase("[?&]([^=]+)=", "RUN,SAVE,RE2_RUN,SAVE,LITERAL"),
+                new OperationsCase("^(?:(?<key>[a-z]+):(?<value>[^/]+))?/end$", "FORK,SAVE,RUN,SAVE,LITERAL,SAVE,RE2_RUN,SAVE,LITERAL,END"),
+                new OperationsCase("^abc(?:(x+))?y*", "LITERAL,FORK,SAVE,RUN,SAVE,RUN"))) {
+            ScanPlan plan = requireNonNull(analyze(row.expression()), row.expression());
+            assertThat(plan.operationsForDiagnostics()).as(row.expression()).isEqualTo(row.operations());
+            assertThat(plan.operationCount()).as(row.expression()).isEqualTo(row.operations().split(",").length);
+        }
+        assertThat(requireNonNull(analyze("^https?://([^/]+)")).isPartialMatch()).isTrue();
     }
 
     @Test
-    public void testLinearPlansUseBuilderCompaction()
+    public void testDeclinedShapesKeepTheOrdinaryEngine()
     {
-        for (String expression : List.of(URL, "(?s)" + URL)) {
-            ScanPlan plan = analyze(expression);
-            assertThat(plan).isNotNull();
-            assertThat(plan.operationsForDiagnostics()).isEqualTo("LITERAL,OPTIONAL,LITERAL,OPTIONAL,RE2_DELIMITED_CAPTURE,RE2_RUN,END");
+        for (String expression : List.of(
+                // Capture-free literal patterns keep the literal routes.
+                "^foo",
+                "^foo$",
+                "^foo(?:bar)?",
+                // A literal repetition with a capture, unbounded, with more than four optional
+                // copies, or whose required copies pass 256 bytes.
+                "^(?:(a)b){2}([^/]+)/$",
+                "^(?:ab)+([^/]+)/$",
+                "^(?:ab){1,6}([^/]+)/$",
+                "^(?:ab){129}([^/]+)/$",
+                // Optionals with no run after them, too many optional groups or captures, a
+                // repeated capture group, and an optional before a literal its run could reach.
+                "^(?:(a)(b))?$",
+                "^x(a)?(b)?(c)?(d)?(e)?$",
+                "^" + "(".repeat(16) + "a" + ")".repeat(16) + "$",
+                "^x(?:(a)(b)){2}$",
+                "^([a-z]+)(?::([0-9]+))?a$",
+                "^([a-z]+)(?:([a-z]+):)?/$",
+                // Unanchored optional prefixes, bounded leading runs, multiline anchors, lazy runs
+                // and tails, runs that a following literal or run overlaps, nullable patterns, too
+                // many optional prefixes, and a literal longer than 256 bytes.
+                "(?:www\\.)?([^/]+)/",
+                "([0-9]{2,4})a",
+                "[0-9]+a",
+                "(?m)^([^/]+)/$",
+                "^([^/]+?)/$",
+                "^([^/]+)/.*?$",
+                "^([^é]+)é$",
+                "^([a-z]+)abc$",
+                "^([a-z]{2,4})a$",
+                "^([a-z]+)(?:a)?/$",
+                "^([a-z]*)$",
+                "([a-z]*)",
+                "^([a-z]+?):$",
+                "^([a-z]{2,4}?):$",
+                "^([a-z]+)[a-z]+:$",
+                "^(?:a)?(?:b)?(?:c)?(?:d)?(?:e)?([^/]+)/$",
+                "^" + "x".repeat(257) + "([^/]+)/$",
+                // Plans past the operation limit, by one more literal or one more optional.
+                "^[ab]{1}:" + OPERATION_LIMIT_PATTERN.substring(1),
+                "^" + "[ab]{1}:".repeat(13) + "(?:v)?(?:w)?(?:x)?(?:y)?(?:z)?([w-z]+):$")) {
+            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics()).as(expression).isFalse();
         }
-        ScanPlan plan = analyze("^[a-z]?:([^/]+)/$");
-        assertThat(plan).isNotNull();
-        assertThat(plan.operationsForDiagnostics()).isEqualTo("RUN,LITERAL,RE2_DELIMITED_CAPTURE,END");
-        verifyAgainstJoni("^([^/]+)/(?:([a-z]+):)?end$", List.of("host/value:end", "host/end", "host/value!end", "/end"));
+        // Unanchored searches led by a run longer than one character have no plan.
+        for (String expression : List.of(
+                "(\\d+)zz",
+                "([0-9]+)a",
+                "(\\w+)@(\\w+)",
+                "([a-c]{2,}):",
+                "(?i)(\\d+)zz",
+                "(\\d+)(?:abc)?z",
+                "(\\d+)é",
+                "(\\d+)zz(é)",
+                "(\\d+)ab(\\d+)cde",
+                "(\\d+)(?:abc\\d)?z",
+                "(\\d+)(?:abc)?")) {
+            assertThat(analyze(expression)).as(expression).isNull();
+            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics()).as(expression).isFalse();
+        }
+    }
+
+    @Test
+    public void testAdmittedShapesMatchJoni()
+    {
+        for (ExpressionInputs entry : List.of(
+                new ExpressionInputs("^foo[0-9]+$", List.of("foo1", "foo123", "foo", "foo12x", "foo1\n")),
+                new ExpressionInputs("^([^/]+)/(?:([a-z]+):)?end$", List.of("host/value:end", "host/end", "host/value!end", "/end")),
+                new ExpressionInputs("^(?:(?<key>[a-z]+):(?<value>[^/]+))?/end$", List.of("key:value/end", "/end", "key:/end", "key:例え😀/end", "key:value/end\n")),
+                new ExpressionInputs("^x([a-z]?)a$", List.of("xa", "xaa", "xba", "xbba", "xa\n")),
+                new ExpressionInputs("^x([a-z]{0,1})a$", List.of("xa", "xaa", "xba", "xbba", "xa\n")),
+                new ExpressionInputs("^x(?:(?<host>[^/]{2,4})/)?end$", List.of("xend", "xé😀/end", "xé/end", "x例え😀界/end", "x例え😀界道/end")),
+                // A class that holds some non-ASCII characters but not all, such as (?i)[a-z] with
+                // the long s and the Kelvin sign, reads them by their exact encodings.
+                new ExpressionInputs("^([é😀]+):$", List.of("é😀é:", "éa:", "e:", "😀", ":", "é😀:\n")),
+                new ExpressionInputs("(?i)^([a-z]+):$", List.of("abc:", "ſ\u212Ab:", "ABC:", "é:", ":")),
+                // Near the operation limit, with retries and after compaction.
+                new ExpressionInputs(OPERATION_LIMIT_PATTERN, List.of("a:".repeat(13) + "wxyz:", "a:".repeat(13) + "w:", "a:".repeat(13) + "wxyz?", "a:".repeat(13) + ":")),
+                new ExpressionInputs(COMPACTED_PATTERN, List.of("a:".repeat(14) + "first/second;third|", "b:".repeat(14) + "//;|")))) {
+            verifyAgainstJoni(entry.expression(), entry.inputs());
+        }
+        assertThat(requireNonNull(analyze(OPERATION_LIMIT_PATTERN)).operationCount()).isEqualTo(33);
+        assertThat(requireNonNull(analyze(COMPACTED_PATTERN)).operationCount()).isEqualTo(32);
     }
 
     @Test
@@ -1297,7 +1364,7 @@ public class TestScanPlan
     }
 
     @Test
-    public void testByteSetRegionsAndMalformedInput()
+    public void testByteSetRegions()
     {
         String expression = "^([a-z]{2,4}):([^/:]{2,4})/$";
         TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
@@ -1308,46 +1375,6 @@ public class TestScanPlan
         assertThat(matcher.find()).isFalse();
         assertThat(matcher.reset(input, 1, input.length() - 1).matches()).isFalse();
         assertThat(matcher.reset(input, 1, input.length() - 2).matches()).isTrue();
-        for (int badByte = 128; badByte < 256; badByte++) {
-            for (int length : new int[] {1, 2, 3, 15, 16, 17, 32}) {
-                byte[] bytes = utf8Slice("!abc:" + "a".repeat(length) + "/?").getBytes();
-                bytes[bytes.length - 3] = (byte) badByte;
-                Slice source = wrappedBuffer(bytes, 1, bytes.length - 2);
-                verifyMalformedAgainstOrdinaryEngine(regexp, source, expression + " on " + HexFormat.of().formatHex(source.getBytes()));
-                TrinoRegexpMatcher reusable = regexp.matcher(source);
-                reusable.find();
-                assertThat(reusable.find()).isFalse();
-            }
-        }
-    }
-
-    @Test
-    public void testByteSetPublicCallsBypassTheSemanticProgram()
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("^([a-z0-9_]{2,8}):([^/:]{2,4})/$"));
-        assertThat(regexp.re2().usesScanPlanForDiagnostics()).isTrue();
-        disableOrdinaryEngine(regexp);
-        Slice input = utf8Slice("abc_1:é😀/");
-        assertThat(regexp.contains(input)).isTrue();
-        assertThat(regexp.extract(input, 2)).isEqualTo(utf8Slice("é😀"));
-        assertThat(regexp.replace(input, utf8Slice("$2"))).isEqualTo(utf8Slice("é😀"));
-        assertThat(regexp.matcher(input, 0).find()).isTrue();
-        assertThat(regexp.contains(utf8Slice("abc_1:é/"))).isFalse();
-        assertThat(regexp.contains(utf8Slice("abc_1:é😀界道語/"))).isFalse();
-    }
-
-    @Test
-    public void testRichCaptureRunsKeepBoundaryOperations()
-    {
-        String expression = "^(?:(?<key>[a-z]+):(?<value>[^/]+))?/end$";
-        ScanPlan plan = analyze(expression);
-        assertThat(plan).isNotNull();
-        assertThat(plan.operationCount()).isEqualTo(10);
-        assertThat(plan.operationsForDiagnostics()).isEqualTo("FORK,SAVE,RUN,SAVE,LITERAL,SAVE,RE2_RUN,SAVE,LITERAL,END");
-        verifyAgainstJoni(expression, List.of("key:value/end", "/end", "key:/end", "key:例え😀/end", "key:value/end\n"));
-        verifyAgainstJoni("^x([a-z]?)a$", List.of("xa", "xaa", "xba", "xbba", "xa\n"));
-        verifyAgainstJoni("^x([a-z]{0,1})a$", List.of("xa", "xaa", "xba", "xbba", "xa\n"));
-        verifyAgainstJoni("^x(?:(?<host>[^/]{2,4})/)?end$", List.of("xend", "xé😀/end", "xé/end", "x例え😀界/end", "x例え😀界道/end"));
     }
 
     @Test
@@ -1394,30 +1421,6 @@ public class TestScanPlan
                 }
             }
         }
-    }
-
-    @Test
-    public void testOptionalCaptureRoutingAndClearing()
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("^(?:(a)(b))?ab([^/]+)/$"));
-        assertThat(regexp.re2().usesScanPlanForDiagnostics()).isTrue();
-        disableOrdinaryEngine(regexp);
-        Slice input = utf8Slice("abhost/");
-        assertThat(regexp.contains(input)).isTrue();
-        TrinoRegexpMatcher matcher = regexp.matcher(input);
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.group(1)).isNull();
-        assertThat(matcher.group(2)).isNull();
-        assertThat(matcher.group(3)).isEqualTo(utf8Slice("host"));
-        assertThat(regexp.extract(input, 1)).isNull();
-        assertThat(regexp.replace(input, utf8Slice("$1-$2-$3"))).isEqualTo(utf8Slice("--host"));
-        assertThat(regexp.matcher(input, 0).find()).isTrue();
-        assertThat(matcher.reset(utf8Slice("ababhost/")).find()).isTrue();
-        assertThat(matcher.group(1)).isEqualTo(utf8Slice("a"));
-        assertThat(matcher.group(2)).isEqualTo(utf8Slice("b"));
-        assertThat(matcher.reset(input).find()).isTrue();
-        assertThat(matcher.start(1)).isEqualTo(-1);
-        assertThat(matcher.end(2)).isEqualTo(-1);
     }
 
     @Test
@@ -1507,57 +1510,6 @@ public class TestScanPlan
         verifyAgainstJoni("^((a)?(b)?(c)?(d)?)abcd$", List.of("abcd", "aabcd", "abcdabcd", "dabc", "abcd\n"));
         verifyAgainstJoni("^x(a){0,1}b$", List.of("xb", "xab", "xaab", "xab\n"));
         verifyAgainstJoni("^" + "(".repeat(12) + "a" + ")".repeat(12) + "$", List.of("a", "aa", "a\n"));
-        for (String rejected : List.of(
-                "^(?:(a)(b))?$",
-                "^x(a)?(b)?(c)?(d)?(e)?$",
-                "^" + "(".repeat(16) + "a" + ")".repeat(16) + "$",
-                "^x(?:(a)(b)){2}$",
-                "^([a-z]+)(?::([0-9]+))?a$",
-                "^([a-z]+)(?:([a-z]+):)?/$")) {
-            assertThat(TrinoRegexp.compile(utf8Slice(rejected)).re2().usesScanPlanForDiagnostics())
-                    .as(rejected).isFalse();
-        }
-        for (int value = 128; value < 256; value++) {
-            byte[] bytes = utf8Slice("!https://www.host:42/path?").getBytes();
-            bytes[15] = (byte) value;
-            Slice malformed = wrappedBuffer(bytes, 1, bytes.length - 2);
-            verifyMalformedAgainstOrdinaryEngine(regexp, malformed, expression + " on " + HexFormat.of().formatHex(malformed.getBytes()));
-        }
-    }
-
-    @Test
-    public void testSetsOfSomeNonAsciiCharactersUsePlans()
-    {
-        // A class that holds some non-ASCII characters but not all, such as (?i)[a-z] with the
-        // long s and the Kelvin sign, reads them by their exact encodings.
-        verifyAgainstJoni("^([é😀]+):$", List.of("é😀é:", "éa:", "e:", "😀", ":", "é😀:\n"));
-        verifyAgainstJoni("(?i)^([a-z]+):$", List.of("abc:", "ſ\u212Ab:", "ABC:", "é:", ":"));
-    }
-
-    @Test
-    public void testUnsupportedShapesKeepExistingRoute()
-    {
-        for (String expression : List.of(
-                "(?:www\\.)?([^/]+)/",
-                "([0-9]{2,4})a",
-                "[0-9]+a",
-                "(?m)^([^/]+)/$",
-                "^([^/]+?)/$",
-                "^([^/]+)/.*?$",
-                "^([^é]+)é$",
-                "^([a-z]+)abc$",
-                "^([a-z]{2,4})a$",
-                "^([a-z]+)(?:a)?/$",
-                "^([a-z]*)$",
-                "([a-z]*)",
-                "^([a-z]+?):$",
-                "^([a-z]{2,4}?):$",
-                "^([a-z]+)[a-z]+:$",
-                "^(?:a)?(?:b)?(?:c)?(?:d)?(?:e)?([^/]+)/$",
-                "^" + "x".repeat(257) + "([^/]+)/$")) {
-            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics())
-                    .as(expression).isFalse();
-        }
     }
 
     @Test
@@ -1630,7 +1582,6 @@ public class TestScanPlan
         assertThat(booleanTails("x([0-9]+)y?")).isEqualTo("2:RUN");
         assertThat(booleanTails("^a([^/]{2,4})")).isEqualTo("1:RE2_RUN");
         // Both the optional body and its skip arm reach a nullable run.
-        assertThat(scanOperations("^abc(?:(x+))?y*")).isEqualTo("LITERAL,FORK,SAVE,RUN,SAVE,RUN");
         assertThat(booleanTails("^abc(?:(x+))?y*")).isEqualTo("3:RUN,5:RUN");
 
         // End anchors, delimiters, and trailing literals can still fail after the run.
@@ -1828,30 +1779,6 @@ public class TestScanPlan
                 }
             }
         }
-    }
-
-    @Test
-    public void testRetryStackNearOperationLimit()
-    {
-        String prefix = "[ab]{1}:".repeat(13);
-        String expression = "^" + prefix + "(?:w)?(?:x)?(?:y)?(?:z)?([w-z]+):$";
-        ScanPlan plan = analyze(expression);
-        assertThat(plan).isNotNull();
-        assertThat(plan.operationCount()).isEqualTo(33);
-        String inputPrefix = "a:".repeat(13);
-        verifyAgainstJoni(expression, List.of(inputPrefix + "wxyz:", inputPrefix + "w:", inputPrefix + "wxyz?", inputPrefix + ":"));
-        assertThat(TrinoRegexp.compile(utf8Slice("^[ab]{1}:" + expression.substring(1))).re2().usesScanPlanForDiagnostics()).isFalse();
-        assertThat(TrinoRegexp.compile(utf8Slice("^" + prefix + "(?:v)?(?:w)?(?:x)?(?:y)?(?:z)?([w-z]+):$")).re2().usesScanPlanForDiagnostics()).isFalse();
-    }
-
-    @Test
-    public void testCompactionPreservesOperationLimitEligibility()
-    {
-        String expression = "^" + "[ab]{1}:".repeat(14) + "([^/]+)/([^;]+);([^|]+)\\|$";
-        ScanPlan plan = analyze(expression);
-        assertThat(plan).isNotNull();
-        assertThat(plan.operationCount()).isEqualTo(32);
-        verifyAgainstJoni(expression, List.of("a:".repeat(14) + "first/second;third|", "b:".repeat(14) + "//;|"));
     }
 
     @Test
@@ -2060,29 +1987,24 @@ public class TestScanPlan
     @Test
     public void testMalformedInputFollowsOrdinaryEngine()
     {
-        // Each route gives the ordinary engine's answer on malformed input, so a dot-all tail
-        // rejects a malformed byte as RE2 and Java do.
-        String anchoredExpression = "(?s)" + URL;
-        String unanchoredExpression = "(?s)https?://([^/]+)/.*$";
-        String foldedExpression = "(?i)content-type:([^;]+);";
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(anchoredExpression));
-        TrinoRegexp unanchored = TrinoRegexp.compile(utf8Slice(unanchoredExpression));
-        TrinoRegexp folded = TrinoRegexp.compile(utf8Slice(foldedExpression));
-        for (int badByte : new int[] {0x80, 0xBF, 0xC0, 0xED, 0xF5, 0xFF}) {
-            byte[] bytes = utf8Slice("!https://host/path?").getBytes();
-            bytes[bytes.length - 2] = (byte) badByte;
-            Slice input = wrappedBuffer(bytes, 1, bytes.length - 2);
-            String hex = HexFormat.of().formatHex(input.getBytes());
-            verifyMalformedAgainstOrdinaryEngine(regexp, input, anchoredExpression + " on " + hex);
-            verifyMalformedAgainstOrdinaryEngine(unanchored, input, unanchoredExpression + " on " + hex);
-            assertThat(regexp.contains(input)).as(hex).isFalse();
-            assertThat(Re2.compile(utf8Slice(anchoredExpression)).find(input)).as(hex).isFalse();
-            assertThat(JavaRegexp.compile(utf8Slice(anchoredExpression)).find(input)).as(hex).isFalse();
-
-            byte[] foldedBytes = utf8Slice("!CONTENT-TYPE:value;?").getBytes();
-            foldedBytes[foldedBytes.length - 3] = (byte) badByte;
-            Slice foldedInput = wrappedBuffer(foldedBytes, 1, foldedBytes.length - 2);
-            verifyMalformedAgainstOrdinaryEngine(folded, foldedInput, foldedExpression + " on " + HexFormat.of().formatHex(foldedInput.getBytes()));
+        // Each route gives the ordinary engine's answer on malformed input, for every public call.
+        // Byte-set and optional-capture plans read every non-ASCII byte in a run, and a dot-all
+        // tail rejects a malformed byte as RE2 and Java do.
+        List<byte[]> invalidBytes = List.of(bytes(0x80), bytes(0xBF), bytes(0xC0), bytes(0xED), bytes(0xF5), bytes(0xFF));
+        List<String> byteSetTemplates = new ArrayList<>();
+        for (int length : new int[] {1, 2, 3, 15, 16, 17, 32}) {
+            byteSetTemplates.add("abc:" + "a".repeat(length - 1) + "%s/");
+        }
+        verifyMalformedCases(List.of(
+                new MalformedCase("^([a-z]{2,4}):([^/:]{2,4})/$", true, malformedTexts(byteSetTemplates, everyNonAsciiByte())),
+                new MalformedCase("^https?://(www\\.)?([^/:]+)(?::([0-9]{1,5}))?/.*$", true, malformedTexts(List.of("https://www.ho%st:42/path"), everyNonAsciiByte())),
+                new MalformedCase("(?s)" + URL, true, malformedTexts(List.of("https://host/pat%s"), invalidBytes)),
+                new MalformedCase("(?s)https?://([^/]+)/.*$", true, malformedTexts(List.of("https://host/pat%s"), invalidBytes)),
+                new MalformedCase("(?i)content-type:([^;]+);", false, malformedTexts(List.of("CONTENT-TYPE:valu%s;"), invalidBytes))));
+        for (Slice input : malformedTexts(List.of("https://host/pat%s"), invalidBytes)) {
+            assertThat(Re2.compile(utf8Slice("(?s)" + URL)).find(input)).as(HexFormat.of().formatHex(input.getBytes())).isFalse();
+            assertThat(JavaRegexp.compile(utf8Slice("(?s)" + URL)).find(input)).as(HexFormat.of().formatHex(input.getBytes())).isFalse();
+            assertThat(TrinoRegexp.compile(utf8Slice("(?s)" + URL)).contains(input)).as(HexFormat.of().formatHex(input.getBytes())).isFalse();
         }
     }
 
@@ -2103,12 +2025,12 @@ public class TestScanPlan
                 {(byte) 0x80}, {(byte) 0xBF}, {(byte) 0xC0}, {(byte) 0xC3}, {(byte) 0xE2}, {(byte) 0xED}, {(byte) 0xF0},
                 {(byte) 0xF4}, {(byte) 0xF5}, {(byte) 0xFF}, {(byte) 0xE2, (byte) 0x82}, {(byte) 0xF0, (byte) 0x9F}, {(byte) 0xF0, (byte) 0x9F, (byte) 0x98},
         };
+        List<MalformedCase> cases = new ArrayList<>();
         for (MalformedView view : views) {
-            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(view.expression()));
-            assertThat(regexp.re2().usesScanPlanForDiagnostics()).as(view.expression()).isEqualTo(view.scanPlan());
             String template = view.template();
             String before = template.substring(0, template.indexOf("%s")) + "ho";
             String after = template.substring(template.indexOf("%s") + 2);
+            List<Slice> inputs = new ArrayList<>();
             for (byte[] tail : tails) {
                 // End the view at the array end, both inside a run and after a complete match.
                 for (String suffix : List.of("", "st" + after)) {
@@ -2118,53 +2040,121 @@ public class TestScanPlan
                     System.arraycopy(prefix, 0, bytes, 0, prefix.length);
                     System.arraycopy(tail, 0, bytes, prefix.length, tail.length);
                     System.arraycopy(trailing, 0, bytes, prefix.length + tail.length, trailing.length);
-                    for (Slice input : List.of(wrappedBuffer(bytes, 1, bytes.length - 1), wrappedBuffer(bytes, 1, bytes.length - 1 - trailing.length))) {
-                        verifyMalformedAgainstOrdinaryEngine(regexp, input, view.expression() + " on " + HexFormat.of().formatHex(input.getBytes()));
-                    }
+                    inputs.add(wrappedBuffer(bytes, 1, bytes.length - 1));
+                    inputs.add(wrappedBuffer(bytes, 1, bytes.length - 1 - trailing.length));
                 }
             }
+            cases.add(new MalformedCase(view.expression(), view.planned(), inputs));
         }
-    }
-
-    /// Compares every public operation of `regexp` on malformed `input` with the matches of the
-    /// same pattern compiled without its plan, which every route gives on malformed UTF-8.
-    private static void verifyMalformedAgainstOrdinaryEngine(TrinoRegexp regexp, Slice input, String description)
-    {
-        TrinoRegexp ordinary = TrinoRegexp.compileWithoutScanPlanForTesting(regexp.pattern());
-        TestingTrinoJoni.verifyOperations(List.of(description), regexp, source -> matcherMatches(ordinary, source), List.of(input));
+        verifyMalformedCases(cases);
     }
 
     @Test
     public void testUnanchoredCountAgreesWithFindOnMalformedInput()
     {
         // Count reaches the same plan as find, and both give the ordinary engine's answer.
-        List<ExpressionTemplates> cases = List.of(
-                new ExpressionTemplates("https?://([^/]+)/", List.of("x https://ho%sst/ y", "http://a/ https://b%sc/ http://d/")),
-                new ExpressionTemplates("([^/]+)/", List.of("ho%sst/ y", "%sa/b%sc/")),
-                new ExpressionTemplates("a([^:]+):", List.of("za%sb: y", "a%sb:a%sc:a:")),
-                new ExpressionTemplates("(?i)a([^:]+):", List.of("zAb%sc: y", "A%sb:a%sC:")),
-                new ExpressionTemplates("([^/]{2,})/", List.of("x%sy/", "/x%sz/a/bc%sd/")));
-        for (ExpressionTemplates entry : cases) {
-            String expression = entry.expression();
+        List<MalformedCase> cases = List.of(
+                new MalformedCase("https?://([^/]+)/", true, malformedTexts(List.of("x https://ho%sst/ y", "http://a/ https://b%sc/ http://d/"), MALFORMED_SEQUENCES)),
+                new MalformedCase("([^/]+)/", true, malformedTexts(List.of("ho%sst/ y", "%sa/b%sc/"), MALFORMED_SEQUENCES)),
+                new MalformedCase("a([^:]+):", true, malformedTexts(List.of("za%sb: y", "a%sb:a%sc:a:"), MALFORMED_SEQUENCES)),
+                // An ASCII-folded literal declines the plan.
+                new MalformedCase("(?i)a([^:]+):", false, malformedTexts(List.of("zAb%sc: y", "A%sb:a%sC:"), MALFORMED_SEQUENCES)),
+                new MalformedCase("([^/]{2,})/", true, malformedTexts(List.of("x%sy/", "/x%sz/a/bc%sd/"), MALFORMED_SEQUENCES)));
+        for (MalformedCase malformedCase : cases) {
+            assertThat(TrinoRegexp.compile(utf8Slice(malformedCase.expression())).re2().usesPartialScanPlanForDiagnostics()).as(malformedCase.expression()).isFalse();
+        }
+        verifyMalformedCases(cases);
+    }
+
+    @Test
+    public void testOrdinaryUnanchoredBooleanSearchAgreesOnMalformedInput()
+    {
+        // Enough dense failures before each template, and enough input after it, that full-Slice
+        // find hands off to the ordinary engine before reaching the malformed bytes.
+        verifyMalformedCases(List.of(
+                new MalformedCase("\\d(\\d*)zz", true, denseFailureInputs("%s12zz", "1%s2zz", "12%szz", "12z%sz", "%szz 7zz%s", "1%s")),
+                new MalformedCase("[0-9]([0-9]*)a", true, denseFailureInputs("%s9a", "9%sa", "x99%s1a", "99a%s")),
+                new MalformedCase("\\w(\\w*)@(\\w+)", true, denseFailureInputs("%sa@b", "a%s@b", "a@%sb", "ab@cd%s ef@%s", "%s@%s")),
+                // An ASCII-folded literal declines the plan, which is checked the same way.
+                new MalformedCase("(?i)\\d(\\d*)zz", false, denseFailureInputs("%s1ZZ", "1%sZz", "12z%sz")),
+                new MalformedCase("([^/]+)/", true, denseFailureInputs("%s/", "a%s/b/")),
+                new MalformedCase("[?&]([^=]+)=", true, denseFailureInputs("?%s=", "&k%s=v")),
+                // Longer leading runs keep the ordinary engine, which is checked the same way.
+                new MalformedCase("(\\d+)zz", false, denseFailureInputs("%s12zz", "1%s2zz", "12%szz", "12z%sz", "%szz 7zz%s", "1%s")),
+                new MalformedCase("([0-9]+)a", false, denseFailureInputs("%s9a", "9%sa", "x99%s1a", "99a%s")),
+                new MalformedCase("(\\w+)@(\\w+)", false, denseFailureInputs("%sa@b", "a%s@b", "a@%sb", "ab@cd%s ef@%s", "%s@%s")),
+                new MalformedCase("(?i)(\\d+)zz", false, denseFailureInputs("%s1ZZ", "1%sZz", "12z%sz"))));
+    }
+
+    /// Each template alone and after dense failures with enough input after it, with each
+    /// non-ASCII byte and two truncated sequences in place of its `%s`.
+    private static List<Slice> denseFailureInputs(String... templates)
+    {
+        List<String> contexts = List.of("%s", "1 2 3 4 5 6 7 8 9 %s" + " ".repeat(256));
+        List<byte[]> malformed = everyNonAsciiByte();
+        malformed.add(bytes(0xE2, 0x82));
+        malformed.add(bytes(0xF0, 0x9F, 0x98));
+        List<String> expanded = Arrays.stream(templates).flatMap(template -> contexts.stream().map(context -> context.replace("%s", template))).toList();
+        return malformedTexts(expanded, malformed);
+    }
+
+    @Test
+    public void testOperationsAgreeOnMalformedInputAfterHandoff()
+    {
+        // Every operation searches through the same budgeted loop, so all of them report the
+        // ordinary engine's match sequence on malformed input past a handoff.
+        List<MalformedCase> cases = List.of(
+                new MalformedCase("([^/]+)/([^!]+)!x", true, malformedTexts(List.of(
+                        "a/".repeat(1500) + "!y%s!x/b/c!x",
+                        "%s" + "a/".repeat(1500) + "!y!x/b%s/c!x d/e!x",
+                        "a%s/".repeat(1500) + "!y!x/b/c!x",
+                        "a/".repeat(1500) + "%s!y!x/%s/c!x%s/!x"), MALFORMED_SEQUENCES)),
+                new MalformedCase("x([^z]+)zq", true, malformedTexts(List.of(
+                        "xa".repeat(1500) + "z%srxbzq",
+                        "x%sa".repeat(1500) + "zrx%szq"), MALFORMED_SEQUENCES)),
+                new MalformedCase("id=([^&]+)&x", true, malformedTexts(List.of(
+                        "id=%s".repeat(1500) + "&yid=b%s&x"), MALFORMED_SEQUENCES)));
+        for (MalformedCase malformedCase : cases) {
+            assertThat(TrinoRegexp.compile(utf8Slice(malformedCase.expression())).re2().usesOrdinaryUnanchoredBooleanSearchForDiagnostics()).as(malformedCase.expression()).isFalse();
+        }
+        verifyMalformedCases(cases);
+    }
+
+    /// Compares every public operation of each case's pattern on its malformed inputs with the
+    /// matches of the same pattern compiled without its plan, which every route gives on
+    /// malformed UTF-8, after checking whether the pattern selects a plan.
+    private static void verifyMalformedCases(List<MalformedCase> cases)
+    {
+        for (MalformedCase malformedCase : cases) {
+            String expression = malformedCase.expression();
             TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
-            // The case-insensitive row's ASCII-folded literal declines the plan.
-            assertThat(regexp.re2().usesScanPlanForDiagnostics()).as(expression).isEqualTo(!expression.startsWith("(?i)"));
-            assertThat(regexp.re2().usesPartialScanPlanForDiagnostics()).as(expression).isFalse();
-            TrinoRegexp ordinary = TrinoRegexp.compileWithoutScanPlanForTesting(utf8Slice(expression));
-            for (String template : entry.templates()) {
-                for (byte[] bytes : MALFORMED_SEQUENCES) {
-                    Slice input = malformedText(template, bytes);
-                    String description = expression + " on " + HexFormat.of().formatHex(input.getBytes());
-                    TrinoRegexpMatcher matcher = regexp.matcher(input);
-                    long found = 0;
-                    while (matcher.find()) {
-                        found++;
-                    }
-                    assertThat(regexp.count(input)).as(description).isEqualTo(found);
-                    assertThat(found).as(description).isEqualTo(matcherMatches(ordinary, input).size());
-                }
+            assertThat(regexp.re2().usesScanPlanForDiagnostics()).as(expression).isEqualTo(malformedCase.planned());
+            TrinoRegexp ordinary = TrinoRegexp.compileWithoutScanPlanForTesting(regexp.pattern());
+            TestingTrinoJoni.verifyOperations(expression, regexp, source -> matcherMatches(ordinary, source), malformedCase.inputs());
+            for (Slice input : malformedCase.inputs()) {
+                assertThat(regexp.re2().find(input, 0, input.length())).as("%s on %s", expression, HexFormat.of().formatHex(input.getBytes())).isEqualTo(regexp.contains(input));
             }
         }
+    }
+
+    private static List<byte[]> everyNonAsciiByte()
+    {
+        List<byte[]> bytes = new ArrayList<>();
+        for (int value = 0x80; value <= 0xFF; value++) {
+            bytes.add(new byte[] {(byte) value});
+        }
+        return bytes;
+    }
+
+    private static List<Slice> malformedTexts(List<String> templates, List<byte[]> malformed)
+    {
+        List<Slice> texts = new ArrayList<>();
+        for (String template : templates) {
+            for (byte[] bytes : malformed) {
+                texts.add(malformedText(template, bytes));
+            }
+        }
+        return texts;
     }
 
     @Test
@@ -2232,10 +2222,6 @@ public class TestScanPlan
             assertThat(pattern.usesScanPlanForDiagnostics()).as(route.expression()).isTrue();
             assertThat(pattern.usesOrdinaryUnanchoredBooleanSearchForDiagnostics()).as(route.expression()).isEqualTo(route.ordinarySearch());
             assertThat(pattern.usesScanPlanForFindForDiagnostics()).as(route.expression()).isTrue();
-        }
-        // Longer leading runs keep the ordinary engine for every call.
-        for (String expression : List.of("(\\d+)zz", "([0-9]+)a", "(\\w+)@(\\w+)", "([a-c]{2,}):", "(?i)(\\d+)zz", "(\\d+)(?:abc)?z", "(\\d+)é", "(\\d+)zz(é)")) {
-            assertThat(TrinoRegexp.compile(utf8Slice(expression)).re2().usesScanPlanForDiagnostics()).as(expression).isFalse();
         }
     }
 
@@ -2334,61 +2320,6 @@ public class TestScanPlan
                 assertThat(withoutPlan.contains(input)).as(value).isEqualTo(expected);
             }
             text.append(length % 3 == 2 ? ' ' : (char) ('0' + length % 10));
-        }
-    }
-
-    @Test
-    public void testOrdinaryUnanchoredBooleanSearchAgreesOnMalformedInput()
-    {
-        // Every call must give the same answer on malformed input.
-        List<ExpressionTemplates> cases = List.of(
-                new ExpressionTemplates("\\d(\\d*)zz", List.of("%s12zz", "1%s2zz", "12%szz", "12z%sz", "%szz 7zz%s", "1%s")),
-                new ExpressionTemplates("[0-9]([0-9]*)a", List.of("%s9a", "9%sa", "x99%s1a", "99a%s")),
-                new ExpressionTemplates("\\w(\\w*)@(\\w+)", List.of("%sa@b", "a%s@b", "a@%sb", "ab@cd%s ef@%s", "%s@%s")),
-                // An ASCII-folded literal declines the plan, which is checked the same way.
-                new ExpressionTemplates("(?i)\\d(\\d*)zz", List.of("%s1ZZ", "1%sZz", "12z%sz")),
-                new ExpressionTemplates("([^/]+)/", List.of("%s/", "a%s/b/")),
-                new ExpressionTemplates("[?&]([^=]+)=", List.of("?%s=", "&k%s=v")),
-                // Longer leading runs keep the ordinary engine, which is checked the same way.
-                new ExpressionTemplates("(\\d+)zz", List.of("%s12zz", "1%s2zz", "12%szz", "12z%sz", "%szz 7zz%s", "1%s")),
-                new ExpressionTemplates("([0-9]+)a", List.of("%s9a", "9%sa", "x99%s1a", "99a%s")),
-                new ExpressionTemplates("(\\w+)@(\\w+)", List.of("%sa@b", "a%s@b", "a@%sb", "ab@cd%s ef@%s", "%s@%s")),
-                new ExpressionTemplates("(?i)(\\d+)zz", List.of("%s1ZZ", "1%sZz", "12z%sz")));
-        List<String> withoutPlan = List.of("(\\d+)zz", "([0-9]+)a", "(\\w+)@(\\w+)", "(?i)(\\d+)zz", "(?i)\\d(\\d*)zz");
-        // Enough dense failures before each template, and enough input after it, that full-Slice
-        // find hands off to the ordinary engine before reaching the malformed bytes.
-        List<String> contexts = List.of("%s", "1 2 3 4 5 6 7 8 9 %s" + " ".repeat(256));
-        List<byte[]> malformed = new ArrayList<>();
-        for (int value = 0x80; value <= 0xFF; value++) {
-            malformed.add(new byte[] {(byte) value});
-        }
-        malformed.add(new byte[] {(byte) 0xE2, (byte) 0x82});
-        malformed.add(new byte[] {(byte) 0xF0, (byte) 0x9F, (byte) 0x98});
-        for (ExpressionTemplates entry : cases) {
-            String expression = entry.expression();
-            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
-            TrinoCompiledPattern pattern = regexp.re2();
-            assertThat(pattern.usesScanPlanForDiagnostics()).as(expression).isEqualTo(!withoutPlan.contains(expression));
-            for (String template : entry.templates().stream().flatMap(template -> contexts.stream().map(context -> context.replace("%s", template))).toList()) {
-                for (byte[] bytes : malformed) {
-                    Slice input = malformedText(template, bytes);
-                    String description = expression + " on " + HexFormat.of().formatHex(input.getBytes());
-                    TrinoRegexpMatcher matcher = regexp.matcher(input);
-                    boolean found = matcher.find();
-                    assertThat(regexp.contains(input)).as(description).isEqualTo(found);
-                    assertThat(pattern.find(input, 0, input.length())).as(description).isEqualTo(found);
-                    assertThat(regexp.position(input) > 0).as(description).isEqualTo(found);
-                    assertThat(regexp.extract(input, 0)).as(description).isEqualTo(found ? matcher.group(0) : null);
-                    assertThat(regexp.extract(input, 1)).as(description).isEqualTo(found ? matcher.group(1) : null);
-                    long matches = found ? 1 : 0;
-                    while (matcher.find()) {
-                        matches++;
-                    }
-                    assertThat(regexp.count(input)).as(description).isEqualTo(matches);
-                    assertThat(regexp.extractAll(input, 1)).as(description).hasSize((int) matches);
-                    assertThat(regexp.split(input)).as(description).hasSize((int) matches + 1);
-                }
-            }
         }
     }
 
@@ -2569,38 +2500,6 @@ public class TestScanPlan
     }
 
     @Test
-    public void testOperationsAgreeOnMalformedInputAfterHandoff()
-    {
-        // Every operation searches through the same budgeted loop, so all of them report the
-        // ordinary engine's match sequence on malformed input past a handoff.
-        List<ExpressionTemplates> cases = List.of(
-                new ExpressionTemplates("([^/]+)/([^!]+)!x", List.of(
-                        "a/".repeat(1500) + "!y%s!x/b/c!x",
-                        "%s" + "a/".repeat(1500) + "!y!x/b%s/c!x d/e!x",
-                        "a%s/".repeat(1500) + "!y!x/b/c!x",
-                        "a/".repeat(1500) + "%s!y!x/%s/c!x%s/!x")),
-                new ExpressionTemplates("x([^z]+)zq", List.of(
-                        "xa".repeat(1500) + "z%srxbzq",
-                        "x%sa".repeat(1500) + "zrx%szq")),
-                new ExpressionTemplates("id=([^&]+)&x", List.of(
-                        "id=%s".repeat(1500) + "&yid=b%s&x")));
-        for (ExpressionTemplates entry : cases) {
-            String expression = entry.expression();
-            TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(expression));
-            assertThat(regexp.re2().usesOrdinaryUnanchoredBooleanSearchForDiagnostics()).as(expression).isFalse();
-            TrinoRegexp ordinary = TrinoRegexp.compileWithoutScanPlanForTesting(utf8Slice(expression));
-            for (String template : entry.templates()) {
-                for (byte[] bytes : MALFORMED_SEQUENCES) {
-                    Slice input = malformedText(template, bytes);
-                    String description = expression + " on " + HexFormat.of().formatHex(bytes) + " in " + template.substring(0, 12);
-                    verifyOperations(description, regexp, source -> matcherMatches(ordinary, source), List.of(input), true);
-                    assertThat(regexp.re2().find(input, 0, input.length())).as(description).isEqualTo(regexp.contains(input));
-                }
-            }
-        }
-    }
-
-    @Test
     public void testForcedHandoffSkipsUnanchoredPlanSearch()
     {
         // The test-only plan continues every unanchored search on the ordinary engine before
@@ -2754,9 +2653,6 @@ public class TestScanPlan
         verifyAgainstJoni("\\d(\\d*)(?:abc\\d)?z", List.of("12z", "12abc3z", "12abc3", "1abc z", "abc3z", "1abcz9z"));
         verifyAgainstJoni("\\d(\\d*)ab(\\d+)cde", List.of("1ab2cde", "1ab2cd", "1ab2cd 3ab4cde", "cde1ab2", "1ab2cdcde"));
         // Longer leading runs keep the ordinary engine.
-        for (String expression : List.of("(\\d+)zz", "(\\w+)@(\\w+)", "(\\d+)ab(\\d+)cde", "(\\d+)(?:abc)?z", "(\\d+)(?:abc\\d)?z", "(\\d+)é", "(?i)(\\d+)zz", "(\\d+)(?:abc)?")) {
-            assertThat(analyze(expression)).as(expression).isNull();
-        }
         verifyAgainstJoni("(\\d+)(?:abc)?z", List.of("12z", "12abcz", "12abc", "12ab z 3z", "abcz", "1abcz9z"), false);
         verifyAgainstJoni("(\\d+)(?:abc\\d)?z", List.of("12z", "12abc3z", "12abc3", "1abc z", "abc3z", "1abcz9z"), false);
         verifyAgainstJoni("(\\d+)ab(\\d+)cde", List.of("1ab2cde", "1ab2cd", "1ab2cd 3ab4cde", "cde1ab2", "1ab2cdcde"), false);

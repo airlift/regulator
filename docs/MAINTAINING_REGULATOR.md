@@ -93,7 +93,7 @@ When a helper says "Copied as", update the named copy with it.
 
 | Copy | Tests to run |
 |---|---|
-| `ScanKernelSupport` or `VectorScanKernelSupport` | `TestScanKernel`, `TestRe2ScanPlan`, `TestJavaScanPlan`, `TestRustScanPlan` |
+| `ScanKernelSupport` or `VectorScanKernelSupport` | `TestScanKernel`, `TestCrossLanguageScanPlan` |
 | `TrinoLikeKernelSupport` or code emitted by `TrinoLikeKernelGenerator` | `TestTrinoLikeKernel`, `TestTrinoLikeCorpus` |
 
 If the comment names the LIKE generator, change the emitter itself.

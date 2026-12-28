@@ -25,6 +25,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class PreferredVectorLengthProbe
 {
     private static final String LANES_PREFIX = "preferred byte lanes: ";
+    // Every caller in one JVM forks with the same options, so the first fork answers them all.
+    private static volatile Integer preferredByteLanes;
 
     private PreferredVectorLengthProbe() {}
 
@@ -47,6 +49,17 @@ public final class PreferredVectorLengthProbe
     /// environment, such as `JAVA_TOOL_OPTIONS`, and returns the lane count of its preferred byte
     /// vector.
     static int preferredByteLanes()
+            throws IOException, InterruptedException
+    {
+        Integer lanes = preferredByteLanes;
+        if (lanes == null) {
+            lanes = forkPreferredByteLanes();
+            preferredByteLanes = lanes;
+        }
+        return lanes;
+    }
+
+    private static int forkPreferredByteLanes()
             throws IOException, InterruptedException
     {
         List<String> command = new ArrayList<>();

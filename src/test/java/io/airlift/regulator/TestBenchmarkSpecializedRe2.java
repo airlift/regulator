@@ -29,7 +29,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
-import static io.airlift.regulator.TestRe2ScanPlan.disableInterpretedPlan;
+import static io.airlift.regulator.TestCrossLanguageScanPlan.disableInterpretedPlan;
 import static io.airlift.regulator.TestScanPlan.disableOrdinaryEngine;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
