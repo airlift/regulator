@@ -18,6 +18,7 @@ import io.airlift.slice.Slices;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -122,10 +123,15 @@ public final class Tester
         byte[] b = new byte[regexpBytes.length()];
         System.arraycopy(regexpBytes.byteArray(), regexpBytes.byteArrayOffset(), b, 0, regexpBytes.length());
         this.regexpBase64 = Base64.getEncoder().encodeToString(b);
+        // The programs depend only on the parse mode, so the match kinds share them
+        List<CompiledMode> compiledModes = new ArrayList<>();
+        for (int flags : config.parseFlags()) {
+            compiledModes.add(new CompiledMode(new ParseMode(flags, formatMode(flags))));
+        }
         this.instances = new ArrayList<>();
         for (MatchKind kind : config.kinds()) {
-            for (int flags : config.parseFlags()) {
-                instances.add(new TestInstance(kind, new ParseMode(flags, formatMode(flags))));
+            for (CompiledMode compiledMode : compiledModes) {
+                instances.add(new TestInstance(kind, compiledMode));
             }
         }
     }
@@ -196,23 +202,20 @@ public final class Tester
         return Slices.wrappedBuffer(s.getBytes(StandardCharsets.UTF_8));
     }
 
-    private final class TestInstance
+    private final class CompiledMode
     {
-        private final MatchKind kind;
         private final ParseMode mode;
 
         private final boolean error;
         private final String errorMessage;
 
-        private final Regexp parsedRegexp;
         private final int capturingGroupCount;
         private final Prog prog;
         private final Prog reverseProg;
         private final Re2 publicRegexp;
 
-        private TestInstance(MatchKind kind, ParseMode mode)
+        private CompiledMode(ParseMode mode)
         {
-            this.kind = requireNonNull(kind, "kind is null");
             this.mode = requireNonNull(mode, "mode is null");
 
             ParseResult parsed;
@@ -222,7 +225,6 @@ public final class Tester
             catch (RegexpParseException parseException) {
                 this.error = true;
                 this.errorMessage = "parse failed: regexpBase64=" + regexpBase64 + " mode=" + mode.desc() + " status=" + parseException.errorCode();
-                this.parsedRegexp = null;
                 this.capturingGroupCount = 0;
                 this.prog = null;
                 this.reverseProg = null;
@@ -239,7 +241,6 @@ public final class Tester
             catch (RegexpCompileException compileException) {
                 this.error = true;
                 this.errorMessage = "compile failed: regexpBase64=" + regexpBase64 + " mode=" + mode.desc() + " reason=" + compileException.getMessage();
-                this.parsedRegexp = null;
                 this.capturingGroupCount = 0;
                 this.prog = null;
                 this.reverseProg = null;
@@ -249,11 +250,50 @@ public final class Tester
 
             this.error = false;
             this.errorMessage = null;
-            this.parsedRegexp = parsed.regexp();
             this.capturingGroupCount = parsed.capturingGroupCount();
             this.prog = compiled;
             this.reverseProg = reverseCompiled;
             this.publicRegexp = config.includePublicApi() ? Re2.compile(Slices.wrappedBuffer(regexpBytes.byteArray(), regexpBytes.byteArrayOffset(), regexpBytes.length()), mode.parseFlags()) : null;
+        }
+    }
+
+    private final class TestInstance
+    {
+        private final MatchKind kind;
+        private final ParseMode mode;
+
+        private final boolean error;
+        private final String errorMessage;
+
+        private final Prog prog;
+        private final Prog reverseProg;
+        private final Re2 publicRegexp;
+
+        private final int submatchCount;
+        private final Result backtrackResult;
+        private final Result nfaResult;
+        private final Result nfaInBoundedPassesResult;
+        private final Result bitstateResult;
+        private final Result onepassResult;
+        private final Result publicApiResult;
+
+        private TestInstance(MatchKind kind, CompiledMode compiledMode)
+        {
+            this.kind = requireNonNull(kind, "kind is null");
+            this.mode = compiledMode.mode;
+            this.error = compiledMode.error;
+            this.errorMessage = compiledMode.errorMessage;
+            this.prog = compiledMode.prog;
+            this.reverseProg = compiledMode.reverseProg;
+            this.publicRegexp = compiledMode.publicRegexp;
+
+            this.submatchCount = Math.min(1 + compiledMode.capturingGroupCount, MAX_SUBMATCH);
+            this.backtrackResult = new Result(submatchCount);
+            this.nfaResult = new Result(submatchCount);
+            this.nfaInBoundedPassesResult = new Result(submatchCount);
+            this.bitstateResult = new Result(submatchCount);
+            this.onepassResult = new Result(submatchCount);
+            this.publicApiResult = new Result(submatchCount);
         }
 
         public boolean error()
@@ -266,24 +306,18 @@ public final class Tester
             return errorMessage;
         }
 
-        private int submatchCount()
-        {
-            int submatchCount = 1 + capturingGroupCount;
-            if (submatchCount > MAX_SUBMATCH) {
-                submatchCount = MAX_SUBMATCH;
-            }
-            return submatchCount;
-        }
-
         private boolean runCase(Slice context, int start, int end, Anchor anchor)
         {
-            int submatchCount = submatchCount();
+            if (kind == MatchKind.FULL_MATCH && anchor == Anchor.UNANCHORED) {
+                // A full match is anchored at both ends, so this pass would repeat the anchored one
+                return true;
+            }
 
-            Result backtrack = config.includeBacktrack() ? runSearch(Engine.BACKTRACK, context, start, end, anchor, submatchCount) : null;
-            Result nfa = runSearch(Engine.NFA, context, start, end, anchor, submatchCount);
-            Result nfaInBoundedPasses = runSearch(Engine.NFA_IN_BOUNDED_PASSES, context, start, end, anchor, submatchCount);
-            Result bitstate = runSearch(Engine.BITSTATE, context, start, end, anchor, submatchCount);
-            Result onepass = config.includeOnePass() ? runSearch(Engine.ONEPASS, context, start, end, anchor, submatchCount) : null;
+            Result backtrack = config.includeBacktrack() ? runSearch(Engine.BACKTRACK, backtrackResult, context, start, end, anchor) : null;
+            Result nfa = runSearch(Engine.NFA, nfaResult, context, start, end, anchor);
+            Result nfaInBoundedPasses = runSearch(Engine.NFA_IN_BOUNDED_PASSES, nfaInBoundedPassesResult, context, start, end, anchor);
+            Result bitstate = runSearch(Engine.BITSTATE, bitstateResult, context, start, end, anchor);
+            Result onepass = config.includeOnePass() ? runSearch(Engine.ONEPASS, onepassResult, context, start, end, anchor) : null;
 
             Result baseline = chooseBaseline(backtrack, nfa, bitstate, onepass);
             if (baseline == null) {
@@ -298,7 +332,7 @@ public final class Tester
             ok &= compare(baseline, bitstate, Engine.BITSTATE, submatchCount, start, end, anchor);
             ok &= compare(baseline, onepass, Engine.ONEPASS, submatchCount, start, end, anchor);
             ok &= compareDfa(baseline, context, start, end, anchor);
-            ok &= comparePublicApi(baseline, context, start, end, anchor, submatchCount);
+            ok &= comparePublicApi(baseline, context, start, end, anchor);
             return ok;
         }
 
@@ -409,7 +443,7 @@ public final class Tester
             return true;
         }
 
-        private boolean comparePublicApi(Result baseline, Slice context, int start, int end, Anchor anchor, int submatchCount)
+        private boolean comparePublicApi(Result baseline, Slice context, int start, int end, Anchor anchor)
         {
             if (publicRegexp == null || kind == MatchKind.LONGEST_MATCH) {
                 return true;
@@ -421,7 +455,8 @@ public final class Tester
                 case LONGEST_MATCH -> throw new IllegalStateException("longest match handled above");
             };
 
-            Result actual = new Result(submatchCount);
+            Result actual = publicApiResult;
+            actual.reset();
             actual.matched = publicRegexp.matchInto(
                     context,
                     start,
@@ -482,9 +517,9 @@ public final class Tester
             return builder.toString();
         }
 
-        private Result runSearch(Engine engine, Slice context, int start, int end, Anchor anchor, int submatchCount)
+        private Result runSearch(Engine engine, Result result, Slice context, int start, int end, Anchor anchor)
         {
-            Result result = new Result(submatchCount);
+            result.reset();
 
             if (prog == null) {
                 result.skipped = true;
@@ -577,10 +612,9 @@ public final class Tester
 
         void reset()
         {
-            for (int i = 0; i < submatch.length; i++) {
-                submatch[i] = -1;
-            }
+            Arrays.fill(submatch, -1);
             matched = false;
+            skipped = false;
         }
     }
 }
