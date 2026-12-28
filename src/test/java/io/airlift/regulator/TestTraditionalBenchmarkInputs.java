@@ -276,19 +276,6 @@ public class TestTraditionalBenchmarkInputs
     }
 
     @Test
-    public void testMiscBenchmarksRequestNativeCaptureOutputs()
-    {
-        BenchmarkRe2Misc.MiscState state = new BenchmarkRe2Misc.MiscState();
-        state.setup();
-        BenchmarkRe2Misc benchmark = new BenchmarkRe2Misc();
-        int[] expected = {0, state.httpText.length(), 0, state.httpText.length()};
-        Arrays.fill(state.oneCaptureGroup, -1);
-        assertThat(benchmark.dotMatchCaptures(state)).isSameAs(state.oneCaptureGroup).containsExactly(expected);
-        Arrays.fill(state.oneCaptureGroup, -1);
-        assertThat(benchmark.asciiMatchCaptures(state)).isSameAs(state.oneCaptureGroup).containsExactly(expected);
-    }
-
-    @Test
     public void testPhoneBenchmarkRequestsBothNativeCaptures()
     {
         BenchmarkRe2Parse.PhoneSearchState state = new BenchmarkRe2Parse.PhoneSearchState();

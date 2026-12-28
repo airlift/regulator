@@ -188,6 +188,36 @@ public class TestFilteredRe2
     }
 
     @Test
+    public void testCanonicalizationOfLongTextIsIdempotent()
+    {
+        // About 4 KiB of ASCII, mixed, and non-ASCII sentences each change when folded, and a
+        // folded text folds to itself.
+        FilteredRe2.Builder builder = FilteredRe2.builder();
+        builder.add(utf8("(?i)prefix-[0-9]+"), Re2.Options.defaults());
+        FilteredRe2 filteredRe2 = builder.build();
+        for (String sentence : List.of(
+                "The quick brown fox jumps over the lazy dog; ERROR 42 at Main.run(Main.java:17). ",
+                "Order 1042 shipped to Café Zürich for Αλέξης; Status: DELIVERED, total 39.99 EUR. ",
+                "Η γρήγορη καφέ αλεπού πηδάει πάνω από τον τεμπέλη σκύλο. Съешь же ещё этих мягких французских булок. ")) {
+            // Whole characters of the repeated sentence, up to 4,096 bytes.
+            StringBuilder text = new StringBuilder();
+            int length = 0;
+            for (int index = 0; ; index = sentence.offsetByCodePoints(index, 1) % sentence.length()) {
+                int codePointLength = Utf8.encodedLength(sentence.codePointAt(index));
+                if (length + codePointLength > 4096) {
+                    break;
+                }
+                text.appendCodePoint(sentence.codePointAt(index));
+                length += codePointLength;
+            }
+            Slice source = utf8(text.toString());
+            Slice canonical = filteredRe2.canonicalizeText(source);
+            assertThat(canonical).as(sentence).isNotEqualTo(source);
+            assertThat(filteredRe2.canonicalizeText(canonical)).as(sentence).isEqualTo(canonical);
+        }
+    }
+
+    @Test
     public void testAllPatternsMustUseSameEncoding()
     {
         FilteredRe2.Builder builder = FilteredRe2.builder();

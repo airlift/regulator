@@ -38,7 +38,7 @@ public class TestBenchmarkCompilerHints
                         "blackhole,org/openjdk/jmh/infra/Blackhole.consumeCompiler",
                         "dontinline,*.*_avgt_jmhStub",
                         "dontinline,io/airlift/regulator/BenchmarkLanguageComparison$RustCompiled.contains",
-                        "inline,io/airlift/regulator/BenchmarkTrinoRegexpSearchEdges.contains");
+                        "inline,io/airlift/regulator/BenchmarkLanguageComparison.joniContains");
         assertThat(readAllLines(jvmArguments, UTF_8))
                 .contains(
                         "-XX:+UnlockDiagnosticVMOptions",

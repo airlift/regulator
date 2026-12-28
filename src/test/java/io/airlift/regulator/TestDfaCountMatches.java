@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -111,6 +112,34 @@ public class TestDfaCountMatches
         String wordColon = "\\w:[0-9]+";
         Slice wordColonSource = utf8Slice("a:1" + ".".repeat(200) + "1:1:".repeat(20) + ".".repeat(1_000) + "a:1" + ".".repeat(1_000) + "a:1" + ".".repeat(70_000));
         assertThat(Dfa.countMatches(compile(wordColon), wordColonSource, Prog.MatchKind.FIRST_MATCH)).isEqualTo(trinoMatcherCount(wordColon, wordColonSource)).isEqualTo(23);
+    }
+
+    @Test
+    public void testCountMatchesRepeatedSearches()
+    {
+        // Over 32 KiB of a repeated token, one count finds the matches that successive searches,
+        // each resuming at the last match end, find one at a time.
+        Map<String, String> tokens = Map.of(
+                "[A-Za-z]{8,13}", "abcdefgh 12 ",
+                "[A-Za-z]{10}\\s+[\\s\\S]{0,100}Result[\\s\\S]{0,100}\\s+[A-Za-z]{10}", "abcdefghij 0123456789 Result 0123456789 klmnopqrst -- ",
+                "([a-z]+)-([0-9]+)", "abc-123.........................................................");
+        for (Map.Entry<String, String> entry : tokens.entrySet()) {
+            Prog program = compile(entry.getKey());
+            String token = entry.getValue();
+            Slice source = utf8Slice(token.repeat(32 * 1024 / token.length()) + ".".repeat(32 * 1024 % token.length()));
+            long repeated = 0;
+            for (int start = 0; start <= source.length(); repeated++) {
+                long matchEnd = Dfa.search(program, source, start, source.length(), false, Prog.MatchKind.FIRST_MATCH, true);
+                assertThat(matchEnd).as(entry.getKey()).isNotEqualTo(Dfa.SEARCH_FAILED);
+                if (matchEnd == Dfa.SEARCH_NO_MATCH) {
+                    break;
+                }
+                assertThat(matchEnd).as(entry.getKey()).isPositive();
+                start += (int) matchEnd;
+            }
+            assertThat(repeated).as(entry.getKey()).isPositive();
+            assertThat(Dfa.countMatches(program, source, Prog.MatchKind.FIRST_MATCH)).as(entry.getKey()).isEqualTo(repeated);
+        }
     }
 
     @Test
