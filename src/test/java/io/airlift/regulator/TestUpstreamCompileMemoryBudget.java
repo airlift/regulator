@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.IntFunction;
+import java.util.stream.Stream;
 
 import static io.airlift.slice.SizeOf.sizeOf;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -465,24 +466,25 @@ public class TestUpstreamCompileMemoryBudget
         // do not all fit. Each that does not fit is left out, so every budget either compiles or
         // rejects for memory, and every budget from the least that compiles compiles.
         List<String> patterns = List.of("(aa).*", "aa(.*)", "(error).*", "(foo)(.*)", "(?s)(abc).*", "(abcdefghijabcdefghij).*", "(abcdefghij)(klmnopqrst).*");
-        for (Language language : List.of(Language.RE2, Language.JAVA, Language.RUST, Language.TRINO)) {
-            for (String pattern : patterns) {
-                RejectedPattern compiled = new RejectedPattern(language, pattern, 0, 0);
-                long least = 0;
-                for (long maxMemory = 1; maxMemory <= 12 * 1024; maxMemory++) {
-                    try {
-                        compiled.compile(maxMemory);
-                        if (least == 0) {
-                            least = maxMemory;
-                        }
-                    }
-                    catch (RegexpCompileMemoryLimitException rejected) {
-                        assertThat(least).as("%s rejected at %s after compiling at %s", compiled, maxMemory, least).isZero();
+        List<RejectedPattern> rejections = Stream.of(Language.RE2, Language.JAVA, Language.RUST, Language.TRINO)
+                .flatMap(language -> patterns.stream().map(pattern -> new RejectedPattern(language, pattern, 0, 0)))
+                .toList();
+        // Each pattern steps through the budgets on its own, so the patterns run in parallel
+        rejections.parallelStream().forEach(compiled -> {
+            long least = 0;
+            for (long maxMemory = 1; maxMemory <= 12 * 1024; maxMemory++) {
+                try {
+                    compiled.compile(maxMemory);
+                    if (least == 0) {
+                        least = maxMemory;
                     }
                 }
-                assertThat(least).as("%s", compiled).isPositive();
+                catch (RegexpCompileMemoryLimitException rejected) {
+                    assertThat(least).as("%s rejected at %s after compiling at %s", compiled, maxMemory, least).isZero();
+                }
             }
-        }
+            assertThat(least).as("%s", compiled).isPositive();
+        });
     }
 
     @Test
