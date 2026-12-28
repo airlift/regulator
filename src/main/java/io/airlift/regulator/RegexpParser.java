@@ -78,6 +78,8 @@ final class RegexpParser
     {
         // Capture names permit Lu, Ll, Lt, Lm, Lo, Nl, Mn, Mc, Nd, and Pc categories.
         private static final CharClass VALID_CAPTURE_NAME = buildValidCaptureNameCharClass();
+        // Upstream ParseInteger() reads at most nine digits of a repeat count.
+        private static final int MAX_REPEAT_COUNT_DIGITS = 9;
         private static final CharClass PERL_DIGITS_CLASS = buildPerlDigitsCharClass();
         private static final CharClass PERL_SPACES_CLASS = buildPerlSpacesCharClass();
         private static final CharClass PERL_WORD_CLASS = buildPerlWordCharClass();
@@ -385,12 +387,8 @@ final class RegexpParser
                 }
             }
 
-            // Skip first number digits
-            while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
-                position++;
-            }
-
-            if (position >= end) {
+            position = skipRepeatCountDigits(position);
+            if (position < 0 || position >= end) {
                 return false;
             }
 
@@ -414,11 +412,8 @@ final class RegexpParser
                             return false;
                         }
                     }
-                    // Skip second number digits
-                    while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
-                        position++;
-                    }
-                    if (position >= end) {
+                    position = skipRepeatCountDigits(position);
+                    if (position < 0 || position >= end) {
                         return false;
                     }
                     separatorByte = bytes[position] & 0xFF;
@@ -428,10 +423,22 @@ final class RegexpParser
             return separatorByte == '}';
         }
 
+        // Returns the position after the digits of a repeat count, or -1 when the count is too
+        // long for upstream ParseInteger(), which stops before a tenth digit and so leaves the
+        // brace as a literal.
+        private int skipRepeatCountDigits(int position)
+        {
+            int digitsStart = position;
+            while (position < end && (bytes[position] & 0xFF) >= '0' && (bytes[position] & 0xFF) <= '9') {
+                position++;
+            }
+            return (position - digitsStart > MAX_REPEAT_COUNT_DIGITS) ? -1 : position;
+        }
+
         private Regexp applyRepeat(Regexp atom)
         {
             if (atom == null) {
-                throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, errorArgAtCurrent());
+                throw missingRepeatArgument(errorArgAtCurrent());
             }
 
             int op = consumeByte();
@@ -484,6 +491,19 @@ final class RegexpParser
                     yield Regexp.repeat(nodeFlags, atom, min, max);
                 }
             };
+        }
+
+        // At a repetition operator with nothing to repeat. Upstream PushRepetition() checks the
+        // counts before the operand, so {2,1} with no operand is still a size error.
+        private RegexpParseException missingRepeatArgument(Slice invalidPatternSegment)
+        {
+            if (peekByte() == '{') {
+                int braceStart = index;
+                consumeByte('{');
+                parseRepetitionCounts();
+                index = braceStart;
+            }
+            return error(RegexpParseErrorCode.REPEAT_ARGUMENT, invalidPatternSegment);
         }
 
         private enum RepetitionOperator
@@ -546,7 +566,7 @@ final class RegexpParser
             // Repetition operators are not valid in atom position.
             // See upstream re2/parse.cc PushRepeatOp()/PushRepetition().
             if (nextByte == '*' || nextByte == '+' || nextByte == '?' || (nextByte == '{' && isValidRepeatBrace())) {
-                throw error(RegexpParseErrorCode.REPEAT_ARGUMENT, Slices.wrappedBuffer(bytes, index, 1));
+                throw missingRepeatArgument(Slices.wrappedBuffer(bytes, index, 1));
             }
 
             if (nextByte == '[') {

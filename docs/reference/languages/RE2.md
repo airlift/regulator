@@ -124,8 +124,10 @@ The table describes the default Perl-like syntax.
 
 - **Repetition counts.** Minimum or maximum counts above 1,000, nested counts
   whose expansion exceeds 1,000, and, as in upstream, inverted ranges such as
-  `a{2,1}` fail with `REPEAT_SIZE`. Unbounded forms such as `x*` and `x{3,}`
-  are supported.
+  `a{2,1}` fail with `REPEAT_SIZE`, even with nothing before them to repeat.
+  Upstream reads at most nine digits of a count, so a longer count leaves its
+  braces as literal text: `a{1000000000}` matches itself. Unbounded forms such
+  as `x*` and `x{3,}` are supported.
 - **POSIX syntax mode.** `setPosixSyntax(true)` selects RE2's POSIX syntax.
   `setPerlClasses(true)`, `setWordBoundary(true)`, and `setOneLine(true)`
   selectively re-enable `\d`/`\s`/`\w`, `\b`/`\B`, and one-line `^`/`$`.

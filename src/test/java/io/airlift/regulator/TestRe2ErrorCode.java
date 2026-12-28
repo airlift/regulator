@@ -72,6 +72,16 @@ public class TestRe2ErrorCode
         cases.add(new ErrorCase(utf8Bytes("a{2000,1500}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
         cases.add(new ErrorCase(utf8Bytes("a{9999,20000}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
         cases.add(new ErrorCase(utf8Bytes("a{1001,1002}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        // Upstream reads counts of up to nine digits; a longer one leaves the brace a literal.
+        cases.add(new ErrorCase(utf8Bytes("a{999999999}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("a{1,999999999}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        // Upstream checks the counts before the operand, so only valid counts with nothing to
+        // repeat are a missing argument.
+        cases.add(new ErrorCase(utf8Bytes("{2,1}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("{2000}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("a|{2,1}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("(?i){2,1}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("{2}"), RegexpParseErrorCode.REPEAT_ARGUMENT, utf8Bytes("{")));
 
         cases.add(new ErrorCase(new byte[] {'m', 'n', '\\', 'x', '1', (byte) 0xFF}, RegexpParseErrorCode.BAD_UTF8, new byte[0]));
         cases.add(new ErrorCase(new byte[] {'o', 'p', (byte) 0xFF, 'q', 'r'}, RegexpParseErrorCode.BAD_UTF8, new byte[0]));
@@ -93,6 +103,7 @@ public class TestRe2ErrorCode
         cases.add(new ErrorCase(latin1Bytes("(?P<a\u00B2>x)"), RegexpParseErrorCode.BAD_NAMED_CAPTURE, latin1Bytes("(?P<a\u00B2>")));
         cases.add(new ErrorCase(latin1Bytes("\\p"), RegexpParseErrorCode.BAD_CHAR_RANGE, latin1Bytes("\\p")));
         cases.add(new ErrorCase(latin1Bytes("[\\p"), RegexpParseErrorCode.BAD_ESCAPE, latin1Bytes("\\p")));
+        cases.add(new ErrorCase(latin1Bytes("a{999999999}"), RegexpParseErrorCode.REPEAT_SIZE, new byte[0]));
 
         assertErrorCases(cases, Re2.Options.latin1());
     }
