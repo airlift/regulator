@@ -1719,6 +1719,11 @@ final class TrinoRegexpParser
                     if ((flags & Regexp.UNICODE_GROUPS) == 0) {
                         throw error(RegexpParseErrorCode.BAD_ESCAPE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
                     }
+                    if (atEnd()) {
+                        // Joni fails here with an internal error; report an unknown property, as
+                        // RE2 and the JDK do.
+                        throw error(RegexpParseErrorCode.BAD_CHAR_RANGE, Slices.wrappedBuffer(bytes, sequenceStart, index - sequenceStart));
+                    }
                     // Joni does not fold a property outside brackets: (?i)\p{Lu} rejects a.
                     int classFlags = flags & ~Regexp.FOLD_CASE;
                     CharClassBuilder characterClassBuilder = new CharClassBuilder();
