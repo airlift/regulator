@@ -19,16 +19,17 @@ import io.airlift.regulator.TestingSpecializedPatternBenchmarkInputs.Workload;
 import io.airlift.regulator.TestingSpecializedPatternBenchmarks.Variant;
 import org.assertj.core.groups.Tuple;
 import org.junit.jupiter.api.Test;
-import org.openjdk.jmh.annotations.Param;
 
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.function.Function;
 
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.expectedResults;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.verifyCatalog;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.verifyVariantsRepeatResults;
+import static io.airlift.regulator.TestingSpecializedPatternBenchmarks.workloadParameters;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
@@ -36,20 +37,19 @@ import static org.assertj.core.api.Assertions.tuple;
 public class TestBenchmarkSpecializedTrinoRegexp
 {
     private static final String EXPECTED_MANIFEST_SHA256 = "2245cd0891103d086a72162d344fac0b342a73d75c10ef090aafceb63da11047";
-    private static final Path CATALOG = Path.of("tools/re2-benchmark/baseline/specialized-patterns.tsv");
 
     @Test
     public void testWorkloads()
             throws ReflectiveOperationException
     {
-        assertThat(parameters(BenchmarkSpecializedTrinoRegexp.ReplaceData.class))
+        assertThat(workloadParameters(BenchmarkSpecializedTrinoRegexp.ReplaceData.class))
                 .containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds(Operation.REPLACE));
-        assertThat(parameters(BenchmarkSpecializedTrinoRegexp.ExtractData.class))
+        assertThat(workloadParameters(BenchmarkSpecializedTrinoRegexp.ExtractData.class))
                 .containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds(Operation.EXTRACT));
-        assertThat(parameters(BenchmarkSpecializedTrinoRegexp.ExtractAllData.class))
+        assertThat(workloadParameters(BenchmarkSpecializedTrinoRegexp.ExtractAllData.class))
                 .containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds(Operation.EXTRACT_ALL));
         // Every language's null engine runs on every workload.
-        assertThat(parameters(TestingSpecializedPatternBenchmarks.NullData.class))
+        assertThat(workloadParameters(TestingSpecializedPatternBenchmarks.NullData.class))
                 .containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds());
 
         // The URL workloads share one list of distinct URLs, in one order; the everyday test checks the others.
@@ -81,15 +81,7 @@ public class TestBenchmarkSpecializedTrinoRegexp
     public void testCatalogDescribesTheWorkloads()
             throws Exception
     {
-        // The baseline's rows.tsv and the report take the workloads from this catalog.
-        List<String> catalog = Files.readAllLines(CATALOG).stream()
-                .filter(line -> line.startsWith("trino-specialized-patterns-"))
-                .map(line -> String.join("\t", List.of(line.split("\t", -1)).subList(1, 4)))
-                .toList();
-        assertThat(catalog).containsExactlyElementsOf(TestingSpecializedPatternBenchmarkInputs.workloadIds().stream()
-                .map(TestingSpecializedPatternBenchmarkInputs::create)
-                .map(workload -> String.join("\t", workload.workloadId(), workload.operation().benchmarkName(), workload.pattern().toStringUtf8()))
-                .toList());
+        verifyCatalog("trino", Workload::operation);
     }
 
     @Test
@@ -106,29 +98,9 @@ public class TestBenchmarkSpecializedTrinoRegexp
         for (String workloadId : TestingSpecializedPatternBenchmarkInputs.workloadIds()) {
             Workload workload = TestingSpecializedPatternBenchmarkInputs.create(workloadId);
             List<Variant> variants = BenchmarkSpecializedTrinoRegexp.variantsForTesting(workloadId);
-            List<Source> sources = workload.sources();
-            List<Object> expected = new ArrayList<>();
-            for (int sourceIndex = 0; sourceIndex < sources.size(); sourceIndex++) {
-                Source source = sources.get(sourceIndex);
-                String description = workloadId + "/" + source.sourceId();
-                Object result = variants.getFirst().invoke(sourceIndex);
-                long matches = source.expectedMatchCount();
-                switch (workload.operation()) {
-                    case REPLACE -> assertThat(result.equals(source.value())).as(description).isEqualTo(matches == 0);
-                    case EXTRACT -> assertThat(result == null).as(description).isEqualTo(matches == 0);
-                    case EXTRACT_ALL -> assertThat((List<?>) result).as(description).hasSize((int) matches);
-                }
-                expected.add(result);
-            }
-
-            // Each variant returns each input's result in order, and the first's again after the
-            // last, so state it reuses from one input to the next changes no result.
-            for (Variant variant : variants) {
-                for (int call = 0; call <= sources.size(); call++) {
-                    int sourceIndex = call % sources.size();
-                    assertThat(variant.invoke(sourceIndex)).as("%s/%s %s", workloadId, sources.get(sourceIndex).sourceId(), variant.name()).isEqualTo(expected.get(sourceIndex));
-                }
-            }
+            List<Object> expected = expectedResults(workload, variants.getFirst(), Function.identity(), (source, result, description) ->
+                    assertThat(result.equals(source.value())).as(description).isEqualTo(source.expectedMatchCount() == 0));
+            verifyVariantsRepeatResults(workload, variants, expected, Function.identity());
         }
     }
 
@@ -142,11 +114,5 @@ public class TestBenchmarkSpecializedTrinoRegexp
         }
 
         assertThat(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest))).isEqualTo(EXPECTED_MANIFEST_SHA256);
-    }
-
-    private static List<String> parameters(Class<?> state)
-            throws ReflectiveOperationException
-    {
-        return List.of(state.getDeclaredField("workload").getAnnotation(Param.class).value());
     }
 }
