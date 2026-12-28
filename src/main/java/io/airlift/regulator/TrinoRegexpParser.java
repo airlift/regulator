@@ -1608,6 +1608,10 @@ final class TrinoRegexpParser
             if (peekByte() == '\\') {
                 int sequenceStart = index;
                 consumeByte('\\');
+                if (atEnd()) {
+                    // Joni: "end pattern at escape".
+                    throw error(RegexpParseErrorCode.TRAILING_BACKSLASH, null);
+                }
                 int escapedByte = consumeByte();
                 // Follow Joni: decode known escape sequences, read any other escaped ASCII character as itself,
                 // and reject the rest. No backreference can appear here, so every octal digit starts an octal

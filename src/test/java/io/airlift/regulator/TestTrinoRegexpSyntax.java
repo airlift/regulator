@@ -57,6 +57,10 @@ public class TestTrinoRegexpSyntax
         assertError("a{9999,20000}", RegexpParseErrorCode.REPEAT_SIZE, 13);
         assertError("a{1001,1002}", RegexpParseErrorCode.REPEAT_SIZE, 12);
         assertError("a{100001", RegexpParseErrorCode.REPEAT_SIZE, 8);
+
+        // Joni: "end pattern at escape".
+        assertError("[\\", RegexpParseErrorCode.TRAILING_BACKSLASH, 2);
+        assertError("[a-\\", RegexpParseErrorCode.TRAILING_BACKSLASH, 4);
     }
 
     @ParameterizedTest(name = "{0}")

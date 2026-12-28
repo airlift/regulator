@@ -61,6 +61,8 @@ public class TestRe2ErrorCode
         cases.add(new ErrorCase(utf8Bytes("(?i"), RegexpParseErrorCode.BAD_PERL_OP, utf8Bytes("(?i")));
         cases.add(new ErrorCase(utf8Bytes("(?i-"), RegexpParseErrorCode.BAD_PERL_OP, utf8Bytes("(?i-")));
         cases.add(new ErrorCase(utf8Bytes("bb[abc"), RegexpParseErrorCode.MISSING_BRACKET, utf8Bytes("[abc")));
+        cases.add(new ErrorCase(utf8Bytes("[\\"), RegexpParseErrorCode.TRAILING_BACKSLASH, new byte[0]));
+        cases.add(new ErrorCase(utf8Bytes("[a-\\"), RegexpParseErrorCode.TRAILING_BACKSLASH, new byte[0]));
         cases.add(new ErrorCase(utf8Bytes("abc(def"), RegexpParseErrorCode.MISSING_PAREN, utf8Bytes("abc(def")));
         cases.add(new ErrorCase(utf8Bytes("abc)def"), RegexpParseErrorCode.UNEXPECTED_PAREN, utf8Bytes("abc)def")));
         cases.add(new ErrorCase(utf8Bytes("*hello"), RegexpParseErrorCode.REPEAT_ARGUMENT, utf8Bytes("*")));

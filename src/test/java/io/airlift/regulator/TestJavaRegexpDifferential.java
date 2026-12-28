@@ -887,8 +887,14 @@ public class TestJavaRegexpDifferential
         for (String pattern : List.of("\\é", "[\\é]", "\\ж", "\\٣", "\\💰", "[\\💰]", "[\\x00-\\💰]")) {
             assertMatchesJava25(pattern, OptionProfile.DEFAULT, List.of("é", "ж", "٣", "💰", "e", "\\"));
         }
-        // A trailing backslash after a range's '-' leaves the class unclosed.
-        assertRejectsJava25("[a-\\", OptionProfile.DEFAULT, RegexpParseErrorCode.MISSING_BRACKET);
+        // A trailing backslash reads as U+0000, so it leaves the class unclosed, or after a range's '-'
+        // ends an illegal range when the range starts above U+0000.
+        for (String pattern : List.of("[\\", "[\\x00-\\", "[\\\\", "[a\\", "[a[\\", "[[\\", "[a&&\\", "(?x)[\\x00- \\")) {
+            assertRejectsJava25(pattern, OptionProfile.DEFAULT, RegexpParseErrorCode.MISSING_BRACKET);
+        }
+        for (String pattern : List.of("[a-\\", "[^a-\\", "[]-\\", "[\\\\-\\", "[a[b-\\", "[a&&[b-\\", "(?x)[a- \\")) {
+            assertRejectsJava25(pattern, OptionProfile.DEFAULT, RegexpParseErrorCode.BAD_CHAR_RANGE);
+        }
         // A class rejects the boundary \b, and a class escape cannot end a range.
         assertRejectsJava25("[\\b]", OptionProfile.DEFAULT, RegexpParseErrorCode.BAD_ESCAPE);
         for (String pattern : List.of("[a-\\d]", "[a-\\D]", "[a-\\h]", "[a-\\H]", "[a-\\s]", "[a-\\S]", "[a-\\V]", "[a-\\w]", "[a-\\W]")) {
