@@ -699,13 +699,10 @@ public class TestRe2Allocations
             return matchCount;
         });
 
-        int[] expected = new int[groups.length];
-        Arrays.fill(expected, -1);
-        expected[0] = 2;
-        expected[1] = 5;
-        expected[2] = 2;
-        expected[3] = 5;
-        assertThat(groups).containsExactly(expected);
+        assertThat(Arrays.copyOf(groups, 4)).containsExactly(2, 5, 2, 5);
+        // AssertJ would box every slot of the buffer, so only the first slot past the groups that
+        // is set is reported
+        assertThat(IntStream.range(4, groups.length).filter(slot -> groups[slot] != -1).findFirst()).isEmpty();
         // The ceiling covers what each one-shot BitState search allocates beside the workspace it
         // borrows from the program's pool.
         assertThat(allocatedBytes / 100).isLessThanOrEqualTo(2_048);
