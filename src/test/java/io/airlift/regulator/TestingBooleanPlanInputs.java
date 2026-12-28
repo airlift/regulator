@@ -20,12 +20,15 @@ import java.util.Arrays;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-public final class TestingExpressionPlanBenchmarkInputs
+/// A literal and the contains, ordered, prefix, suffix, and unsupported patterns built from it,
+/// over sources of each size, match position, and layout, with the result each boolean operation
+/// must return.
+public final class TestingBooleanPlanInputs
 {
     private static final int PADDING = 19;
     private static final byte[] MULTIBYTE_CODE_POINT = {(byte) 0xF0, (byte) 0x9F, (byte) 0x92, (byte) 0xB0};
 
-    private TestingExpressionPlanBenchmarkInputs() {}
+    private TestingBooleanPlanInputs() {}
 
     public enum Workload
     {

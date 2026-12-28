@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -70,6 +71,28 @@ public class TestProgCompileEquivalence
             assertThat(Re2.compile(slice)).as(pattern).isNotNull();
             assertThat(TrinoRegexp.compile(slice)).as(pattern).isNotNull();
             assertThat(TestingTrinoJoni.joniPattern(pattern)).as(pattern).isNotNull();
+        }
+    }
+
+    @Test
+    public void testCompiledPatternsFullMatch()
+    {
+        // Each pattern fully matches a short text, and its program builds a first-match DFA.
+        Map<String, String> matchingTexts = Map.of(
+                "(.*)-(\\d+)-of-(\\d+)", "x-1-of-2",
+                "[0-9]+.(.*)", "1.x",
+                "([a-z]+)-([0-9]+)", "abc-123",
+                "[a-z]{8}-[0-9]{4}", "abcdefgh-1234");
+        List<String> patterns = new ArrayList<>(List.of(PATTERNS));
+        patterns.addAll(List.of("([a-z]+)-([0-9]+)", "[a-z]{8}-[0-9]{4}"));
+        for (String pattern : patterns) {
+            Slice text = Slices.utf8Slice(matchingTexts.getOrDefault(pattern, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+            assertThat(Re2.compile(Slices.utf8Slice(pattern)).matches(text)).as(pattern).isTrue();
+            Prog program = Compiler.compile(RegexpParser.parse(Slices.utf8Slice(pattern), Regexp.LIKE_PERL).regexp(), false, 0);
+            assertThat(program.getCachedDfa(Dfa.DfaInstance.Kind.FIRST_MATCH)).as(pattern).isNotNull();
+        }
+        for (String pattern : List.of(";", "[,;]", "([a-z]+)-([0-9]+)", "x$", "\\bX")) {
+            assertThat(TrinoRegexp.compile(Slices.utf8Slice(pattern))).as(pattern).isNotNull();
         }
     }
 

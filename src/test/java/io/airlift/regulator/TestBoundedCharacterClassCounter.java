@@ -785,6 +785,30 @@ public class TestBoundedCharacterClassCounter
     }
 
     @Test
+    public void testTrinoCountOfLongTextsMatchesGroupZeroMatcher()
+    {
+        // 32 KiB of ASCII, Russian, and mixed words, each run of letters within the bounds.
+        TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice("\\p{L}{8,13}"));
+        for (String token : List.of("abcdefgh 12 ", "абвгдежз 12 ", "abcdefgh абвгдежз 12 💰 ")) {
+            Slice tokenSlice = utf8Slice(token);
+            DynamicSliceOutput output = new DynamicSliceOutput(32 * 1024);
+            while (output.size() + tokenSlice.length() <= 32 * 1024) {
+                output.writeBytes(tokenSlice);
+            }
+            while (output.size() < 32 * 1024) {
+                output.writeByte(' ');
+            }
+            Slice source = output.slice();
+            RegexpMatcher matcher = regexp.re2().groupZeroMatcher(source, null);
+            long expected = 0;
+            while (matcher.find()) {
+                expected++;
+            }
+            assertThat(regexp.count(source)).as(token).isEqualTo(expected);
+        }
+    }
+
+    @Test
     public void testMalformedUtf8MatchesGeneralMatcher()
     {
         // Overlong E0 80 80 and F0 80 80 80, encoded surrogates, F4 90 80 80 above U+10FFFF, a

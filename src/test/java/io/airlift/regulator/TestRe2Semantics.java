@@ -55,6 +55,45 @@ public class TestRe2Semantics
     }
 
     @Test
+    public void testOperationsOnLongText()
+    {
+        // A word-number pair three times inside filler, or not at all, at 64 bytes and 32 KiB. The
+        // text starts and ends with filler, so lookingAt and matches always fail. A new matcher and
+        // a reused one find the same matches.
+        Re2 pattern = Re2.compile(Slices.utf8Slice("([a-z]+)-([0-9]+)"));
+        Slice rewrite = Slices.utf8Slice("\\1");
+        RegexpMatcher reused = pattern.matcher(Slices.EMPTY_SLICE);
+        for (int sourceLength : new int[] {64, 32_768}) {
+            for (boolean match : new boolean[] {true, false}) {
+                byte[] bytes = new byte[sourceLength];
+                Arrays.fill(bytes, (byte) '.');
+                if (match) {
+                    for (int position : new int[] {sourceLength / 4, sourceLength / 2, sourceLength * 3 / 4}) {
+                        System.arraycopy("abc-123".getBytes(StandardCharsets.UTF_8), 0, bytes, position, 7);
+                    }
+                }
+                Slice source = Slices.wrappedBuffer(bytes);
+                String description = sourceLength + (match ? " match" : " no match");
+                assertThat(pattern.find(source)).as(description).isEqualTo(match);
+                assertThat(pattern.lookingAt(source)).as(description).isFalse();
+                assertThat(pattern.matches(source)).as(description).isFalse();
+                assertThat(pattern.find(source, 1, source.length() - 1)).as(description).isEqualTo(match);
+                assertThat(pattern.matchInto(source, CompiledPattern.Anchor.UNANCHORED, new int[6])).as(description).isEqualTo(match);
+                assertThat(pattern.findResult(source) != null).as(description).isEqualTo(match);
+                assertThat(pattern.replaceFirst(source, rewrite)).as(description).isNotNull();
+                assertThat(pattern.replaceAll(source, rewrite).result()).as(description).isNotNull();
+                assertThat(pattern.extract(source, rewrite) != null).as(description).isEqualTo(match);
+                assertThat(pattern.matcher(source).find()).as(description).isEqualTo(match);
+                assertThat(reused.reset(source).find()).as(description).isEqualTo(match);
+
+                long newMatcherChecksum = matchBoundsChecksum(pattern.matcher(source));
+                assertThat(matchBoundsChecksum(reused.reset(source))).as(description).isEqualTo(newMatcherChecksum);
+                assertThat(newMatcherChecksum > 0).as(description).isEqualTo(match);
+            }
+        }
+    }
+
+    @Test
     public void testPerlCharacterClasses()
     {
         assertRows(
@@ -524,6 +563,15 @@ public class TestRe2Semantics
         for (int group = 1; group <= groups.length; group++) {
             assertThat(result.groupUtf8(group)).as("group %s", group).isEqualTo(groups[group - 1]);
         }
+    }
+
+    private static long matchBoundsChecksum(RegexpMatcher matcher)
+    {
+        long checksum = 0;
+        while (matcher.find()) {
+            checksum += matcher.start() + matcher.end();
+        }
+        return checksum;
     }
 
     private static Re2 compile(String pattern)

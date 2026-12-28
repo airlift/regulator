@@ -35,6 +35,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestDfaRetainedState
 {
+    // `(?i)` keeps the pattern off the fixed-width matcher, which would answer it without the DFA.
+    private static final String STATE_GROWTH = "(?i)[a-q][^u-z]{80}x";
+    // Keeps the first-match DFA's 1,414,448-byte state allowance, so the 3,980-state fill has no
+    // reset.
+    private static final long STATE_GROWTH_FILL_MEMORY = 4_329_290;
+    private static final String HARD = "[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ$";
+
     @Test
     public void testMemoryBudgetDoesNotChangeColdAllocation()
     {
@@ -289,6 +296,118 @@ public class TestDfaRetainedState
                 .isEqualTo(cacheTableCapacity * 3 / 4 + 1);
     }
 
+    @Test
+    public void testPublicSearchFillsCacheWithoutReset()
+    {
+        // At this budget the first-match DFA's state allowance holds every state the 16 KiB text
+        // builds, 3,980, and the search ends without a reset. The 1,538-byte text matches nothing;
+        // the longer one matches at 3,906 to 3,988.
+        for (int textSize : new int[] {1_538, 16_384}) {
+            int expectedStateCount = textSize == 1_538 ? 1_536 : 3_980;
+            Re2 pattern = Re2.compile(Slices.utf8Slice(STATE_GROWTH), Re2.Options.latin1().setMaxMemory(STATE_GROWTH_FILL_MEMORY));
+            Slice text = Slices.wrappedBuffer(stateGrowthText(textSize));
+            RegexpMatcher matcher = pattern.matcher(text);
+            if (textSize == 1_538) {
+                assertThat(matcher.find()).isFalse();
+            }
+            else {
+                assertThat(matcher.find()).isTrue();
+                assertThat(new int[] {matcher.start(), matcher.end()}).containsExactly(3_906, 3_988);
+            }
+
+            Dfa.DfaInstance dfa = pattern.forwardProgramForDiagnostics().getCachedDfa(FIRST_MATCH);
+            dfa.resetCacheExternal();
+            int resetCount = dfa.resetCount();
+            assertThat(pattern.matcher(text).find()).as("textSize %s", textSize).isEqualTo(textSize == 16_384);
+            assertThat(dfa.resetCount()).as("textSize %s resets", textSize).isEqualTo(resetCount);
+            Dfa.CacheSnapshot cache = dfa.cacheSnapshot();
+            assertThat(cache.stateCount()).as("textSize %s state count", textSize).isEqualTo(expectedStateCount);
+            assertThat(cache.cacheEntries()).as("textSize %s cache entries", textSize).isEqualTo(expectedStateCount);
+            assertThat(cache.populatedStateData()).as("textSize %s state data", textSize).isEqualTo(expectedStateCount);
+            assertThat(cache.populatedStateReferences()).as("textSize %s state references", textSize).isEqualTo(expectedStateCount);
+            assertThat(cache.pairedRows()).as("textSize %s paired rows", textSize).isZero();
+
+            // A reset of the filled cache empties it and counts once.
+            resetCount = dfa.resetCount();
+            dfa.resetCacheExternal();
+            assertThat(dfa.cacheVersion()).isPositive();
+            Dfa.CacheSnapshot reset = dfa.cacheSnapshot();
+            assertThat(reset.stateCount()).isZero();
+            assertThat(reset.cacheEntries()).isZero();
+            assertThat(reset.populatedStateData()).isZero();
+            assertThat(reset.populatedStateReferences()).isZero();
+            assertThat(reset.populatedStartStates()).isZero();
+            assertThat(reset.resetCount()).isEqualTo(resetCount + 1);
+        }
+    }
+
+    @Test
+    public void testNextInsertDoublesStateHashTable()
+    {
+        // Over 1,538 bytes the pattern fills the state hash table's 2,048 entries to the
+        // three-quarter line, so the next byte's state doubles the table. At 4 MiB the budget
+        // holds the doubling without a reset, and the charge grows by exactly the retained bytes
+        // the new table and state add. A second DFA built the same way grows the same way.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            byte[] input = stateGrowthText(1_539);
+            Re2 pattern = Re2.compile(Slices.utf8Slice(STATE_GROWTH), Re2.Options.latin1().setMaxMemory(4L << 20));
+            assertThat(pattern.matcher(Slices.wrappedBuffer(input, 0, 1_538)).find()).isFalse();
+            Dfa.DfaInstance dfa = pattern.forwardProgramForDiagnostics().getCachedDfa(FIRST_MATCH);
+            Dfa.CacheSnapshot beforeCache = dfa.cacheSnapshot();
+            Dfa.StateMemorySnapshot beforeMemory = dfa.stateMemorySnapshot();
+            Dfa.FailureAtomicitySnapshot beforeAtomicity = dfa.failureAtomicitySnapshot();
+            assertThat(beforeCache.cacheEntries()).isEqualTo(1_536);
+            assertThat(beforeMemory.cacheTableCapacity()).isEqualTo(2_048);
+
+            assertThat(pattern.matcher(Slices.wrappedBuffer(input)).find()).isFalse();
+            Dfa.CacheSnapshot afterCache = dfa.cacheSnapshot();
+            Dfa.StateMemorySnapshot afterMemory = dfa.stateMemorySnapshot();
+            assertThat(afterCache.stateCount()).isEqualTo(beforeCache.stateCount() + 1);
+            assertThat(afterCache.cacheEntries()).isEqualTo(1_537);
+            assertThat(afterMemory.cacheTableCapacity()).isEqualTo(4_096);
+            assertThat(afterCache.resetCount()).isEqualTo(beforeCache.resetCount());
+            assertThat(dfa.failureAtomicitySnapshot().cacheStorage()).isNotSameAs(beforeAtomicity.cacheStorage());
+            assertThat(afterMemory.totalBytes() - beforeMemory.totalBytes())
+                    .isEqualTo(beforeCache.availableStateMemory() - afterCache.availableStateMemory());
+            assertThat(dfa.retainedStateMemory()).isEqualTo(afterMemory.totalBytes());
+            assertThat(afterCache.availableStateMemory() + dfa.retainedStateMemory() + afterCache.pairedTransitionMemory() + dfa.absolutePointerTransitionMemory())
+                    .isEqualTo(afterCache.stateBudget());
+        }
+    }
+
+    @Test
+    public void testSearchAfterResetMatchesWarmSearch()
+    {
+        // A search on a fresh cache, a warm one, and one just reset finds the same: random
+        // printable text never ends in the alphabet, and a run of a's that turns to b on its last
+        // byte reaches a state the warm cache lacks there. Both patterns end in $, so their
+        // first-match searches run on the longest-match DFA.
+        Prog program = compileProgram(HARD, 64 << 20);
+        Dfa.DfaInstance dfa = program.getCachedDfa(LONGEST_MATCH);
+        for (int textSize : new int[] {8, 262_144}) {
+            Slice text = Slices.wrappedBuffer(Re2BenchmarkRunner.randomText(textSize));
+            for (int search = 0; search < 3; search++) {
+                if (search == 2) {
+                    dfa.resetCacheExternal();
+                    assertThat(dfa.cacheSnapshot().stateCount()).as("textSize %s after reset", textSize).isZero();
+                }
+                assertThat(Dfa.search(program, text, false, Prog.MatchKind.FIRST_MATCH, true)).as("textSize %s search %s", textSize, search).isEqualTo(Dfa.SEARCH_NO_MATCH);
+                assertThat(dfa.cacheSnapshot().stateCount()).as("textSize %s search %s", textSize, search).isPositive();
+            }
+        }
+
+        Prog lateTransition = compileProgram("^a*bc$", 64 << 20);
+        for (int textSize : new int[] {8, 4_096, 262_144}) {
+            byte[] warm = new byte[textSize];
+            Arrays.fill(warm, (byte) 'a');
+            byte[] late = warm.clone();
+            late[late.length - 1] = 'b';
+            lateTransition.getCachedDfa(LONGEST_MATCH).resetCacheExternal();
+            Dfa.search(lateTransition, Slices.wrappedBuffer(warm), true, Prog.MatchKind.FIRST_MATCH, true);
+            assertThat(Dfa.search(lateTransition, Slices.wrappedBuffer(late), true, Prog.MatchKind.FIRST_MATCH, true)).as("textSize %s", textSize).isEqualTo(Dfa.SEARCH_NO_MATCH);
+        }
+    }
+
     // What the DFA charges, with its tables cut to one row per state, row zero included.
     private static long workingSetCharge(Dfa.DfaInstance dfa)
     {
@@ -470,6 +589,18 @@ public class TestDfaRetainedState
             input[index] = alphabet[random.nextInt(alphabet.length)];
         }
         return Slices.wrappedBuffer(input);
+    }
+
+    // Like unmatchedStateExplosionText, but with an x, which can end a match, every 997 bytes.
+    private static byte[] stateGrowthText(int length)
+    {
+        Random random = new Random(42);
+        byte[] alphabet = "abcdefghijklmnopqrst \n,.;0123456789".getBytes(US_ASCII);
+        byte[] input = new byte[length];
+        for (int index = 0; index < input.length; index++) {
+            input[index] = index % 997 == 996 ? (byte) 'x' : alphabet[random.nextInt(alphabet.length)];
+        }
+        return input;
     }
 
     private static Object[] grownRowReachableFrom(Dfa.CacheTables tables, int nextSize)

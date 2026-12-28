@@ -133,6 +133,49 @@ public class TestDfaConcurrency
         }
     }
 
+    @Test
+    public void testColdCacheWaveSearchesMiss()
+            throws Exception
+    {
+        // Workers released together on a just-reset cache each build the states they need, and
+        // every one of them finds that random printable text never ends in the alphabet. The
+        // pattern ends in $, so its first-match searches run on the longest-match DFA.
+        ParseResult parsed = RegexpParser.parse(Slices.utf8Slice("[ -~]*ABCDEFGHIJKLMNOPQRSTUVWXYZ$"), Regexp.LIKE_PERL);
+        Prog program = Compiler.compile(parsed.regexp(), false, 0);
+        Dfa.DfaInstance dfa = program.getCachedDfa(Dfa.DfaInstance.Kind.LONGEST_MATCH);
+        try (ExecutorService executor = Executors.newFixedThreadPool(16)) {
+            for (int textSize : new int[] {8, 262_144}) {
+                Slice text = Slices.wrappedBuffer(Re2BenchmarkRunner.randomText(textSize));
+                for (int workerCount : new int[] {1, 2, 4, 8, 16}) {
+                    dfa.resetCacheExternal();
+                    assertThat(dfa.cacheSnapshot().stateCount()).as("textSize %s workers %s before the wave", textSize, workerCount).isZero();
+                    // Every worker is waiting before any starts, so none fills the cache alone.
+                    CountDownLatch ready = new CountDownLatch(workerCount);
+                    CountDownLatch start = new CountDownLatch(1);
+                    List<Future<Long>> results = new ArrayList<>();
+                    for (int worker = 0; worker < workerCount; worker++) {
+                        results.add(executor.submit(() -> {
+                            ready.countDown();
+                            start.await();
+                            return Dfa.search(program, text, false, Prog.MatchKind.FIRST_MATCH, true);
+                        }));
+                    }
+                    try {
+                        assertThat(ready.await(30, TimeUnit.SECONDS)).as("textSize %s workers %s ready", textSize, workerCount).isTrue();
+                    }
+                    finally {
+                        // A worker that never got ready fails the test; the rest must not hang it.
+                        start.countDown();
+                    }
+                    for (Future<Long> result : results) {
+                        assertThat(result.get(30, TimeUnit.SECONDS)).as("textSize %s workers %s", textSize, workerCount).isEqualTo(Dfa.SEARCH_NO_MATCH);
+                    }
+                    assertThat(dfa.cacheSnapshot().stateCount()).as("textSize %s workers %s after the wave", textSize, workerCount).isPositive();
+                }
+            }
+        }
+    }
+
     /// An inner literal search runs its reverse prefix search and its forward confirmation on the
     /// tables it began with in both DFAs, while writers reset either cache by publishing fresh ones.
     @Test

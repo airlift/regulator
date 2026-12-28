@@ -18,9 +18,13 @@ import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.airlift.regulator.CompiledPattern.Anchor.UNANCHORED;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -318,6 +322,185 @@ public class TestRe2MatchInto
         assertThat(failure.get()).isNull();
         assertThat(result.get()).containsExactly(0, 2);
         assertThat(count.get()).isEqualTo(2);
+    }
+
+    @Test
+    public void testLongInputCapturesDfaSpanWithNfa()
+    {
+        Re2 pattern = Re2.compile(utf8("[0-9]+.(.*)"));
+        Slice input = utf8("650-253-" + "0".repeat(100_000));
+
+        // The input is past both BitState limits at the default budget, so the find runs the
+        // forward and reverse DFA, and the NFA then captures the span they found.
+        Prog program = pattern.forwardProgramForDiagnostics();
+        assertThat(program.unanchoredBitStateTextMaxSize()).isLessThan(input.length());
+        assertThat(program.anchoredBitStateTextMaxSize()).isLessThan(input.length());
+        RegexpMatcher matcher = pattern.matcher(input);
+        assertThat(matcher.find()).isTrue();
+        assertThat(pattern.isReverseProgramComputed()).isTrue();
+        assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+        assertThat(matcher.nfaWorkspaceInitializedForDiagnostics()).isTrue();
+        assertThat(matcher.start()).isZero();
+        assertThat(matcher.end()).isEqualTo(100_008);
+        assertThat(matcher.start(1)).isEqualTo(4);
+        assertThat(matcher.end(1)).isEqualTo(100_008);
+    }
+
+    @Test
+    public void testOnePassCapturesDoNotUseDirectBitState()
+    {
+        // A class rather than a literal hyphen keeps the inner literal search from taking the pattern.
+        Re2 pattern = Re2.compile(utf8("([a-z]+)[-+]([0-9]+)"));
+        Slice input = utf8(".".repeat(8 * 1024) + "abc-123");
+
+        assertThat(pattern.forwardProgramForDiagnostics().isOnePass()).isTrue();
+        assertThat(pattern.canUseDirectBitStateCapture(pattern.forwardProgramForDiagnostics(), input.length(), 3)).isFalse();
+
+        RegexpMatcher matcher = pattern.matcher(input);
+        assertThat(matcher.find()).isTrue();
+        assertThat(pattern.isReverseProgramComputed()).isTrue();
+        assertThat(matcher.group(1).toStringUtf8()).isEqualTo("abc");
+        assertThat(matcher.group(2).toStringUtf8()).isEqualTo("123");
+    }
+
+    @Test
+    public void testDirectBitStateCaptureAdjustsOffsetsAndPreservesUnmatchedGroups()
+    {
+        Re2 pattern = Re2.compile(utf8("((ab|a)+)(b)?"));
+        Slice input = utf8("x".repeat(4 * 1024) + "a");
+        int[] groups = new int[8];
+
+        assertThat(pattern.canUseDirectBitStateCapture(pattern.forwardProgramForDiagnostics(), input.length() - 1, 4)).isTrue();
+
+        assertThat(pattern.matchInto(input, 1, input.length(), UNANCHORED, groups, new BitState.Workspace(), new Nfa.Workspace())).isTrue();
+        assertThat(pattern.isReverseProgramComputed()).isFalse();
+        assertThat(groups).containsExactly(
+                4 * 1024,
+                (4 * 1024) + 1,
+                4 * 1024,
+                (4 * 1024) + 1,
+                4 * 1024,
+                (4 * 1024) + 1,
+                -1,
+                -1);
+    }
+
+    @Test
+    public void testDirectBitStateCaptureNoMatchDoesNotBuildReverseProgram()
+    {
+        Re2 pattern = Re2.compile(utf8("(a|ab)b"));
+        int[] groups = new int[4];
+
+        Slice input = utf8("x".repeat(4 * 1024));
+        assertThat(pattern.canUseDirectBitStateCapture(pattern.forwardProgramForDiagnostics(), input.length(), 2)).isTrue();
+        assertThat(pattern.matchInto(input, 0, input.length(), UNANCHORED, groups, new BitState.Workspace(), new Nfa.Workspace())).isFalse();
+        assertThat(pattern.isReverseProgramComputed()).isFalse();
+        assertThat(groups).containsExactly(-1, -1, -1, -1);
+    }
+
+    @Test
+    public void testDirectBitStateCaptureAgreesWithNfa()
+    {
+        Map<String, String> suffixes = Map.of(
+                "([ab]+)(b*)", "aabb",
+                "((ab|a)+)(b)?", "aabab",
+                "(a*)(a)", "aaa",
+                "(a|ab)b", "abb",
+                "(a+)(a*)", "aaa",
+                "([0-9]+).(.*)", "650-253-0000");
+
+        for (Map.Entry<String, String> testCase : suffixes.entrySet()) {
+            Re2 pattern = Re2.compile(utf8(testCase.getKey()));
+            Slice input = utf8("x".repeat(4 * 1024) + testCase.getValue());
+            Prog program = pattern.forwardProgramForDiagnostics();
+            int groupCount = pattern.capturingGroupCount() + 1;
+            assertThat(pattern.canUseDirectBitStateCapture(program, input.length(), groupCount)).isTrue();
+
+            int[] expected = new int[2 * groupCount];
+            Arrays.fill(expected, -1);
+            boolean expectedMatch = Nfa.search(program, input, 0, input.length(), false, Prog.MatchKind.FIRST_MATCH, expected);
+
+            RegexpMatcher matcher = pattern.matcher(input);
+            assertThat(matcher.find()).isEqualTo(expectedMatch);
+            if (expectedMatch) {
+                int[] actual = new int[expected.length];
+                for (int group = 0; group < groupCount; group++) {
+                    actual[2 * group] = matcher.start(group);
+                    actual[(2 * group) + 1] = matcher.end(group);
+                }
+                assertThat(actual).containsExactly(expected);
+            }
+            assertThat(pattern.isReverseProgramComputed()).isFalse();
+
+            matcher.reset(input);
+            assertThat(matcher.find()).isEqualTo(expectedMatch);
+        }
+    }
+
+    @Test
+    public void testPhoneFullMatchCapturesOnEveryEngine()
+    {
+        // Each engine that admits a program captures the same groups of a full match, and none
+        // fully matches the number with a newline after it. The dot of the last pattern can
+        // take either hyphen, which keeps it off OnePass.
+        Slice phone = utf8("650-253-0001");
+        Slice phoneLine = utf8("650-253-0001\n");
+        int[] threeGroups = {0, 12, 0, 3, 4, 7, 8, 12};
+        int[] oneGroup = {0, 12, 4, 12};
+        for (String pattern : List.of("([0-9]+)-([0-9]+)-([0-9]+)", "(\\d+)-(\\d+)-(\\d+)", "[0-9]+-(.*)", "[0-9]+.(.*)")) {
+            Prog program = Re2BenchmarkRunner.compileProg(pattern);
+            Re2 re2 = Re2BenchmarkRunner.compileRe2(pattern);
+            int[] expected = pattern.startsWith("[") ? oneGroup : threeGroups;
+            boolean onePass = !pattern.equals("[0-9]+.(.*)");
+            assertThat(program.isOnePass()).as(pattern).isEqualTo(onePass);
+            assertThat(program.canBitState()).as(pattern).isTrue();
+
+            List<CaptureEngine> engines = new ArrayList<>(List.of(
+                    (text, groups) -> Nfa.search(program, text, true, Prog.MatchKind.FULL_MATCH, groups),
+                    (text, groups) -> BitState.search(program, text, true, Prog.MatchKind.FULL_MATCH, groups),
+                    (text, groups) -> Backtrack.search(program, text, true, Prog.MatchKind.FULL_MATCH, groups),
+                    (text, groups) -> re2.matchInto(text, CompiledPattern.Anchor.ANCHOR_BOTH, groups)));
+            if (onePass) {
+                engines.add((text, groups) -> OnePass.search(program, text, true, Prog.MatchKind.FULL_MATCH, groups));
+            }
+            for (int engine = 0; engine < engines.size(); engine++) {
+                int[] groups = new int[expected.length];
+                Arrays.fill(groups, Integer.MIN_VALUE);
+                assertThat(engines.get(engine).search(phone, groups)).as("%s engine %s", pattern, engine).isTrue();
+                assertThat(groups).as("%s engine %s", pattern, engine).containsExactly(expected);
+                assertThat(engines.get(engine).search(phoneLine, new int[expected.length])).as("%s engine %s on a line", pattern, engine).isFalse();
+            }
+        }
+    }
+
+    @Test
+    public void testUnanchoredCapturesOfRequestLines()
+    {
+        String requestLine = "GET /asdfhjasdhfasdlfhasdflkjasdfkljasdhflaskdjhfalksdjfhasdlkfhasdlkjfhasdljkfhadsjklf HTTP/1.1";
+        Slice request = utf8(requestLine);
+        int[] groups = new int[4];
+        assertThat(Re2BenchmarkRunner.compileRe2("(?-s)^(?:GET|POST) +([^ ]+) HTTP").matchInto(request, UNANCHORED, groups)).isTrue();
+        assertThat(request.slice(groups[2], groups[3] - groups[2]).toStringUtf8()).isEqualTo(requestLine.substring(4, requestLine.indexOf(" HTTP")));
+
+        // A line-bound dot and a printable ASCII class each capture the whole line.
+        for (String pattern : List.of("(?-s)^(.+)", "(?-s)^([ -~]+)")) {
+            Arrays.fill(groups, -1);
+            assertThat(Re2BenchmarkRunner.compileRe2(pattern).matchInto(request, UNANCHORED, groups)).as(pattern).isTrue();
+            assertThat(groups).as(pattern).containsExactly(0, request.length(), 0, request.length());
+        }
+
+        // A phone number after eight random bytes, in either of two forms, captures both parts.
+        byte[] text = Arrays.copyOf(Re2BenchmarkRunner.randomText(8), 8 + "(650) 253-0001".length());
+        System.arraycopy("(650) 253-0001".getBytes(StandardCharsets.UTF_8), 0, text, 8, "(650) 253-0001".length());
+        int[] phoneGroups = new int[6];
+        assertThat(Re2BenchmarkRunner.compileRe2("(\\d{3}-|\\(\\d{3}\\)\\s+)(\\d{3}-\\d{4})").matchInto(Slices.wrappedBuffer(text), UNANCHORED, phoneGroups)).isTrue();
+        assertThat(phoneGroups).containsExactly(8, 22, 8, 14, 14, 22);
+    }
+
+    @FunctionalInterface
+    private interface CaptureEngine
+    {
+        boolean search(Slice text, int[] groups);
     }
 
     private static void assertFixedWidthMatch(String pattern, String text, int start, int end)
