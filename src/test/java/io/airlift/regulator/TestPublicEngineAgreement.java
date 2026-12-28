@@ -59,7 +59,11 @@ public class TestPublicEngineAgreement
                 "^a$",
                 "a\\z",
                 "\\b",
-                "[^\\n]");
+                "[^\\n]",
+                // Simplification removes the group in an alternative that cannot match.
+                "(?s)^(.*)$|(a)[^\\s\\S]",
+                "(?s)^(.*)(?:(a)[^\\s\\S])?$",
+                "(?s)^(?:(a)[^\\s\\S])?(.*)$");
         List<Slice> texts = List.of(
                 bytes(""),
                 bytes("00"),

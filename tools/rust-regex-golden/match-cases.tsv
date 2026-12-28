@@ -11,6 +11,9 @@ basic_nested_groups	2828612928622863293f29292b	-	61626162	-	-
 basic_zero_repetition_keeps_slot	2861297b307d286129	-	6161	-	-
 basic_zero_repetition_named	283f503c783e61297b307d62	-	62	-	-
 basic_never_matching_named	283f3c783e61295b612626625d7c62	-	62	-	-
+basic_zero_repetition_whole_input	283f73295e2861297b307d282e2a2924	-	616263	-	-
+basic_zero_repetition_whole_input_bytes	283f732d75295e2861297b307d282e2a2924	bytes	616263	-	-
+basic_never_matching_whole_input	283f73295e282e2a29247c2861295b5e5c735c535d	-	616263	-	-
 basic_dot_excludes_newline	2e	-	610a62	-	-
 basic_dot_matches_newline_flag	283f73292e	-	0a	-	-
 basic_dot_matches_newline_option	2e	s	0a	-	-

@@ -266,8 +266,11 @@ public sealed class TrinoRegexp
         if (orderedLiteralMatcher != null && compiledPattern.tryReserveForwardDfaMemory(orderedLiteralMatcher.estimatedRetainedSize())) {
             return new OrderedLiteralTrinoRegexp(compiledPattern, inputs, orderedLiteralMatcher);
         }
+        // The dot-star literal class reports only group zero. Its analysis declines a group in the
+        // simplified pattern, and this check keeps a group that simplification removed, as from
+        // `(a){0}`, on the general class, which reports it unmatched.
         DotStarLiteralSpanMatcher dotStarLiteralSpanMatcher = compiledPattern.createDotStarLiteralSpanMatcher();
-        if (dotStarLiteralSpanMatcher != null) {
+        if (dotStarLiteralSpanMatcher != null && parsed.capturingGroupCount() == 0) {
             return new DotStarLiteralTrinoRegexp(compiledPattern, inputs, dotStarLiteralSpanMatcher);
         }
         if (compiledPattern.hasExactLiteralSpan()) {
