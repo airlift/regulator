@@ -1327,8 +1327,9 @@ final class TrinoRegexpParser
         }
 
         // Skips text Joni ignores between tokens outside a class or quote: comment groups such as
-        // (?#...), and in extended mode whitespace and # comments. Like whitespace, a comment
-        // group neither ends a literal run nor takes a quantifier, so a(?#x)* is a*.
+        // (?#...), and in extended mode whitespace and # comments, which as in Joni end only at LF.
+        // Like whitespace, a comment group neither ends a literal run nor takes a quantifier, so
+        // a(?#x)* is a*.
         private void skipIgnored()
         {
             if (inQuote) {
@@ -1353,7 +1354,7 @@ final class TrinoRegexpParser
                 do {
                     consumeByte();
                 }
-                while (!atEnd() && peekByte() != '\n' && peekByte() != '\r');
+                while (!atEnd() && peekByte() != '\n');
             }
         }
 
