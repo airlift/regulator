@@ -298,7 +298,7 @@ public class TestTrinoRegexpDifferential
             String pattern = "(?i)" + literal;
             TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(pattern));
             assertThat(regexp.re2().forwardProgramForDiagnostics().prefixAccelMaximumLead()).as(pattern).isPositive();
-            List<Slice> sources = TestPrefixProbeAcceleration.foldedRunTexts(spellings.get(literal), nearMisses.get(literal)).stream()
+            List<Slice> sources = TestPrefixAcceleration.foldedRunTexts(spellings.get(literal), nearMisses.get(literal)).stream()
                     .map(Slices::utf8Slice)
                     .toList();
             Regex oracle = joniPattern(pattern);

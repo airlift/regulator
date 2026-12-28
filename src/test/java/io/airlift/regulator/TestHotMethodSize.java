@@ -63,40 +63,132 @@ public class TestHotMethodSize
     // The byte-array overload of the start state lookup every DFA search runs.
     private static final String ANALYZE_START = MethodType.methodType(StateData.class, CacheTables.class, byte[].class, int.class, int.class, int.class, int.class, boolean.class, boolean.class).toMethodDescriptorString();
 
-    /// Keeps each full-Slice find, count, matches, and lookingAt route small enough for C2 to
-    /// inline into the one-line override of the pattern's shape class, and that override into
-    /// callers such as `Re2.count` and `TrinoRegexp.count`.
+    private static final List<Cap> INLINE_CAPS = Stream.of(
+                    // Keeps each full-Slice find, count, matches, and lookingAt route small enough
+                    // for C2 to inline into the one-line override of the pattern's shape class, and
+                    // that override into callers such as `Re2.count` and `TrinoRegexp.count`.
+                    caps(CompiledPattern.class, FREQ_INLINE_SIZE, "findOnEngine", "findOnExactLiteral", "findOnLiteralKernel", "findOnLiteralAlternation", "findOnFixedWidth", "findOnClassRun", "findOnByteTable", "findOnScanPlan"),
+                    caps(CompiledPattern.class, FREQ_INLINE_SIZE, "matchesOnExactLiteral", "lookingAtOnExactLiteral", "matchesOnLiteralKernel", "lookingAtOnLiteralKernel", "matchesOnScanPlan", "lookingAtOnScanPlan", "matchOnScanPlan"),
+                    caps(CompiledPattern.class, FREQ_INLINE_SIZE, "countOnEngine", "countOnExactLiteral", "countOnLiteralKernel", "countOnLiteralAlternation", "countOnFixedWidth", "countOnClassRun", "countOnByteTable", "countOnScanPlan"),
+                    // Keeps the matcher's span search dispatch small enough for C2 to inline into
+                    // `RegexpMatcher.find`, which runs it on every find of a pattern with a
+                    // group-zero span search, such as a literal alternation iterated over a row.
+                    caps(RegexpMatcher.class, FREQ_INLINE_SIZE, "findSpanSearch"),
+                    // Keeps the word-run plan's searches and boundary check small enough for C2 to
+                    // inline into the pre-engine plan dispatch, which runs once per match when a
+                    // matcher iterates over dense `\b\w+\b` matches.
+                    caps(WordRunMatcher.class, FREQ_INLINE_SIZE, "search", "searchLongRuns", "boundaryAt"),
+                    // Keeps the gated and ungated inner literal loops within C2's hot-method inline
+                    // size.
+                    caps(InnerLiteralSearch.class, FREQ_INLINE_SIZE, "searchGatedFrom", "searchUngated"),
+                    // Keeps the large literal set's trie walks, window searches, and sparse
+                    // transition small enough for C2 to inline into the search that picks them and,
+                    // for the transition, into each walk's loop.
+                    caps(LiteralSetSpanMatcher.class, FREQ_INLINE_SIZE, "walkTrie", "walkTrieSkippingRootBytes", "walkPrefix", "skipAhead", "skipAheadScanningRootBytes", "sparseTransition"),
+                    // Keeps the fixed-width matcher's searches small enough for C2 to inline into
+                    // its count and span entries, which the compiled pattern's fixed-width routes
+                    // inline in turn: a short row searches once, and a find over long text once for
+                    // each match.
+                    caps(FixedWidthByteSpanMatcher.class, FREQ_INLINE_SIZE, "searchBytes", "searchCandidateByte", "countCandidateBytes", "searchCharacters", "searchLongBytes", "searchLongCharacters"),
+                    // Keeps the class counter's span search small enough for C2 to inline into
+                    // class-run callers, such as Trino's class-run extract and position.
+                    caps(BoundedCharacterClassCounter.class, FREQ_INLINE_SIZE, "findSpan"),
+                    // Keeps the prefix scan and the folded routes it takes small enough for C2 to
+                    // inline into the DFA, NFA, and BitState searches that call it.
+                    caps(Prog.class, FREQ_INLINE_SIZE, "prefixAccel", "prefixAccelFoldCase", "prefixAccelFoldCaseBehindLead"),
+                    // Keeps the folded prefix scan for dense probe pairs, which verifies candidates
+                    // inside its vector loop, small enough for C2 to inline into the folded prefix
+                    // scan in `Prog`, as the folded scan of that shape was measured, in both
+                    // candidate-mask forms.
+                    caps(VectorPrefixScanner.class, FREQ_INLINE_SIZE, "findFoldCaseDense", "findFoldCaseDenseSve"),
+                    // Keeps the selectors that pick each folded pair kernel's candidate-mask form
+                    // within MaxInlineSize, which C2 inlines at a call site that is not hot, so a
+                    // selector adds no call between a folded pair scan and its kernel.
+                    caps(VectorPrefixScanner.class, MAX_INLINE_SIZE, "findFoldCasePair", "findFoldCaseDensePair"),
+                    // Keeps the find loop's check of whether a search tries the inner or window
+                    // literal first, and the dispatch helpers it calls,
+                    // BooleanPlans.hasLiteralSearch included, within MaxInlineSize, so that C2
+                    // inlines them into `RegexpMatcher.findGeneral` without needing a hot call
+                    // site, and keeps the whole-text count's check the same way. The search methods
+                    // the helpers call, such as WindowLiteralSearch.fallsBackNearStart, are not
+                    // held to it. Caps the DFA count dispatch at 84 bytes, within which an
+                    // out-of-line call to the literal counts keeps it.
+                    caps(CompiledPattern.class, MAX_INLINE_SIZE, "searchesInnerLiteral", "searchesInnerLiteralWindow", "literalSearchFallsBackNearStart", "windowLiteralSearchFallsBackNearStart", "searchesInnerLiteralCount"),
+                    caps(nestedClass(CompiledPattern.class, "BooleanPlans"), MAX_INLINE_SIZE, "hasLiteralSearch"),
+                    caps(CompiledPattern.class, 84, "countDfaMatches"),
+                    // Caps the forward DFA's start scan dispatch, which picks the scan at every
+                    // return to the start state, at the size it was measured at with the start
+                    // class filter, and the literal filter's dispatch at the size it was measured
+                    // at with its scalar start check and its choice of the one-load nibble scan.
+                    // Raise a limit only after measuring a new scan.
+                    caps(Dfa.class, 214, "findByteSetCandidate"),
+                    caps(VectorByteSetScanner.class, 152, "findLiteralSet"),
+                    // Keeps each literal search small enough for C2 to inline: `findSingleByte`
+                    // into matchers such as InnerLiteralSearch, OrderedLiteralMatcher, and
+                    // LiteralGapMatcher, `skipToContainsCandidate` into `findContains`, and the
+                    // finish of each one-byte scan into the scan. Candidate verification is outside
+                    // this size check.
+                    caps(LiteralSearchKernel.class, FREQ_INLINE_SIZE, "findSingleByte", "findSingleByteTail", "skipToContainsCandidate"),
+                    // Keeps the folded literal alternation's stop compare, byte compare, and
+                    // root-table loop within C2's inline size, so each inlines into the route loop
+                    // that calls it. The route loops of both literal alternation matchers count
+                    // each search's filter stops in their own state, which keeps them just within
+                    // C2's inline size; their callers inline them.
+                    caps(FoldedMatcher.class, FREQ_INLINE_SIZE, "findSpanAtStop", "findSpanInRootTable", "matchesFolded", "count", "findSpan"),
+                    caps(ExactMatcher.class, FREQ_INLINE_SIZE, "count", "findSpan"),
+                    // Caps the exact literal alternation's root-table loop, which inlines the trie
+                    // walk, at the size it was measured at. A branch to the folded literal compares
+                    // at the method's entry, before its loop, grew it to 203 bytes. "Start Literal
+                    // Filter" in REGULATOR_DECISIONS.md describes the cost on short exact finds on
+                    // r8i. Raise the limit only after measuring a new loop.
+                    caps(ExactMatcher.class, 184, "findSpanInRootTable"))
+            .flatMap(List::stream)
+            .toList();
+
+    private static final List<Cap> OUT_OF_LINE_CAPS = Stream.of(
+                    // Keeps the literal and folded prefix scans larger than FreqInlineSize, so
+                    // every caller calls their compiled methods rather than inlined copies, as
+                    // "Literal Prefix Vector Scan" in REGULATOR_DECISIONS.md records, and caps each
+                    // at the size it was measured at: growing it further changes code that was
+                    // measured only at this size. Keep every vector and mask inside the method or
+                    // in helpers C2 inlines at each call site: one returned from a helper that C2
+                    // left out of line was boxed on every search. The reverse scan that bounds a
+                    // long search's end stays out of line for the same reason, capped at the size
+                    // it was measured at. `find` picks only one of these, the masked form on x86
+                    // with 64-byte vectors, so each form runs out of line, capped at its own
+                    // measured size.
+                    caps(VectorPrefixScanner.class, 466, "findPair"),
+                    caps(VectorPrefixScanner.class, 382, "findPairMasked"),
+                    // The folded prefix scan has the same counted-loop shape and runs out of line
+                    // the same way, as does its XOR form, which findFoldCasePair takes under SVE.
+                    caps(VectorPrefixScanner.class, 405, "findFoldCase"),
+                    caps(VectorPrefixScanner.class, 419, "findFoldCaseSve"),
+                    // Keeps the many-match search's byte scan larger than FreqInlineSize, so C2
+                    // compiles it on its own and allocates its registers from its own few live
+                    // values rather than from the whole search's graph, as "Many-Match Byte Scan
+                    // Runs Out Of Line" in REGULATOR_DECISIONS.md records, and caps it at the size
+                    // it was measured at. Four bytes a step, buffering the states it matches, carry
+                    // it past the inline size.
+                    caps(Dfa.class, 367, "scanManyBytes"))
+            .flatMap(List::stream)
+            .toList();
+
+    /// Caps each method's bytecode size, so C2 inlines it into the hot callers named with its row,
+    /// or compiles it on its own at the size it was measured at.
     @Test
-    public void testRoutesFitInlineSize()
+    public void testMethodsStayWithinTheirCaps()
     {
-        for (String route : List.of(
-                "findOnEngine",
-                "findOnExactLiteral",
-                "findOnLiteralKernel",
-                "findOnLiteralAlternation",
-                "findOnFixedWidth",
-                "findOnClassRun",
-                "findOnByteTable",
-                "findOnScanPlan",
-                "matchesOnExactLiteral",
-                "lookingAtOnExactLiteral",
-                "matchesOnLiteralKernel",
-                "lookingAtOnLiteralKernel",
-                "matchesOnScanPlan",
-                "lookingAtOnScanPlan",
-                "matchOnScanPlan",
-                "countOnEngine",
-                "countOnExactLiteral",
-                "countOnLiteralKernel",
-                "countOnLiteralAlternation",
-                "countOnFixedWidth",
-                "countOnClassRun",
-                "countOnByteTable",
-                "countOnScanPlan")) {
-            assertThat(codeLength(CompiledPattern.class, route))
-                    .as("CompiledPattern.%s bytecode bytes", route)
+        for (Cap cap : INLINE_CAPS) {
+            assertThat(codeLength(cap.type(), cap.method()))
+                    .as("%s.%s bytecode bytes", cap.type().getSimpleName(), cap.method())
                     .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
+                    .isLessThanOrEqualTo(cap.limit());
+        }
+        for (Cap cap : OUT_OF_LINE_CAPS) {
+            assertThat(codeLength(cap.type(), cap.method()))
+                    .as("%s.%s bytecode bytes", cap.type().getSimpleName(), cap.method())
+                    .isGreaterThan(FREQ_INLINE_SIZE)
+                    .isLessThanOrEqualTo(cap.limit());
         }
     }
 
@@ -109,72 +201,6 @@ public class TestHotMethodSize
                 .as("RegexpMatcher constructor bytecode bytes")
                 .isNotEmpty()
                 .allSatisfy(length -> assertThat(length).isPositive().isLessThanOrEqualTo(FREQ_INLINE_SIZE));
-    }
-
-    /// Keeps the matcher's span search dispatch small enough for C2 to inline into
-    /// `RegexpMatcher.find`, which runs it on every find of a pattern with a group-zero span
-    /// search, such as a literal alternation iterated over a row.
-    @Test
-    public void testMatcherSpanSearchFitsInlineSize()
-    {
-        assertThat(codeLength(RegexpMatcher.class, "findSpanSearch"))
-                .as("RegexpMatcher.findSpanSearch bytecode bytes")
-                .isPositive()
-                .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-    }
-
-    /// Keeps the word-run plan's searches and boundary check small enough for C2 to inline into the
-    /// pre-engine plan dispatch, which runs once per match when a matcher iterates over dense
-    /// `\b\w+\b` matches.
-    @Test
-    public void testWordRunSearchFitsInlineSize()
-    {
-        for (String method : List.of("search", "searchLongRuns", "boundaryAt")) {
-            assertThat(codeLength(WordRunMatcher.class, method))
-                    .as("WordRunMatcher.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-    }
-
-    /// Keeps the gated and ungated inner literal loops within C2's hot-method inline size.
-    @Test
-    public void testInnerLiteralSearchesFitInlineSize()
-    {
-        for (String method : List.of("searchGatedFrom", "searchUngated")) {
-            assertThat(codeLength(InnerLiteralSearch.class, method))
-                    .as("InnerLiteralSearch.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-    }
-
-    /// Keeps the large literal set's trie walks, window searches, and sparse transition small
-    /// enough for C2 to inline into the search that picks them and, for the transition, into each
-    /// walk's loop.
-    @Test
-    public void testLiteralSetSearchFitsInlineSize()
-    {
-        for (String method : List.of("walkTrie", "walkTrieSkippingRootBytes", "walkPrefix", "skipAhead", "skipAheadScanningRootBytes", "sparseTransition")) {
-            assertThat(codeLength(LiteralSetSpanMatcher.class, method))
-                    .as("LiteralSetSpanMatcher.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-    }
-
-    /// Keeps the fixed-width matcher's searches small enough for C2 to inline into its count and
-    /// span entries, which the compiled pattern's fixed-width routes inline in turn: a short row
-    /// searches once, and a find over long text once for each match.
-    @Test
-    public void testFixedWidthSearchesFitInlineSize()
-    {
-        for (String method : List.of("searchBytes", "searchCandidateByte", "countCandidateBytes", "searchCharacters", "searchLongBytes", "searchLongCharacters")) {
-            assertThat(codeLength(FixedWidthByteSpanMatcher.class, method))
-                    .as("FixedWidthByteSpanMatcher.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
     }
 
     /// Keeps each public entry of a generated pattern class small enough for C2 to inline into a
@@ -229,20 +255,11 @@ public class TestHotMethodSize
         }
     }
 
-    /// Keeps each literal search small enough for C2 to inline:
-    /// `LiteralSearchKernel.findSingleByte` into matchers such as InnerLiteralSearch,
-    /// OrderedLiteralMatcher, and LiteralGapMatcher, `skipToContainsCandidate` into `findContains`,
-    /// the generated searches of a LIKE pattern into its `matchesMiddle`, and the finish of each
-    /// one-byte scan into the scan. Candidate verification is outside this size check.
+    /// Keeps the generated searches of a LIKE pattern small enough for C2 to inline into its
+    /// `matchesMiddle`. Candidate verification is outside this size check.
     @Test
     public void testLiteralSearchesFitInlineSize()
     {
-        for (String method : List.of("findSingleByte", "findSingleByteTail", "skipToContainsCandidate")) {
-            assertThat(codeLength(LiteralSearchKernel.class, method))
-                    .as("LiteralSearchKernel.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
         for (String pattern : List.of("%x%", "%needle%")) {
             TrinoLikePattern compiled = TrinoLikePattern.compile(utf8Slice(pattern));
             for (boolean aarch64 : new boolean[] {false, true}) {
@@ -276,17 +293,6 @@ public class TestHotMethodSize
                     .isPositive()
                     .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
         }
-    }
-
-    /// Keeps the class counter's span search small enough for C2 to inline into class-run callers,
-    /// such as Trino's class-run extract and position.
-    @Test
-    public void testClassRunSpanSearchFitsInlineSize()
-    {
-        assertThat(codeLength(BoundedCharacterClassCounter.class, "findSpan"))
-                .as("BoundedCharacterClassCounter.findSpan bytecode bytes")
-                .isPositive()
-                .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
     }
 
     /// Keeps the dot-star literal matcher's span searches and the walks behind them, for dots that
@@ -387,47 +393,6 @@ public class TestHotMethodSize
         }
     }
 
-    /// Keeps the prefix scan and the folded routes it takes small enough for C2 to inline into the
-    /// DFA, NFA, and BitState searches that call it.
-    @Test
-    public void testPrefixScanRoutesFitInlineSize()
-    {
-        for (String method : List.of("prefixAccel", "prefixAccelFoldCase", "prefixAccelFoldCaseBehindLead")) {
-            assertThat(codeLength(Prog.class, method))
-                    .as("Prog.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-    }
-
-    /// Keeps the folded prefix scan for dense probe pairs, which verifies candidates inside its
-    /// vector loop, small enough for C2 to inline into the folded prefix scan in `Prog`, as the
-    /// folded scan of that shape was measured, in both candidate-mask forms.
-    @Test
-    public void testDenseFoldedPrefixScanFitsInlineSize()
-    {
-        for (String method : List.of("findFoldCaseDense", "findFoldCaseDenseSve")) {
-            assertThat(codeLength(VectorPrefixScanner.class, method))
-                    .as("VectorPrefixScanner.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-    }
-
-    /// Keeps the selectors that pick each folded pair kernel's candidate-mask form within
-    /// MaxInlineSize, which C2 inlines at a call site that is not hot, so a selector adds no call
-    /// between a folded pair scan and its kernel.
-    @Test
-    public void testFoldedPairSelectorsFitMaxInlineSize()
-    {
-        for (String method : List.of("findFoldCasePair", "findFoldCaseDensePair")) {
-            assertThat(codeLength(VectorPrefixScanner.class, method))
-                    .as("VectorPrefixScanner.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(MAX_INLINE_SIZE);
-        }
-    }
-
     /// Keeps every folded pair scan on the selectors, so each takes the candidate-mask form the
     /// platform selects: the folded prefix scan and the folded run behind a start literal. The SVE
     /// forms' own tests call the kernels directly, so off SVE hosts a direct kernel call would go
@@ -488,88 +453,6 @@ public class TestHotMethodSize
         assertThat(codeLength(LiteralSearchKernel.class, "comparisonBudgetSpent"))
                 .as("LiteralSearchKernel.comparisonBudgetSpent bytecode bytes")
                 .isLessThanOrEqualTo(11);
-    }
-
-    /// Keeps the literal and folded prefix scans larger than FreqInlineSize, so every caller calls
-    /// their compiled methods rather than inlined copies, as "Literal Prefix Vector Scan" in
-    /// REGULATOR_DECISIONS.md records, and caps each at the size it was measured at: growing it
-    /// further changes code that was measured only at this size. Keep every vector and mask inside
-    /// the method or in helpers C2 inlines at each call site: one returned from a helper that C2
-    /// left out of line was boxed on every search. The reverse scan that bounds a long search's
-    /// end stays out of line for the same reason, capped at the size it was measured at.
-    @Test
-    public void testPrefixScanStaysOutOfLineAtMeasuredSize()
-    {
-        // find only picks one of these, the masked form on x86 with 64-byte vectors, so each form
-        // runs out of line, capped at its own measured size.
-        assertThat(codeLength(VectorPrefixScanner.class, "findPair"))
-                .as("VectorPrefixScanner.findPair bytecode bytes")
-                .isGreaterThan(FREQ_INLINE_SIZE)
-                .isLessThanOrEqualTo(466);
-        assertThat(codeLength(VectorPrefixScanner.class, "findPairMasked"))
-                .as("VectorPrefixScanner.findPairMasked bytecode bytes")
-                .isGreaterThan(FREQ_INLINE_SIZE)
-                .isLessThanOrEqualTo(382);
-        // The folded prefix scan has the same counted-loop shape and runs out of line the same way.
-        assertThat(codeLength(VectorPrefixScanner.class, "findFoldCase"))
-                .as("VectorPrefixScanner.findFoldCase bytecode bytes")
-                .isGreaterThan(FREQ_INLINE_SIZE)
-                .isLessThanOrEqualTo(405);
-        // Its XOR form, which findFoldCasePair takes under SVE, runs out of line the same way.
-        assertThat(codeLength(VectorPrefixScanner.class, "findFoldCaseSve"))
-                .as("VectorPrefixScanner.findFoldCaseSve bytecode bytes")
-                .isGreaterThan(FREQ_INLINE_SIZE)
-                .isLessThanOrEqualTo(419);
-    }
-
-    /// Keeps the many-match search's byte scan larger than FreqInlineSize, so C2 compiles it on its
-    /// own and allocates its registers from its own few live values rather than from the whole
-    /// search's graph, as "Many-Match Byte Scan Runs Out Of Line" in REGULATOR_DECISIONS.md
-    /// records, and caps it at the size it was measured at.
-    @Test
-    public void testManyMatchByteScanStaysOutOfLineAtMeasuredSize()
-    {
-        // Four bytes a step, buffering the states it matches, carry it past the inline size.
-        assertThat(codeLength(Dfa.class, "scanManyBytes"))
-                .as("Dfa.scanManyBytes bytecode bytes")
-                .isGreaterThan(FREQ_INLINE_SIZE)
-                .isLessThanOrEqualTo(367);
-    }
-
-    /// Keeps the find loop's check of whether a search tries the inner or window literal first,
-    /// and the dispatch helpers it calls, BooleanPlans.hasLiteralSearch included, within
-    /// MaxInlineSize, so that C2 inlines them into `RegexpMatcher.findGeneral` without needing a
-    /// hot call site, and keeps the whole-text count's check the same way. The search methods
-    /// the helpers call, such as WindowLiteralSearch.fallsBackNearStart, are not held to it. Caps
-    /// the DFA count dispatch at 84 bytes, within which an out-of-line call to the literal counts
-    /// keeps it.
-    @Test
-    public void testLiteralSearchGatesFitMaxInlineSize()
-            throws ClassNotFoundException
-    {
-        for (String method : List.of("searchesInnerLiteral", "searchesInnerLiteralWindow", "literalSearchFallsBackNearStart", "windowLiteralSearchFallsBackNearStart", "searchesInnerLiteralCount")) {
-            assertThat(codeLength(CompiledPattern.class, method))
-                    .as("CompiledPattern.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(MAX_INLINE_SIZE);
-        }
-        Class<?> booleanPlans = Class.forName(CompiledPattern.class.getName() + "$BooleanPlans");
-        assertThat(codeLength(booleanPlans, "hasLiteralSearch"))
-                .as("CompiledPattern.BooleanPlans.hasLiteralSearch bytecode bytes")
-                .isPositive()
-                .isLessThanOrEqualTo(MAX_INLINE_SIZE);
-        assertThat(codeLength(CompiledPattern.class, "countDfaMatches")).as("CompiledPattern.countDfaMatches bytecode bytes").isPositive().isLessThanOrEqualTo(84);
-    }
-
-    /// Caps the forward DFA's start scan dispatch, which picks the scan at every return to the
-    /// start state, at the size it was measured at with the start class filter, and the literal
-    /// filter's dispatch at the size it was measured at with its scalar start check and its choice
-    /// of the one-load nibble scan. Raise a limit only after measuring a new scan.
-    @Test
-    public void testStartScanDispatchStaysAtMeasuredSize()
-    {
-        assertThat(codeLength(Dfa.class, "findByteSetCandidate")).as("Dfa.findByteSetCandidate bytecode bytes").isPositive().isLessThanOrEqualTo(214);
-        assertThat(codeLength(VectorByteSetScanner.class, "findLiteralSet")).as("VectorByteSetScanner.findLiteralSet bytecode bytes").isPositive().isLessThanOrEqualTo(152);
     }
 
     /// Keeps the DFA search loops' leading parameters, by type and name, as they were before the
@@ -684,38 +567,6 @@ public class TestHotMethodSize
             assertThat(calledMethods(type, "emptyFlags", EmptyOp.class))
                     .as("EmptyOp methods Nfa.%s.emptyFlags calls", impl)
                     .doesNotContain("assertionsFailingInsideCharacter", "javaEndFlagsRefusedAfterCarriageReturn");
-        }
-    }
-
-    /// Caps the exact literal alternation's root-table loop, which inlines the trie walk, at the
-    /// size it was measured at, and keeps the folded matcher's stop compare, byte compare, and
-    /// root-table loop within C2's inline size, so each inlines into the route loop that calls it.
-    /// A branch to the folded literal compares at the root-table method's entry, before its loop,
-    /// grew the exact method to 203 bytes. "Start Literal Filter" in REGULATOR_DECISIONS.md
-    /// describes the cost on short exact finds on r8i. Raise the exact limit only after
-    /// measuring a new loop.
-    @Test
-    public void testLiteralAlternationLoopsStayAtMeasuredAndInlineSize()
-    {
-        assertThat(codeLength(ExactMatcher.class, "findSpanInRootTable"))
-                .as("LiteralAlternationSpanMatcher.ExactMatcher.findSpanInRootTable bytecode bytes")
-                .isPositive()
-                .isLessThanOrEqualTo(184);
-        for (String method : List.of("findSpanAtStop", "findSpanInRootTable", "matchesFolded")) {
-            assertThat(codeLength(FoldedMatcher.class, method))
-                    .as("LiteralAlternationSpanMatcher.FoldedMatcher.%s bytecode bytes", method)
-                    .isPositive()
-                    .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-        }
-        // The route loops count each search's filter stops in their own state, which keeps them
-        // just within C2's inline size; their callers inline them.
-        for (Class<?> matcher : List.of(ExactMatcher.class, FoldedMatcher.class)) {
-            for (String method : List.of("count", "findSpan")) {
-                assertThat(codeLength(matcher, method))
-                        .as("LiteralAlternationSpanMatcher.%s.%s bytecode bytes", matcher.getSimpleName(), method)
-                        .isPositive()
-                        .isLessThanOrEqualTo(FREQ_INLINE_SIZE);
-            }
         }
     }
 
@@ -869,4 +720,19 @@ public class TestHotMethodSize
                 .map(method -> method.findAttribute(Attributes.code()).map(CodeAttribute::codeLength).orElse(0))
                 .toList();
     }
+
+    private static List<Cap> caps(Class<?> type, int limit, String... methods)
+    {
+        return Stream.of(methods).map(method -> new Cap(type, method, limit)).toList();
+    }
+
+    private static Class<?> nestedClass(Class<?> outer, String simpleName)
+    {
+        return Stream.of(outer.getDeclaredClasses())
+                .filter(type -> type.getSimpleName().equals(simpleName))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private record Cap(Class<?> type, String method, int limit) {}
 }
