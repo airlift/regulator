@@ -30,61 +30,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TestRe2Options
 {
     @Test
-    public void testDefaultMemoryBudget()
+    public void testEqualsComparesRe2Options()
     {
-        assertThat(Re2.Options.defaults().maxMemory()).isEqualTo(24L << 20);
-    }
-
-    @Test
-    public void testMemoryBudgetMustBePositive()
-    {
-        assertThatThrownBy(() -> Re2.Options.defaults().setMaxMemory(0))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("greater than zero");
-        assertThatThrownBy(() -> Re2.Options.defaults().setMaxMemory(-1))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("greater than zero");
-    }
-
-    @Test
-    public void testByteFrequencies()
-    {
-        assertThat(Re2.Options.defaults().byteFrequencies()).isSameAs(ByteFrequencies.uniform());
-        assertThatThrownBy(() -> Re2.Options.defaults().setByteFrequencies(null))
-                .isInstanceOf(NullPointerException.class)
-                .hasMessage("byteFrequencies is null");
-    }
-
-    @Test
-    public void testEqualsComparesPatternAndOptions()
-    {
-        // Each compile that generates bytecode defines its own class, and two compiles of one
-        // pattern and options compare equal whichever class each built.
-        Re2.Options generate = Re2.Options.defaults().setGenerateBytecode(true);
-        Re2 compiled = Re2.compile(utf8("x([^/]+)"), generate);
-        Re2 recompiled = Re2.compile(utf8("x([^/]+)"), generate);
-        assertThat(recompiled.getClass()).isNotEqualTo(compiled.getClass());
-        assertThat(recompiled).isEqualTo(compiled).hasSameHashCodeAs(compiled);
-
-        // A different pattern, or any option that changes the compile, including options that
-        // change only performance, makes the patterns unequal.
-        assertThat(Re2.compile(utf8("x([^/]+)/"), generate)).isNotEqualTo(compiled);
-        assertThat(Re2.compile(utf8("x([^/]+)"))).isNotEqualTo(compiled);
-        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setCaseSensitive(false))).isNotEqualTo(compiled);
-        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setMaxMemory(16 << 20))).isNotEqualTo(compiled);
-        assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setByteFrequencies(ByteFrequencies.englishText()))).isNotEqualTo(compiled);
+        // TestCompiledPatternContract covers the options every language has; these are RE2's own.
+        Re2 compiled = Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true));
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setExtendedUnicodeProperties(true))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setAnyByteEscape(false))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setUtf8EmptyMatchBoundaries(true))).isNotEqualTo(compiled);
         assertThat(Re2.compile(utf8("x([^/]+)"), Re2.Options.defaults().setGenerateBytecode(true).setEmptyMatchAfterMatch(false))).isNotEqualTo(compiled);
-    }
-
-    @Test
-    public void testSmallMemoryBudgetDoesNotBecomeUnlimited()
-    {
-        assertThatThrownBy(() -> Re2.compile(utf8("abc"), Re2.Options.defaults().setMaxMemory(1)))
-                .isInstanceOf(RegexpCompileMemoryLimitException.class)
-                .hasMessage("regular expression compilation exceeded the 1 byte memory limit; the pattern needs a larger memory budget, at least 5 KiB");
     }
 
     @Test

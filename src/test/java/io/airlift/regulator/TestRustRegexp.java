@@ -28,10 +28,10 @@ import java.util.Map;
 import java.util.Random;
 
 import static io.airlift.regulator.CompiledPattern.DFA_QUIT_STREAK_LIMIT;
-import static io.airlift.regulator.TestRe2Api.assertNullInputFailures;
 import static io.airlift.regulator.TestingPatternShapes.compileAtSmallestBudget;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestRustRegexp
@@ -99,6 +99,42 @@ public class TestRustRegexp
     }
 
     @Test
+    public void testNestLimit()
+    {
+        assertThat(RustRegexp.Options.defaults().nestLimit()).isEqualTo(250);
+        assertThatThrownBy(() -> RustRegexp.Options.defaults().setNestLimit(-1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("nestLimit must not be negative: -1");
+    }
+
+    @Test
+    public void testNestLimitAboveDefault()
+    {
+        // Every phase walks this nesting with its own stack rather than the thread stack.
+        RustRegexp.Options options = RustRegexp.Options.defaults().setNestLimit(100_000);
+        RustRegexp nested = RustRegexp.compile(utf8Slice("(?:".repeat(100_000) + "a" + ")".repeat(100_000)), options);
+
+        assertThat(nested.matches(utf8Slice("a"))).isTrue();
+    }
+
+    @Test
+    public void testMemoryBudgetExamples()
+    {
+        // This pattern is the crate-accepted example RUST_REGEXP.md cites. It needs between 24 and
+        // 25 MiB, the message names 25 MiB, and 25 MiB compiles it.
+        assertThatThrownBy(() -> RustRegexp.compile(utf8Slice("(?:\\w+\\s){122}")))
+                .isInstanceOf(RegexpCompileMemoryLimitException.class)
+                .hasMessage("regular expression compilation exceeded the 25165824 byte memory limit; the pattern needs a larger memory budget, at least 25 MiB");
+        assertThatCode(() -> RustRegexp.compile(utf8Slice("(?:\\w+\\s){122}"), RustRegexp.Options.defaults().setMaxMemory(25L << 20)))
+                .doesNotThrowAnyException();
+        // RUST_REGEXP.md also cites \w{n}x, rejected at the default from n = 124.
+        assertThatCode(() -> RustRegexp.compile(utf8Slice("\\w{123}x")))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> RustRegexp.compile(utf8Slice("\\w{124}x")))
+                .isInstanceOf(RegexpCompileMemoryLimitException.class);
+    }
+
+    @Test
     public void testRepetitionCountsAboveOneThousand()
     {
         // As in the crate, a count above 1,000 compiles when its expansion fits the memory budget.
@@ -128,18 +164,6 @@ public class TestRustRegexp
     }
 
     @Test
-    public void testCompiledPatternDoesNotRetainMutablePatternStorage()
-    {
-        Slice pattern = utf8Slice("(?<name>a)");
-        RustRegexp regexp = RustRegexp.compile(pattern);
-
-        pattern.setByte(3, 'X');
-
-        assertThat(regexp.namedCapturingGroups()).containsOnlyKeys("name");
-        assertThat(regexp.pattern()).isEqualTo(utf8Slice("(?<name>a)"));
-    }
-
-    @Test
     public void testNullArguments()
     {
         assertThatThrownBy(() -> RustRegexp.compile(null))
@@ -154,41 +178,6 @@ public class TestRustRegexp
         assertThatThrownBy(() -> RustRegexp.parse(utf8Slice("a"), null))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("options is null");
-        // Every operation but count names a null input `input`, and checks it first, as do the
-        // entries of a generated class.
-        RustRegexp generated = RustRegexp.compile(utf8Slice("x([^/]+)/"), RustRegexp.Options.defaults().setGenerateBytecode(true));
-        assertThat(generated.usesGeneratedBytecode()).isTrue();
-        for (RustRegexp pattern : List.of(RustRegexp.compile(utf8Slice("a*")), RustRegexp.compile(utf8Slice("(a)(b)?")), RustRegexp.compile(utf8Slice("abc")), generated)) {
-            assertNullInputFailures(pattern, operation ->
-                    operation.equals("count") ? "NullPointerException: text is null" : "NullPointerException: input is null");
-        }
-    }
-
-    @Test
-    public void testMatcherAndRangeApis()
-    {
-        RustRegexp regexp = RustRegexp.compile(utf8Slice("(?<value>a)(b)?"));
-        Slice input = utf8Slice("xxa");
-
-        assertThat(regexp.find(input, 2, 3)).isTrue();
-        assertThat(regexp.lookingAt(input, 2, 3)).isTrue();
-        assertThat(regexp.matches(input, 2, 3)).isTrue();
-
-        int[] groups = new int[6];
-        assertThat(regexp.findInto(input, 2, 3, groups)).isTrue();
-        assertThat(groups).containsExactly(2, 3, 2, 3, -1, -1);
-
-        MatchResult result = regexp.findResult(input, 2, 3);
-        assertThat(result.groupUtf8("value")).isEqualTo("a");
-        assertThat(regexp.lookingAtResult(input, 2, 3)).isNotNull();
-        assertThat(regexp.matchesResult(input, 2, 3)).isNotNull();
-
-        RegexpMatcher matcher = regexp.matcher(input);
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.group("value").toStringUtf8()).isEqualTo("a");
-
-        assertThatThrownBy(() -> regexp.find(input, -1, input.length()))
-                .isInstanceOf(IndexOutOfBoundsException.class);
     }
 
     @Test

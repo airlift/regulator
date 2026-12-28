@@ -46,6 +46,12 @@ public class TestRe2QuoteMeta
     }
 
     @Test
+    public void testQuoteEscapesMetacharacters()
+    {
+        assertThat(Re2.quote(utf8("a+b")).toStringUtf8()).isEqualTo("a\\+b");
+    }
+
+    @Test
     public void testQuoteMetaSimpleNegative()
     {
         negativeQuoteMeta(utf8("foo"), utf8("bar"), Re2.Options.defaults());

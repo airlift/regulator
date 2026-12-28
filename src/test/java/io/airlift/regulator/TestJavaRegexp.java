@@ -28,10 +28,8 @@ import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import static io.airlift.regulator.TestRe2Api.assertNullInputFailures;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestJavaRegexp
 {
@@ -39,19 +37,6 @@ public class TestJavaRegexp
     // bytes of ², both bytes of a combining acute accent, and both bytes of ж.
     private static final List<byte[]> WORD_BOUNDARY_TEXTS = TestingEngineAgreement.shortTexts(
             (byte) 'a', (byte) ' ', (byte) '\n', (byte) 0xC2, (byte) 0xB2, (byte) 0xCC, (byte) 0x81, (byte) 0xD0, (byte) 0xB6);
-
-    @Test
-    public void testNullInputFailures()
-    {
-        // Every operation but count names a null input `input`, and checks it first, as do the
-        // entries of a generated class.
-        JavaRegexp generated = JavaRegexp.compile(utf8Slice("x([^/]+)/"), JavaRegexp.Options.defaults().setGenerateBytecode(true));
-        assertThat(generated.usesGeneratedBytecode()).isTrue();
-        for (JavaRegexp pattern : List.of(JavaRegexp.compile(utf8Slice("(a)(b)?")), JavaRegexp.compile(utf8Slice("abc")), generated)) {
-            assertNullInputFailures(pattern, operation ->
-                    operation.equals("count") ? "NullPointerException: text is null" : "NullPointerException: input is null");
-        }
-    }
 
     @Test
     public void testCaptureResultsUseUtf8ByteOffsets()
@@ -103,15 +88,55 @@ public class TestJavaRegexp
     }
 
     @Test
-    public void testCompiledPatternDoesNotRetainMutablePatternStorage()
+    public void testLiteralMode()
     {
-        Slice pattern = utf8Slice("(?<name>a)");
-        JavaRegexp regexp = JavaRegexp.compile(pattern);
+        JavaRegexp regexp = JavaRegexp.compile(
+                utf8Slice("[a]+"),
+                JavaRegexp.Options.defaults().setLiteral(true));
 
-        pattern.setByte(3, 'X');
+        assertThat(regexp.matches(utf8Slice("[a]+"))).isTrue();
+        assertThat(regexp.matches(utf8Slice("aaa"))).isFalse();
+    }
 
-        assertThat(regexp.namedCapturingGroups()).containsOnlyKeys("name");
-        assertThat(regexp.pattern()).isEqualTo(utf8Slice("(?<name>a)"));
+    @Test
+    public void testCaseInsensitiveLiteralMode()
+    {
+        JavaRegexp regexp = JavaRegexp.compile(
+                utf8Slice("[k]+"),
+                JavaRegexp.Options.defaults()
+                        .setLiteral(true)
+                        .setCaseInsensitive(true)
+                        .setUnicodeCase(true));
+
+        assertThat(regexp.matches(utf8Slice("[K]+"))).isTrue();
+    }
+
+    @Test
+    public void testOptionsMatchJdkFlags()
+    {
+        assertMatchesJdk(
+                "^élan.$",
+                "ÉLAN\n",
+                JavaRegexp.Options.defaults()
+                        .setCaseInsensitive(true)
+                        .setUnicodeCase(true)
+                        .setMultiline(true)
+                        .setDotMatchesNewline(true),
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.MULTILINE | Pattern.DOTALL);
+        assertMatchesJdk(
+                "^b$",
+                "a\rb\rc",
+                JavaRegexp.Options.defaults()
+                        .setMultiline(true)
+                        .setUnixLines(true),
+                Pattern.MULTILINE | Pattern.UNIX_LINES);
+        assertMatchesJdk(
+                "\\w+ # identifier",
+                "élan",
+                JavaRegexp.Options.defaults()
+                        .setComments(true)
+                        .setUnicodeCharacterClasses(true),
+                Pattern.COMMENTS | Pattern.UNICODE_CHARACTER_CLASS);
     }
 
     @Test
@@ -138,33 +163,6 @@ public class TestJavaRegexp
         assertThat(result).isNotNull();
         assertThat(result.start()).isEqualTo(utf8Offset(inputText, jdkMatcher.start()));
         assertThat(result.end()).isEqualTo(utf8Offset(inputText, jdkMatcher.end()));
-    }
-
-    @Test
-    public void testMatcherAndRangeApis()
-    {
-        JavaRegexp regexp = JavaRegexp.compile(utf8Slice("(?<value>a)(b)?"));
-        Slice input = utf8Slice("xxa");
-
-        assertThat(regexp.find(input, 2, 3)).isTrue();
-        assertThat(regexp.lookingAt(input, 2, 3)).isTrue();
-        assertThat(regexp.matches(input, 2, 3)).isTrue();
-
-        int[] groups = new int[6];
-        assertThat(regexp.findInto(input, 2, 3, groups)).isTrue();
-        assertThat(groups).containsExactly(2, 3, 2, 3, -1, -1);
-
-        MatchResult result = regexp.findResult(input, 2, 3);
-        assertThat(result.groupUtf8("value")).isEqualTo("a");
-        assertThat(regexp.lookingAtResult(input, 2, 3)).isNotNull();
-        assertThat(regexp.matchesResult(input, 2, 3)).isNotNull();
-
-        RegexpMatcher matcher = regexp.matcher(input);
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.group("value").toStringUtf8()).isEqualTo("a");
-
-        assertThatThrownBy(() -> regexp.find(input, -1, input.length()))
-                .isInstanceOf(IndexOutOfBoundsException.class);
     }
 
     // Properties, word boundaries, and character names hold Unicode 18.0 data on every JVM. Unicode
@@ -600,5 +598,13 @@ public class TestJavaRegexp
         Slice input = utf8Slice("ab1 cd ".repeat(16 * 1024 / 7));
         JavaRegexp pattern = JavaRegexp.compile(utf8Slice("\\b[a-z]+\\b|[0-9]"));
         TestRegexpMatcher.assertMatchStartSet(pattern, input, 0, input.length() - 3, 1);
+    }
+
+    private static void assertMatchesJdk(String pattern, String input, JavaRegexp.Options options, int jdkFlags)
+    {
+        JavaRegexp regexp = JavaRegexp.compile(utf8Slice(pattern), options);
+        Pattern jdkPattern = Pattern.compile(pattern, jdkFlags);
+
+        assertThat(regexp.find(utf8Slice(input))).isEqualTo(jdkPattern.matcher(input).find());
     }
 }

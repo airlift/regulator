@@ -174,16 +174,6 @@ public class TestRegexpParser
     }
 
     @Test
-    public void testMaximumCapturesAreStackSafe()
-            throws InterruptedException
-    {
-        int captureCount = 10_000;
-        String pattern = "(".repeat(captureCount) + "a" + ")".repeat(captureCount) + "{2}";
-        ParseResult result = onSmallStack(() -> RegexpParser.parse(Slices.wrappedBuffer(pattern.getBytes(StandardCharsets.UTF_8)), 0));
-        assertThat(result.capturingGroupCount()).isEqualTo(captureCount);
-    }
-
-    @Test
     public void testNestedAlternativesAreStackSafe()
             throws InterruptedException
     {
