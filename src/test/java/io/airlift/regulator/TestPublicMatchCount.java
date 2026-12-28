@@ -85,10 +85,22 @@ public class TestPublicMatchCount
     @Test
     public void testSingleByteEligibilityAndRegions()
     {
-        for (String expression : List.of("^([ab])", "[ab]$", "\\b[ab]", "[é💰]", "(?i)k", "a?", "[ab]+")) {
+        for (String expression : List.of("^([ab])", "[ab]$", "\\b[ab]", "[é💰]", "(?i)k", "a?", "[ab]+", "a+", ".", "^a", "^ab[,;]")) {
             Re2 pattern = Re2.compile(utf8Slice(expression));
             assertThat(pattern.sharedSingleByteMatcher()).as(expression).isNull();
         }
+        // An ineligible pattern still counts on the general route.
+        assertThat(TrinoRegexp.compile(utf8Slice("^ab[,;]")).count(utf8Slice("ab,xx;"))).isEqualTo(1);
+        // A capture, a folded letter, and \C over a byte that is not UTF-8 count on the table.
+        assertThat(Re2.compile(utf8Slice("[,;]")).sharedSingleByteMatcher().count(utf8Slice("a,b;c;;"))).isEqualTo(4);
+        assertThat(Re2.compile(utf8Slice("([,;])")).sharedSingleByteMatcher().count(utf8Slice("a,b;c;;"))).isEqualTo(4);
+        assertThat(Re2.compile(utf8Slice("(?i)a")).sharedSingleByteMatcher().count(utf8Slice("aAbA"))).isEqualTo(3);
+        assertThat(Re2.compile(utf8Slice("\\C")).sharedSingleByteMatcher().count(wrappedBuffer(new byte[] {'a', (byte) 0xFF, 'b'}))).isEqualTo(3);
+        SingleByteMatcher shared = Re2.compile(utf8Slice("[,;]")).sharedSingleByteMatcher();
+        Slice view = wrappedBuffer(utf8Slice("xxa,b;cyy").getBytes(), 2, 5);
+        assertThat(shared.find(view, 0)).isEqualTo(1);
+        assertThat(shared.find(view, 2)).isEqualTo(3);
+        assertThat(shared.find(view, 4)).isEqualTo(-1);
         Re2 latin1 = Re2.compile(utf8Slice("."), Re2.Options.latin1());
         assertThat(latin1.sharedSingleByteMatcher()).isNotNull();
         assertThat(latin1.count(wrappedBuffer(new byte[] {(byte) 0xE9, '\n', (byte) 0xFF}))).isEqualTo(2);
@@ -301,7 +313,13 @@ public class TestPublicMatchCount
         assertThat(overlapping.forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
         Re2 latin1 = Re2.compile(wrappedBuffer(new byte[] {(byte) 0xE9}), Re2.Options.latin1());
         assertThat(latin1.count(wrappedBuffer(new byte[] {(byte) 0xE9, 0, (byte) 0xE9}))).isEqualTo(2);
-        assertThat(latin1.forwardProgramForDiagnostics().cachedDfaIfPresent(Dfa.DfaInstance.Kind.FIRST_MATCH)).isNull();
+        // The span of a Latin-1 literal is relative to a source inside its backing array.
+        long latin1Span = latin1.findExactLiteralSpan(wrappedBuffer(new byte[] {'!', 'x', (byte) 0xE9, '?'}, 1, 2), 0);
+        assertThat((int) (latin1Span >>> 32)).isEqualTo(1);
+        assertThat((int) latin1Span).isEqualTo(2);
+        for (Dfa.DfaInstance.Kind kind : Dfa.DfaInstance.Kind.values()) {
+            assertThat(latin1.forwardProgramForDiagnostics().cachedDfaIfPresent(kind)).isNull();
+        }
 
         for (String literal : List.of("needle", "é", "💰")) {
             Slice input = utf8Slice("!" + "needlf".repeat(6000) + literal.repeat(2) + "?");
@@ -326,6 +344,47 @@ public class TestPublicMatchCount
                     assertThat(re2.count(input)).as("RE2 %s / %s", expression, text).isEqualTo(expected);
                     assertThat(java.count(input)).as("Java %s / %s", expression, text).isEqualTo(expected);
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testForwardOnlyCountMatchesMatcherIteration()
+    {
+        List<String> patterns = List.of(
+                "a",
+                "a+",
+                "ab|cd",
+                "(a)b",
+                "[a-z]+",
+                "^a",
+                "a$",
+                "^a$",
+                "a.*?b",
+                "(?i)abc",
+                "\\bword\\b",
+                "世+");
+        List<String> sources = List.of(
+                "",
+                "a",
+                "aaabacda",
+                "abc ABC abc",
+                "word sword word",
+                "世界世世");
+
+        for (String pattern : patterns) {
+            Re2 re2 = Re2.compile(utf8Slice(pattern));
+            assertThat(re2.canMatchEmpty()).as("pattern %s", pattern).isFalse();
+            for (String source : sources) {
+                Slice input = utf8Slice(source);
+                long expectedCount = 0;
+                RegexpMatcher matcher = re2.matcher(input);
+                while (matcher.find()) {
+                    expectedCount++;
+                }
+                assertThat(re2.countMatches(input))
+                        .as("pattern %s, source %s", pattern, source)
+                        .isEqualTo(expectedCount);
             }
         }
     }

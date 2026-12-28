@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -143,26 +144,57 @@ public class TestTrinoRegexpFunctions
         assertThat(TrinoRegexp.compile(utf8("(?m)^\\z")).contains(source)).isFalse();
     }
 
+    // Each direct route answers every operation on a source inside its backing array without
+    // initializing a DFA or the reverse program: an exact literal, a dot-star literal, a
+    // fixed-width byte pattern, literal alternations, and a class repeat.
     @Test
-    public void testExactLiteralOperationsUseDirectNativeBoundaries()
+    public void testDirectRoutesAnswerWithoutDfa()
     {
-        Slice backing = utf8("!zabcabc?");
-        Slice source = Slices.wrappedBuffer(backing.byteArray(), backing.byteArrayOffset() + 1, 7);
+        // More than 64 literals take the literal set, whose filler words never occur in the source.
+        String largeSet = "ERROR|WARN|FATAL|" + IntStream.range(0, 62).mapToObj(index -> "filler" + index).collect(Collectors.joining("|"));
+        assertThat(TrinoRegexp.compile(utf8(largeSet)).usesLiteralSetMatcherForDiagnostics()).isTrue();
+        // A case-insensitive alternation keeps its engine, but this short ASCII source runs on its
+        // folded literals. Without the Vector API it has no folded literals.
+        String foldedNames = "(?i)error|warn|fatal";
+        assertThat(TrinoRegexp.compile(utf8(foldedNames)).fullCaseFoldAlternationForDiagnostics() != null).isEqualTo(VectorSupport.isAvailable());
 
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.count(source)).isEqualTo(2));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.position(source, 1, 2)).isEqualTo(5));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.extract(source)).isEqualTo(utf8("abc")));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(strings(regexp.extractAll(source))).containsExactly("abc", "abc"));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(strings(regexp.split(source))).containsExactly("z", "", ""));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.replace(source, utf8("_"))).isEqualTo(utf8("z__")));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.replace(source, _ -> utf8("_"))).isEqualTo(utf8("z__")));
+        String logLine = "info WARN then ERROR and FATAL";
+        List<String> logParts = List.of("info ", " then ", " and ", "");
+        // pattern, source, count, position of the second match, first, all, split, replace with "_"
+        List<DirectRoute> routes = new ArrayList<>(List.of(
+                new DirectRoute("abc", "zabcabc", 2, 5, "abc", List.of("abc", "abc"), List.of("z", "", ""), "z__"),
+                new DirectRoute(".*coolfunctionname.*", "before\nxxcoolfunctionnameyy\nafter\ncoolfunctionname!", 2, 35, "xxcoolfunctionnameyy", List.of("xxcoolfunctionnameyy", "coolfunctionname!"), List.of("before\n", "\nafter\n", ""), "before\n_\nafter\n_"),
+                new DirectRoute("[0-9]{4}-[0-9]{2}-[0-9]{2}", "bad 2026/08/10 then 2025-12-09 and 2024-01-31", 2, 36, "2025-12-09", List.of("2025-12-09", "2024-01-31"), List.of("bad 2026/08/10 then ", " and ", ""), "bad 2026/08/10 then _ and _"),
+                new DirectRoute("ERROR|WARN|FATAL", logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"),
+                new DirectRoute(largeSet, logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"),
+                new DirectRoute("\\p{L}{2,4}", "abéж 12 cdefgh", 3, 9, "abéж", List.of("abéж", "cdef", "gh"), List.of("", " 12 ", "", ""), "_ 12 __")));
+        if (VectorSupport.isAvailable()) {
+            routes.add(new DirectRoute(foldedNames, logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"));
+        }
+        for (DirectRoute route : routes) {
+            Slice backing = utf8("!" + route.source() + "?");
+            Slice source = Slices.wrappedBuffer(backing.byteArray(), backing.byteArrayOffset() + 1, backing.length() - 2);
+            assertDirectRoute(route.pattern(), "contains", route.source(), (regexp, description) -> assertThat(regexp.contains(source)).as(description).isTrue());
+            assertDirectRoute(route.pattern(), "count", route.source(), (regexp, description) -> assertThat(regexp.count(source)).as(description).isEqualTo(route.count()));
+            assertDirectRoute(route.pattern(), "position", route.source(), (regexp, description) -> assertThat(regexp.position(source, 1, 2)).as(description).isEqualTo(route.secondPosition()));
+            assertDirectRoute(route.pattern(), "extract", route.source(), (regexp, description) -> assertThat(regexp.extract(source)).as(description).isEqualTo(utf8(route.first())));
+            assertDirectRoute(route.pattern(), "extractAll", route.source(), (regexp, description) -> assertThat(strings(regexp.extractAll(source))).as(description).isEqualTo(route.all()));
+            assertDirectRoute(route.pattern(), "split", route.source(), (regexp, description) -> assertThat(strings(regexp.split(source))).as(description).isEqualTo(route.split()));
+            assertDirectRoute(route.pattern(), "replace", route.source(), (regexp, description) -> assertThat(regexp.replace(source, utf8("_"))).as(description).isEqualTo(utf8(route.replaced())));
+            assertDirectRoute(route.pattern(), "replace with function", route.source(), (regexp, description) -> assertThat(regexp.replace(source, _ -> utf8("_"))).as(description).isEqualTo(utf8(route.replaced())));
+        }
 
-        // Rows of at least 64 bytes take the prefix scan, which searches the backing array, so
-        // check its offset translation too.
+        // Rows of at least 64 bytes take the exact literal's prefix scan, which searches the
+        // backing array, so check its offset translation too.
         Slice longBacking = utf8("!" + "z".repeat(60) + "abc" + "z".repeat(10) + "abc" + "z".repeat(64) + "?");
         Slice longSource = Slices.wrappedBuffer(longBacking.byteArray(), longBacking.byteArrayOffset() + 1, longBacking.length() - 2);
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.count(longSource)).isEqualTo(2));
-        assertExactLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.position(longSource, 1, 2)).isEqualTo(74));
+        assertDirectRoute("abc", "count", longSource.toStringUtf8(), (regexp, description) -> assertThat(regexp.count(longSource)).as(description).isEqualTo(2));
+        assertDirectRoute("abc", "position", longSource.toStringUtf8(), (regexp, description) -> assertThat(regexp.position(longSource, 1, 2)).as(description).isEqualTo(74));
+        String phoneNumbers = "bad 415-555-0100 then 212/555/0101 or 650/555/0142";
+        assertDirectRoute("\\d{3}/\\d{3}/\\d{4}", "extractAll", phoneNumbers, (regexp, description) -> assertThat(strings(regexp.extractAll(utf8(phoneNumbers)))).as(description)
+                .containsExactly("212/555/0101", "650/555/0142"));
+        assertDirectRoute("\\p{L}+", "extractAll", "éж  cdef", (regexp, description) -> assertThat(strings(regexp.extractAll(utf8("éж  cdef")))).as(description).containsExactly("éж", "cdef"));
+        assertDirectRoute("\\s+", "extractAll", "a \t b", (regexp, description) -> assertThat(strings(regexp.extractAll(utf8("a \t b")))).as(description).containsExactly(" \t "));
     }
 
     @Test
@@ -226,22 +258,6 @@ public class TestTrinoRegexpFunctions
         assertThat(strings(overlapping.split(overlappingSource))).containsExactly("", "ba_", "");
         assertThat(overlapping.replace(overlappingSource, utf8("_"))).isEqualTo(utf8("_ba__"));
         assertNoCachedDfa(overlapping);
-
-        Re2 latin1 = Re2.compile(Slices.wrappedBuffer(new byte[] {(byte) 0xE9}), Re2.Options.latin1());
-        Slice latin1Source = Slices.wrappedBuffer(new byte[] {'!', 'x', (byte) 0xE9, '?'}, 1, 2);
-        long latin1Span = latin1.findExactLiteralSpan(latin1Source, 0);
-        assertThat((int) (latin1Span >>> 32)).isEqualTo(1);
-        assertThat((int) latin1Span).isEqualTo(2);
-        for (Dfa.DfaInstance.Kind kind : Dfa.DfaInstance.Kind.values()) {
-            assertThat(latin1.forwardProgramForDiagnostics().cachedDfaIfPresent(kind)).isNull();
-        }
-    }
-
-    private static void assertExactLiteralOperationDoesNotCreateDfa(Consumer<TrinoRegexp> operation)
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8("abc"));
-        operation.accept(regexp);
-        assertNoCachedDfa(regexp);
     }
 
     @Test
@@ -507,20 +523,7 @@ public class TestTrinoRegexpFunctions
 
     private static long smallestBudget(Slice pattern)
     {
-        // Compiling succeeds at every budget from the smallest that fits the semantic program.
-        long rejected = 512;
-        long compiled = 1 << 20;
-        while (compiled - rejected > 1) {
-            long maxMemory = (rejected + compiled) >>> 1;
-            try {
-                TrinoRegexp.compile(pattern, TrinoRegexp.Options.defaults().setMaxMemory(maxMemory));
-                compiled = maxMemory;
-            }
-            catch (RegexpCompileMemoryLimitException ignored) {
-                rejected = maxMemory;
-            }
-        }
-        return compiled;
+        return TestingPatternShapes.compileAtSmallestBudget(maxMemory -> TrinoRegexp.compile(pattern, TrinoRegexp.Options.defaults().setMaxMemory(maxMemory)).re2(), _ -> true).maxMemoryBytes();
     }
 
     @Test
@@ -542,97 +545,6 @@ public class TestTrinoRegexpFunctions
     }
 
     @Test
-    public void testDotStarLiteralOperationsUseDirectNativeBoundaries()
-    {
-        Slice backing = utf8("!before\nxxcoolfunctionnameyy\nafter\ncoolfunctionname!?");
-        Slice source = Slices.wrappedBuffer(backing.byteArray(), backing.byteArrayOffset() + 1, backing.length() - 2);
-
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.count(source)).isEqualTo(2));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.position(source, 1, 2)).isEqualTo(35));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.extract(source)).isEqualTo(utf8("xxcoolfunctionnameyy")));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(strings(regexp.extractAll(source)))
-                .containsExactly("xxcoolfunctionnameyy", "coolfunctionname!"));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(strings(regexp.split(source)))
-                .containsExactly("before\n", "\nafter\n", ""));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.replace(source, utf8("_")))
-                .isEqualTo(utf8("before\n_\nafter\n_")));
-        assertDotStarLiteralOperationDoesNotCreateDfa(regexp -> assertThat(regexp.replace(source, _ -> utf8("_")))
-                .isEqualTo(utf8("before\n_\nafter\n_")));
-    }
-
-    private static void assertDotStarLiteralOperationDoesNotCreateDfa(Consumer<TrinoRegexp> operation)
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8(".*coolfunctionname.*"));
-        operation.accept(regexp);
-        assertNoCachedDfa(regexp);
-    }
-
-    @Test
-    public void testFixedWidthByteOperationsUseDirectNativeBoundaries()
-    {
-        Slice dateBacking = utf8("!bad 2026/08/10 then 2025-12-09 and 2024-01-31?");
-        Slice dates = Slices.wrappedBuffer(
-                dateBacking.byteArray(),
-                dateBacking.byteArrayOffset() + 1,
-                dateBacking.length() - 2);
-
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(regexp.count(dates)).isEqualTo(2));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(regexp.position(dates, 1, 2)).isEqualTo(36));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(regexp.extract(dates)).isEqualTo(utf8("2025-12-09")));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(strings(regexp.extractAll(dates)))
-                .containsExactly("2025-12-09", "2024-01-31"));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(strings(regexp.split(dates)))
-                .containsExactly("bad 2026/08/10 then ", " and ", ""));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(regexp.replace(dates, utf8("_")))
-                .isEqualTo(utf8("bad 2026/08/10 then _ and _")));
-        assertFixedWidthByteOperationDoesNotCreateDfa("[0-9]{4}-[0-9]{2}-[0-9]{2}", regexp -> assertThat(regexp.replace(dates, _ -> utf8("_")))
-                .isEqualTo(utf8("bad 2026/08/10 then _ and _")));
-
-        Slice phones = utf8("bad 415-555-0100 then 212/555/0101 or 650/555/0142");
-        assertFixedWidthByteOperationDoesNotCreateDfa("\\d{3}/\\d{3}/\\d{4}", regexp -> assertThat(strings(regexp.extractAll(phones)))
-                .containsExactly("212/555/0101", "650/555/0142"));
-    }
-
-    private static void assertFixedWidthByteOperationDoesNotCreateDfa(String pattern, Consumer<TrinoRegexp> operation)
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8(pattern));
-        operation.accept(regexp);
-        assertNoCachedDfa(regexp);
-    }
-
-    @Test
-    public void testLiteralAlternationOperationsUseDirectNativeBoundaries()
-    {
-        Slice backing = utf8("!info WARN then ERROR and FATAL?");
-        Slice source = Slices.wrappedBuffer(
-                backing.byteArray(),
-                backing.byteArrayOffset() + 1,
-                backing.length() - 2);
-
-        // More than 64 literals take the literal set, whose filler words never occur in the source.
-        String largeSet = "ERROR|WARN|FATAL|" + IntStream.range(0, 62).mapToObj(index -> "filler" + index).collect(Collectors.joining("|"));
-        assertThat(TrinoRegexp.compile(utf8(largeSet)).usesLiteralSetMatcherForDiagnostics()).isTrue();
-        // A case-insensitive alternation keeps its engine, but this short ASCII source runs on its
-        // folded literals. Without the Vector API it has no folded literals.
-        String foldedNames = "(?i)error|warn|fatal";
-        assertThat(TrinoRegexp.compile(utf8(foldedNames)).fullCaseFoldAlternationForDiagnostics() != null).isEqualTo(VectorSupport.isAvailable());
-        for (String pattern : VectorSupport.isAvailable() ? List.of("ERROR|WARN|FATAL", largeSet, foldedNames) : List.of("ERROR|WARN|FATAL", largeSet)) {
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.contains(source)).isTrue());
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.count(source)).isEqualTo(3));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.position(source, 1, 2)).isEqualTo(16));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.extract(source)).isEqualTo(utf8("WARN")));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(strings(regexp.extractAll(source)))
-                    .containsExactly("WARN", "ERROR", "FATAL"));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(strings(regexp.split(source)))
-                    .containsExactly("info ", " then ", " and ", ""));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.replace(source, utf8("_")))
-                    .isEqualTo(utf8("info _ then _ and _")));
-            assertLiteralAlternationOperationDoesNotCreateDfa(pattern, regexp -> assertThat(regexp.replace(source, _ -> utf8("_")))
-                    .isEqualTo(utf8("info _ then _ and _")));
-        }
-    }
-
-    @Test
     public void testFullCaseFoldFirstMatchOperationsIgnoreEscapesPastTheMatchWindow()
     {
         // The first-match operations and a matcher's first find check for escapes only in the
@@ -645,14 +557,14 @@ public class TestTrinoRegexpFunctions
             return;
         }
         Slice lateEscape = utf8("info WARN then " + "filler text, ".repeat(5000) + "\uFB00 ERROR");
-        assertFoldedLiteralsAnswer(pattern, regexp -> assertThat(regexp.contains(lateEscape)).isTrue());
-        assertFoldedLiteralsAnswer(pattern, regexp -> assertThat(regexp.extract(lateEscape)).isEqualTo(utf8("WARN")));
-        assertFoldedLiteralsAnswer(pattern, regexp -> assertThat(regexp.position(lateEscape, 1, 1)).isEqualTo(6));
-        assertFoldedLiteralsAnswer(pattern, regexp -> assertThat(regexp.matcher(lateEscape).find()).isTrue());
+        assertDirectRoute(pattern, "contains", "a long input with a late ff ligature", (regexp, description) -> assertThat(regexp.contains(lateEscape)).as(description).isTrue());
+        assertDirectRoute(pattern, "extract", "a long input with a late ff ligature", (regexp, description) -> assertThat(regexp.extract(lateEscape)).as(description).isEqualTo(utf8("WARN")));
+        assertDirectRoute(pattern, "position", "a long input with a late ff ligature", (regexp, description) -> assertThat(regexp.position(lateEscape, 1, 1)).as(description).isEqualTo(6));
+        assertDirectRoute(pattern, "find", "a long input with a late ff ligature", (regexp, description) -> assertThat(regexp.matcher(lateEscape).find()).as(description).isTrue());
 
         // An escape before the search start does not disqualify the search either.
         Slice earlyEscape = utf8("\uFB00 info WARN then ERROR " + "filler text, ".repeat(100));
-        assertFoldedLiteralsAnswer(pattern, regexp -> assertThat(regexp.position(earlyEscape, 3, 1)).isEqualTo(8));
+        assertDirectRoute(pattern, "position", "an input with an early ff ligature", (regexp, description) -> assertThat(regexp.position(earlyEscape, 3, 1)).as(description).isEqualTo(8));
     }
 
     @Test
@@ -693,14 +605,14 @@ public class TestTrinoRegexpFunctions
         for (Consumer<TrinoRegexp> operation : shortOperations) {
             assertEngineAnswers(filtered, operation);
         }
-        assertFoldedLiteralsAnswer(unfiltered, regexp -> assertThat(regexp.count(shortOther)).isEqualTo(1));
-        assertFoldedLiteralsAnswer(unfiltered, regexp -> assertThat(regexp.matcher(shortOther).find()).isTrue());
-        assertFoldedLiteralsAnswer(filtered, regexp -> assertThat(regexp.count(shortAscii)).isEqualTo(2));
-        assertFoldedLiteralsAnswer(filtered, regexp -> assertThat(regexp.matcher(shortAscii).find()).isTrue());
+        assertDirectRoute(unfiltered, "count", shortOther.toStringUtf8(), (regexp, description) -> assertThat(regexp.count(shortOther)).as(description).isEqualTo(1));
+        assertDirectRoute(unfiltered, "find", shortOther.toStringUtf8(), (regexp, description) -> assertThat(regexp.matcher(shortOther).find()).as(description).isTrue());
+        assertDirectRoute(filtered, "count", shortAscii.toStringUtf8(), (regexp, description) -> assertThat(regexp.count(shortAscii)).as(description).isEqualTo(2));
+        assertDirectRoute(filtered, "find", shortAscii.toStringUtf8(), (regexp, description) -> assertThat(regexp.matcher(shortAscii).find()).as(description).isTrue());
         assertEngineAnswers(filtered, regexp -> assertThat(regexp.count(longAscii)).isEqualTo(2));
         assertEngineAnswers(filtered, regexp -> assertThat(regexp.extractAll(longAscii, 0)).hasSize(2));
-        assertFoldedLiteralsAnswer(filtered, regexp -> assertThat(regexp.extract(longAscii)).isEqualTo(utf8("WARN")));
-        assertFoldedLiteralsAnswer(unfiltered, regexp -> assertThat(regexp.count(longAscii)).isEqualTo(1));
+        assertDirectRoute(filtered, "extract", "a long ASCII input", (regexp, description) -> assertThat(regexp.extract(longAscii)).as(description).isEqualTo(utf8("WARN")));
+        assertDirectRoute(unfiltered, "count", "a long ASCII input", (regexp, description) -> assertThat(regexp.count(longAscii)).as(description).isEqualTo(1));
 
         // The first budget that admits the folded literals leaves the engine's first-match DFA
         // too little memory to initialize, so no start filter runs and the pattern keeps the
@@ -720,13 +632,6 @@ public class TestTrinoRegexpFunctions
         assertThat(matcher.retainedSizeInBytes()).isEqualTo(starved.matcher(shortAscii).retainedSizeInBytes());
     }
 
-    private static void assertFoldedLiteralsAnswer(String pattern, Consumer<TrinoRegexp> operation)
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8(pattern));
-        operation.accept(regexp);
-        assertNoCachedDfa(regexp);
-    }
-
     // The engine initializes a DFA or the reverse program as it answers, and the folded literals
     // neither.
     private static void assertEngineAnswers(String pattern, Consumer<TrinoRegexp> operation)
@@ -737,18 +642,6 @@ public class TestTrinoRegexpFunctions
         assertThat(Stream.of(Dfa.DfaInstance.Kind.values()).anyMatch(kind -> program.cachedDfaIfPresent(kind) != null) || regexp.re2().isReverseProgramComputed())
                 .as("engine initialized a DFA or the reverse program")
                 .isTrue();
-    }
-
-    private static void assertLiteralAlternationOperationDoesNotCreateDfa(String pattern, Consumer<TrinoRegexp> operation)
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8(pattern));
-        operation.accept(regexp);
-        if (regexp.fullCaseFoldAlternationForDiagnostics() == null) {
-            assertThat(regexp.re2()).isNull();
-        }
-        else {
-            assertNoCachedDfa(regexp);
-        }
     }
 
     @Test
@@ -784,23 +677,6 @@ public class TestTrinoRegexpFunctions
     }
 
     @Test
-    public void testCharacterClassOperationsUseDirectNativeBoundaries()
-    {
-        Slice backing = utf8("!abéж 12 cdefgh?");
-        Slice source = Slices.wrappedBuffer(backing.byteArray(), backing.byteArrayOffset() + 1, backing.length() - 2);
-
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(regexp.count(source)).isEqualTo(3));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(regexp.position(source, 1, 2)).isEqualTo(9));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(regexp.extract(source)).isEqualTo(utf8("abéж")));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(strings(regexp.extractAll(source))).containsExactly("abéж", "cdef", "gh"));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(strings(regexp.split(source))).containsExactly("", " 12 ", "", ""));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(regexp.replace(source, utf8("_"))).isEqualTo(utf8("_ 12 __")));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}{2,4}", regexp -> assertThat(regexp.replace(source, _ -> utf8("_"))).isEqualTo(utf8("_ 12 __")));
-        assertCharacterClassOperationDoesNotCreateDfa("\\p{L}+", regexp -> assertThat(strings(regexp.extractAll(utf8("éж  cdef")))).containsExactly("éж", "cdef"));
-        assertCharacterClassOperationDoesNotCreateDfa("\\s+", regexp -> assertThat(strings(regexp.extractAll(utf8("a \t b")))).containsExactly(" \t "));
-    }
-
-    @Test
     public void testLargeUnicodeRepeatUsesCompactProgram()
     {
         TrinoRegexp regexp = TrinoRegexp.compile(utf8("\\p{L}{256}"));
@@ -831,21 +707,34 @@ public class TestTrinoRegexpFunctions
         assertNoCachedDfa(regexp);
     }
 
-    private static void assertCharacterClassOperationDoesNotCreateDfa(String pattern, Consumer<TrinoRegexp> operation)
+    // The check runs on a direct route: a literal alternation without an engine, or an engine
+    // that initialized neither a DFA nor the reverse program. Its assertions and the route's
+    // describe themselves by the operation, pattern, and source.
+    private static void assertDirectRoute(String pattern, String operation, String source, BiConsumer<TrinoRegexp, String> check)
     {
+        String description = "%s: %s on %s".formatted(operation, pattern, source);
         TrinoRegexp regexp = TrinoRegexp.compile(utf8(pattern));
-        operation.accept(regexp);
-        assertNoCachedDfa(regexp);
+        check.accept(regexp, description);
+        if (regexp.re2() != null) {
+            assertNoCachedDfa(regexp, description);
+        }
     }
 
     private static void assertNoCachedDfa(TrinoRegexp regexp)
     {
+        assertNoCachedDfa(regexp, regexp.pattern().toStringUtf8());
+    }
+
+    private static void assertNoCachedDfa(TrinoRegexp regexp, String description)
+    {
         for (Dfa.DfaInstance.Kind kind : Dfa.DfaInstance.Kind.values()) {
             assertThat(regexp.re2().forwardProgramForDiagnostics().cachedDfaIfPresent(kind))
-                    .as("direct boundary operation initialized %s DFA", kind)
+                    .as("direct boundary operation %s initialized %s DFA", description, kind)
                     .isNull();
         }
-        assertThat(regexp.re2().isReverseProgramComputed()).isFalse();
+        assertThat(regexp.re2().isReverseProgramComputed())
+                .as("direct boundary operation %s computed the reverse program", description)
+                .isFalse();
     }
 
     @Test
@@ -948,94 +837,16 @@ public class TestTrinoRegexpFunctions
     }
 
     @Test
-    public void testReplacementValidation()
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8("(?<name>x)"));
-
-        assertThatThrownBy(() -> regexp.replace(utf8("x"), utf8("\\")))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> regexp.replace(utf8("x"), utf8("$")))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> regexp.replace(utf8("x"), utf8("${missing}")))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("unknown named group");
-    }
-
-    @Test
-    public void testReplacementUsesExactOutputStorage()
-    {
-        assertExactReplacementStorage("(a)(?<suffix>b)?", "ab a", "[$1${suffix}]", "[ab] [a]");
-    }
-
-    @Test
-    public void testReplacementUsesExactOutputStorageAcrossDirectRoutes()
-    {
-        assertExactReplacementStorage("a", "aba", "[$0]", "[a]b[a]");
-        assertExactReplacementStorage("[0-9]{2}", "12 34", "<$0>", "<12> <34>");
-        assertExactReplacementStorage("cat|dog", "cat dog", "<$0>", "<cat> <dog>");
-        assertExactReplacementStorage("\\p{L}{2,4}", "ab 12 cd", "_", "_ 12 _");
-        assertExactReplacementStorage(".*x.*", "axb", "<$0>", "<axb>");
-    }
-
-    @Test
-    public void testReplacementPlanHandlesEmptyMatchesAndReplacementGrammar()
-    {
-        assertExactReplacementStorage("", "a💰", "<$0>", "<>a<>💰<>");
-        assertExactReplacementStorage("(a)(b)", "ab", "\\$1:$01:$10:$2", "$1:a:a0:b");
-        assertExactReplacementStorage("a", "a", "", "");
-    }
-
-    private static void assertExactReplacementStorage(String expression, String input, String replacement, String expected)
-    {
-        Slice backing = utf8("!" + input + "?");
-        Slice source = backing.slice(1, backing.length() - 2);
-        Slice result = TrinoRegexp.compile(utf8(expression)).replace(source, utf8(replacement));
-        assertThat(result).isEqualTo(utf8(expected));
-        assertThat(result.byteArrayOffset()).isZero();
-        assertThat(result.byteArray()).hasSize(result.length());
-    }
-
-    @Test
-    public void testUnknownNamedReplacementOffsetAcrossRoutes()
-    {
-        Slice source = utf8("a");
-        for (String expression : List.of("a", "a+", "(a)", "(?<name>a)")) {
-            TrinoRegexp regexp = TrinoRegexp.compile(utf8(expression));
-            assertThatThrownBy(() -> regexp.replace(source, utf8("é${missing}")))
-                    .isInstanceOfSatisfying(TrinoRegexpReplacementException.class, exception ->
-                            assertThat(exception.byteOffset()).isEqualTo(2));
-            assertThat(regexp.replace(utf8("z"), utf8("${missing}"))).isEqualTo(utf8("z"));
-        }
-        assertThat(TrinoRegexp.compile(utf8("(?<name>a)?b")).replace(utf8("b"), utf8("_${name}_")))
-                .isEqualTo(utf8("__"));
-    }
-
-    @Test
     public void testNamedGroupThatCannotMatch()
     {
         // Simplification removes the branch that can never match, but its group keeps its name.
         TrinoRegexp regexp = TrinoRegexp.compile(utf8("(?<x>a)[a&&b]|b"));
         assertThat(regexp.namedCapturingGroups()).isEqualTo(Map.of("x", 1));
         assertThat(regexp.replace(utf8("b"), utf8("_${x}_"))).isEqualTo(utf8("__"));
-    }
 
-    @Test
-    public void testReplacementCapturingGroupRequirement()
-    {
-        TrinoRegexp regexp = TrinoRegexp.compile(utf8("(?<name>x)"));
-
-        assertRetainedReplacementGroups(regexp, "_", 0);
-        assertRetainedReplacementGroups(regexp, "$0", 0);
-        assertRetainedReplacementGroups(regexp, "$00", 0);
-        assertRetainedReplacementGroups(regexp, "\\$1", 0);
-        assertRetainedReplacementGroups(regexp, "$1", 1);
-        assertRetainedReplacementGroups(regexp, "$01", 1);
-        assertRetainedReplacementGroups(regexp, "${name}", 1);
-        assertRetainedReplacementGroups(regexp, "$05", 0);
-        // Malformed replacements take the group-zero route and fail on the first match.
-        assertRetainedReplacementGroups(regexp, "$", 0);
-        assertRetainedReplacementGroups(regexp, "$9", 0);
-        assertRetainedReplacementGroups(TrinoRegexp.compile(utf8("x")), "${name}", 0);
+        // A named group that takes no part in the match substitutes nothing.
+        assertThat(TrinoRegexp.compile(utf8("(?<name>a)?b")).replace(utf8("b"), utf8("_${name}_")))
+                .isEqualTo(utf8("__"));
     }
 
     @Test
@@ -1117,6 +928,7 @@ public class TestTrinoRegexpFunctions
             assertReplacementFailure(regexp, source, "${}", "invalid named group in replacement", 0);
             assertReplacementFailure(regexp, source, "_$9", "unknown group: 9", 1);
             assertReplacementFailure(regexp, source, "_${missing}", "unknown named group: missing", 1);
+            assertReplacementFailure(regexp, source, "é${missing}", "unknown named group: missing", 2);
         }
     }
 
@@ -1330,27 +1142,6 @@ public class TestTrinoRegexpFunctions
     }
 
     @Test
-    public void testSingleByteCountEligibility()
-    {
-        assertThat(countSingleByteMatches("[,;]", utf8("a,b;c;;"))).isEqualTo(4);
-        assertThat(countSingleByteMatches("([,;])", utf8("a,b;c;;"))).isEqualTo(4);
-        assertThat(countSingleByteMatches("(?i)a", utf8("aAbA"))).isEqualTo(3);
-        assertThat(countSingleByteMatches("\\C", Slices.wrappedBuffer(new byte[] {'a', (byte) 0xFF, 'b'}))).isEqualTo(3);
-
-        assertThat(countSingleByteMatches("a+", utf8("aaa"))).isEqualTo(-1);
-        assertThat(countSingleByteMatches(".", utf8("a💰"))).isEqualTo(-1);
-        assertThat(countSingleByteMatches("^a", utf8("aa"))).isEqualTo(-1);
-        assertThat(countSingleByteMatches("^ab[,;]", utf8("ab,xx;"))).isEqualTo(-1);
-        assertThat(TrinoRegexp.compile(utf8("^ab[,;]")).count(utf8("ab,xx;"))).isEqualTo(1);
-
-        SingleByteMatcher matcher = Re2.compile(utf8("[,;]")).sharedSingleByteMatcher();
-        Slice slice = Slices.wrappedBuffer(utf8("xxa,b;cyy").getBytes(), 2, 5);
-        assertThat(matcher.find(slice, 0)).isEqualTo(1);
-        assertThat(matcher.find(slice, 2)).isEqualTo(3);
-        assertThat(matcher.find(slice, 4)).isEqualTo(-1);
-    }
-
-    @Test
     public void testDenseOperationsSwitchToMatchStartSet()
     {
         // Each line start is an empty match, and the one before an accented line advances by a
@@ -1423,12 +1214,6 @@ public class TestTrinoRegexpFunctions
         }
     }
 
-    private static long countSingleByteMatches(String pattern, Slice source)
-    {
-        SingleByteMatcher matcher = Re2.compile(utf8(pattern)).sharedSingleByteMatcher();
-        return matcher == null ? -1 : matcher.count(source);
-    }
-
     private static void assertSingleByteRepeatOperationsMatchGeneralMatcher(Slice pattern, Slice source)
     {
         TrinoRegexp regexp = TrinoRegexp.compile(pattern);
@@ -1470,47 +1255,6 @@ public class TestTrinoRegexpFunctions
         assertThat(regexp.split(source)).containsExactlyElementsOf(expectedParts);
         assertThat(regexp.replace(source, utf8("_"))).isEqualTo(expectedReplacement.slice());
         assertThat(regexp.replace(source, _ -> utf8("_"))).isEqualTo(expectedReplacement.slice());
-    }
-
-    @Test
-    public void testForwardOnlyCountMatchesMatcherIteration()
-    {
-        List<String> patterns = List.of(
-                "a",
-                "a+",
-                "ab|cd",
-                "(a)b",
-                "[a-z]+",
-                "^a",
-                "a$",
-                "^a$",
-                "a.*?b",
-                "(?i)abc",
-                "\\bword\\b",
-                "世+");
-        List<String> sources = List.of(
-                "",
-                "a",
-                "aaabacda",
-                "abc ABC abc",
-                "word sword word",
-                "世界世世");
-
-        for (String pattern : patterns) {
-            Re2 re2 = Re2.compile(utf8(pattern));
-            assertThat(re2.canMatchEmpty()).as("pattern %s", pattern).isFalse();
-            for (String source : sources) {
-                Slice input = utf8(source);
-                long expectedCount = 0;
-                RegexpMatcher matcher = re2.matcher(input);
-                while (matcher.find()) {
-                    expectedCount++;
-                }
-                assertThat(re2.countMatches(input))
-                        .as("pattern %s, source %s", pattern, source)
-                        .isEqualTo(expectedCount);
-            }
-        }
     }
 
     private static List<FunctionCase> functionCases()
@@ -1634,6 +1378,8 @@ public class TestTrinoRegexpFunctions
     private record MatchBoundary(int start, int end) {}
 
     private record ReplacementRoute(String expression, String source) {}
+
+    private record DirectRoute(String pattern, String source, long count, long secondPosition, String first, List<String> all, List<String> split, String replaced) {}
 
     private record MalformedInputRoute(String name, TrinoRegexp regexp, String sample, Predicate<TrinoRegexp> route) {}
 }

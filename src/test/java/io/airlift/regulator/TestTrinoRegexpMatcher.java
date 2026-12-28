@@ -13,12 +13,7 @@
  */
 package io.airlift.regulator;
 
-import io.airlift.jcodings.specific.NonStrictUTF8Encoding;
-import io.airlift.joni.Matcher;
-import io.airlift.joni.Option;
 import io.airlift.joni.Regex;
-import io.airlift.joni.Region;
-import io.airlift.joni.Syntax;
 import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
 
@@ -27,7 +22,9 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
-import static io.airlift.slice.SliceUtf8.lengthOfCodePointFromStartByte;
+import static io.airlift.regulator.TestingTrinoJoni.group;
+import static io.airlift.regulator.TestingTrinoJoni.joniMatches;
+import static io.airlift.regulator.TestingTrinoJoni.joniPattern;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
@@ -68,47 +65,35 @@ public class TestTrinoRegexpMatcher
                 "(?m)^a$",
                 "(?<word>a+)(b)?",
                 NOQA)) {
-            Slice pattern = utf8Slice(expression);
-            Regex joni = new Regex(pattern.getBytes(), 0, pattern.length(), Option.DEFAULT, NonStrictUTF8Encoding.INSTANCE, Syntax.Java);
-            TrinoRegexp compiled = TrinoRegexp.compile(pattern);
+            Regex joni = joniPattern(expression);
+            TrinoRegexp compiled = TrinoRegexp.compile(utf8Slice(expression));
             for (int retainedGroups : new int[] {0, joni.numberOfCaptures()}) {
                 TrinoRegexpMatcher actual = compiled.matcher(EMPTY_SLICE, retainedGroups);
                 for (String text : List.of("", "x", "foobarfoo", "abcab", "a\nb\na\n", "éé💰ab", "💰\n", "!12:34:?", "δ2026-09-12💰2025-01-01", "x = 1  # noqa: E501, W2")) {
                     Slice source = utf8Slice("padding" + text).slice(7, utf8Slice(text).length());
                     actual.reset(source);
                     assertThat(actual.groupCount()).isEqualTo(retainedGroups);
-                    int base = source.byteArrayOffset();
-                    Matcher expected = joni.matcher(source.byteArray(), base, base + source.length());
-                    int next = 0;
-                    int lastMatchEnd = 0;
-                    while (next <= source.length() && expected.search(base + next, base + source.length(), Option.DEFAULT) >= 0) {
-                        assertThat(actual.find()).as("%s on %s at %s", expression, text, next).isTrue();
-                        Region groups = expected.getEagerRegion();
+                    List<int[]> expected = joniMatches(joni, source);
+                    for (int[] match : expected) {
+                        assertThat(actual.find()).as("%s on %s at %s", expression, text, match[0]).isTrue();
                         for (int group = 0; group <= retainedGroups; group++) {
-                            assertThat(actual.start(group)).isEqualTo(groups.beg[group]);
-                            assertThat(actual.end(group)).isEqualTo(groups.end[group]);
-                            assertThat(actual.matched(group)).isEqualTo(groups.beg[group] >= 0);
-                            assertThat(actual.group(group)).isEqualTo(groups.beg[group] < 0 ? null :
-                                    source.slice(groups.beg[group], groups.end[group] - groups.beg[group]));
+                            assertThat(actual.start(group)).isEqualTo(match[2 * group]);
+                            assertThat(actual.end(group)).isEqualTo(match[2 * group + 1]);
+                            assertThat(actual.matched(group)).isEqualTo(match[2 * group] >= 0);
+                            assertThat(actual.group(group)).isEqualTo(group(source, match, group));
                         }
-                        assertThat(actual.start()).isEqualTo(expected.getBegin());
-                        assertThat(actual.end()).isEqualTo(expected.getEnd());
                         assertThat(actual.group()).isEqualTo(actual.group(0));
-                        next = expected.getEnd();
-                        lastMatchEnd = next;
-                        if (expected.getBegin() == next) {
-                            next += next < source.length() ? lengthOfCodePointFromStartByte(source.getByte(next)) : 1;
-                        }
                     }
                     assertThat(actual.find()).isFalse();
                     assertThatThrownBy(actual::start).isInstanceOf(IllegalStateException.class);
                     // After a failure, the next find searches again from the end of the last match,
                     // except that a terminal empty match is returned once.
-                    boolean retried = next <= source.length() && expected.search(base + lastMatchEnd, base + source.length(), Option.DEFAULT) >= 0;
-                    assertThat(actual.find()).as("%s on %s after failure", expression, text).isEqualTo(retried);
-                    if (retried) {
-                        assertThat(actual.start()).isEqualTo(expected.getBegin());
-                        assertThat(actual.end()).isEqualTo(expected.getEnd());
+                    int[] last = expected.isEmpty() ? null : expected.getLast();
+                    List<int[]> retried = last == null || last[0] == source.length() ? List.of() : joniMatches(joni, source, last[1], source.length());
+                    assertThat(actual.find()).as("%s on %s after failure", expression, text).isEqualTo(!retried.isEmpty());
+                    if (!retried.isEmpty()) {
+                        assertThat(actual.start()).isEqualTo(retried.getFirst()[0]);
+                        assertThat(actual.end()).isEqualTo(retried.getFirst()[1]);
                     }
                 }
             }
@@ -218,12 +203,9 @@ public class TestTrinoRegexpMatcher
     public void testDeferredEngineMatcherState()
     {
         TrinoRegexp regexp = TrinoRegexp.compile(utf8Slice(NOQA));
-        Regex joni = new Regex(utf8Slice(NOQA).getBytes(), 0, utf8Slice(NOQA).length(), Option.DEFAULT, NonStrictUTF8Encoding.INSTANCE, Syntax.Java);
         Slice miss = utf8Slice("x = 1  # comment");
         Slice hit = utf8Slice("x = 1  # NoQa:E501, W291 tail");
-        Matcher expected = joni.matcher(hit.getBytes());
-        assertThat(expected.search(0, hit.length(), Option.DEFAULT)).isNotNegative();
-        Region groups = expected.getEagerRegion();
+        int[] groups = joniMatches(joniPattern(NOQA), hit).getFirst();
         for (int retainedGroups : new int[] {2, regexp.capturingGroupCount()}) {
             // Failed finds, and each accessor called first on a new matcher, behave as on a built
             // matcher.
@@ -251,9 +233,9 @@ public class TestTrinoRegexpMatcher
             assertThat(reused.find()).isTrue();
             assertThat(reused.defersEngineMatcherForDiagnostics()).isFalse();
             for (int group = 0; group <= retainedGroups; group++) {
-                assertThat(reused.start(group)).isEqualTo(groups.beg[group]);
-                assertThat(reused.end(group)).isEqualTo(groups.end[group]);
-                assertThat(reused.group(group)).isEqualTo(groups.beg[group] < 0 ? null : hit.slice(groups.beg[group], groups.end[group] - groups.beg[group]));
+                assertThat(reused.start(group)).isEqualTo(groups[2 * group]);
+                assertThat(reused.end(group)).isEqualTo(groups[2 * group + 1]);
+                assertThat(reused.group(group)).isEqualTo(group(hit, groups, group));
             }
             assertThatThrownBy(() -> reused.start(retainedGroups + 1)).isInstanceOf(IllegalArgumentException.class);
             assertThat(reused.find()).isFalse();

@@ -19,7 +19,6 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -28,6 +27,7 @@ import java.util.Map;
 import java.util.Random;
 
 import static io.airlift.regulator.CompiledPattern.DFA_QUIT_STREAK_LIMIT;
+import static io.airlift.regulator.TestingEngineAgreement.truncatedLeads;
 import static io.airlift.regulator.TestingPatternShapes.compileAtSmallestBudget;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -633,19 +633,6 @@ public class TestRustRegexp
             spans.add(matcher.start() + "-" + matcher.end());
         }
         return spans;
-    }
-
-    // The UTF-8 bytes of `text`, with each # replaced by 0xD0, the lead of a Cyrillic letter, with
-    // no continuation byte after it.
-    private static Slice truncatedLeads(String text)
-    {
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        for (int index = 0; index < bytes.length; index++) {
-            if (bytes[index] == '#') {
-                bytes[index] = (byte) 0xD0;
-            }
-        }
-        return Slices.wrappedBuffer(bytes);
     }
 
     private static Prog compileRustProgram(String pattern, RustRegexp.Options options, boolean reversed)

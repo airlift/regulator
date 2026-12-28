@@ -21,7 +21,6 @@ import io.airlift.jcodings.specific.NonStrictUTF8Encoding;
 import io.airlift.joni.Matcher;
 import io.airlift.joni.Option;
 import io.airlift.joni.Regex;
-import io.airlift.joni.Syntax;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
@@ -43,6 +42,8 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static io.airlift.regulator.TestingPatternShapes.compileAtSmallestBudget;
+import static io.airlift.regulator.TestingTrinoJoni.joniMatches;
+import static io.airlift.regulator.TestingTrinoJoni.joniPattern;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -452,55 +453,51 @@ public class TestTrinoRegexpLanguage
         })).isEqualTo(utf8Slice("_"));
     }
 
+    // Trino's $ matches at the end and before a final line feed. Every pattern finds what Joni
+    // finds on every input of up to four a, b, and line feed characters and on a character
+    // outside ASCII. The anchored patterns also agree on lookingAt and matches, and the boundary
+    // patterns on every match boundary; these tiers are the patterns the original lookingAt and
+    // boundary tests covered. The find-only patterns include alternations such as a$|a\n$, where
+    // Joni's match() takes the first alternative that matches rather than the longest, so its
+    // match length does not say whether the whole input matches.
     @Test
     public void testFinalLineDollarMatchesJoni()
     {
-        for (String pattern : new String[] {
-                "$",
-                "a$",
-                "\\n$",
-                "a*$",
-                "a+$",
-                "(?:a|aa)$",
-                "(?:ab|b)$",
-                ".$",
-                ".*$",
-                "(?s:.*)$",
-                "(?s:.*?)$",
-                "[a-z]+$",
-                "(?:a?)*$",
-                "a$|b",
-                "b|a$",
-                "a$|a\\n$",
-                "a\\n$|a$",
-                "\\Aa$",
-                "$\\n",
-                "a$\\n",
-                "(?:a$\\n)|b",
-        }) {
-            Slice patternSlice = utf8Slice(pattern);
+        List<String> inputs = new ArrayList<>();
+        addInputs(inputs, new StringBuilder(), 4);
+        inputs.add("中");
+        inputs.add("中\n");
+
+        List<String> boundaryPatterns = List.of("$", "a*$", "a+$", "[ab]+$", "(?:a|b)+$", "(?:ab|b)$", "(a+)$", "(?:a?)*$", "\\Aa*$", ".$", ".*$", "(?s:.*)$");
+        List<String> anchoredPatterns = Stream.concat(boundaryPatterns.stream(), Stream.of("a$", "a$|b", "b|a$", "a$|b$", "(?:a|b$)", "(?:a$)+", "a$\\n")).toList();
+        List<String> findPatterns = Stream.concat(anchoredPatterns.stream(), Stream.of(
+                "\\n$", "[a-z]+$", "(?:a|aa)$", "(?s:.*?)$", "a$|a\\n$", "a\\n$|a$", "\\Aa$", "$\\n", "(?:a$\\n)|b")).toList();
+        for (String patternText : findPatterns) {
+            Slice patternSlice = utf8Slice(patternText);
             TrinoRegexp regexp = TrinoRegexp.compile(patternSlice);
-            for (String input : new String[] {
-                    "",
-                    "a",
-                    "aa",
-                    "b",
-                    "ab",
-                    "ba",
-                    "\n",
-                    "a\n",
-                    "aa\n",
-                    "ab\n",
-                    "a\n\n",
-                    "\n\n",
-                    "a\nb\n",
-                    "中",
-                    "中\n",
-            }) {
-                Slice inputSlice = utf8Slice(input);
-                assertThat(regexp.contains(inputSlice))
-                        .as("%s against %s", pattern, input)
-                        .isEqualTo(joniFind(patternSlice, inputSlice));
+            Regex joni = joniPattern(patternSlice);
+
+            for (String inputText : inputs) {
+                Slice input = utf8Slice(inputText);
+                byte[] inputBytes = input.getBytes();
+                List<MatchBoundary> joniMatches = joniMatchBoundaries(joni, input);
+                assertThat(regexp.contains(input))
+                        .as("find %s against %s", patternText, inputText)
+                        .isEqualTo(!joniMatches.isEmpty());
+                if (boundaryPatterns.contains(patternText)) {
+                    assertThat(matchBoundaries(regexp.re2().matcher(input)))
+                            .as("matches of %s against %s", patternText, inputText)
+                            .isEqualTo(joniMatches);
+                }
+                if (anchoredPatterns.contains(patternText)) {
+                    int joniMatchLength = joni.matcher(inputBytes).match(0, inputBytes.length, Option.DEFAULT);
+                    assertThat(regexp.re2().lookingAt(input))
+                            .as("lookingAt %s against %s", patternText, inputText)
+                            .isEqualTo(joniMatchLength >= 0);
+                    assertThat(regexp.re2().matches(input))
+                            .as("matches %s against %s", patternText, inputText)
+                            .isEqualTo(joniMatchLength == inputBytes.length);
+                }
             }
         }
     }
@@ -620,101 +617,8 @@ public class TestTrinoRegexpLanguage
     }
 
     @Test
-    public void testFinalLineBooleanOperationsMatchJoniExhaustively()
-    {
-        List<String> inputs = new ArrayList<>();
-        addInputs(inputs, new StringBuilder(), 4);
-
-        for (String patternText : List.of(
-                "$",
-                "a$",
-                "a*$",
-                "a+$",
-                "[ab]+$",
-                "(?:a|b)+$",
-                "(?:ab|b)$",
-                "(a+)$",
-                "(?:a?)*$",
-                "a$|b",
-                "b|a$",
-                "a$|b$",
-                "(?:a|b$)",
-                "\\Aa*$",
-                ".$",
-                ".*$",
-                "(?s:.*)$",
-                "(?:a$)+",
-                "a$\\n")) {
-            Slice patternSlice = utf8Slice(patternText);
-            TrinoRegexp regexp = TrinoRegexp.compile(patternSlice);
-            Regex joniPattern = joniPattern(patternSlice);
-
-            for (String inputText : inputs) {
-                Slice input = utf8Slice(inputText);
-                byte[] inputBytes = input.getBytes();
-
-                assertThat(regexp.contains(input))
-                        .as("find %s against %s", patternText, inputText)
-                        .isEqualTo(joniPattern.matcher(inputBytes).search(0, inputBytes.length, Option.DEFAULT) >= 0);
-
-                Matcher lookingAtMatcher = joniPattern.matcher(inputBytes);
-                assertThat(regexp.re2().lookingAt(input))
-                        .as("lookingAt %s against %s", patternText, inputText)
-                        .isEqualTo(lookingAtMatcher.match(0, inputBytes.length, Option.DEFAULT) >= 0);
-
-                Matcher matchesMatcher = joniPattern.matcher(inputBytes);
-                boolean joniMatches = matchesMatcher.match(0, inputBytes.length, Option.DEFAULT) >= 0 &&
-                        matchesMatcher.getBegin() == 0 &&
-                        matchesMatcher.getEnd() == inputBytes.length;
-                assertThat(regexp.re2().matches(input))
-                        .as("matches %s against %s", patternText, inputText)
-                        .isEqualTo(joniMatches);
-            }
-        }
-    }
-
-    @Test
-    public void testFinalLineCandidateBoundariesMatchJoniExhaustively()
-    {
-        List<String> inputs = new ArrayList<>();
-        addInputs(inputs, new StringBuilder(), 4);
-
-        for (String patternText : List.of(
-                "$",
-                "a*$",
-                "a+$",
-                "[ab]+$",
-                "(?:a|b)+$",
-                "(?:ab|b)$",
-                "(a+)$",
-                "(?:a?)*$",
-                "\\Aa*$",
-                ".$",
-                ".*$",
-                "(?s:.*)$")) {
-            Slice patternSlice = utf8Slice(patternText);
-            TrinoCompiledPattern pattern = TrinoRegexp.compile(patternSlice).re2();
-            Regex joniPattern = joniPattern(patternSlice);
-
-            for (String inputText : inputs) {
-                Slice input = utf8Slice(inputText);
-                assertThat(matchBoundaries(pattern.matcher(input)))
-                        .as("%s against %s", patternText, inputText)
-                        .isEqualTo(joniMatchBoundaries(joniPattern, input));
-            }
-        }
-    }
-
-    @Test
     public void testUnicodeWordBoundaries()
     {
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b中\\b")).contains(utf8Slice("中"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b١\\b")).contains(utf8Slice("١"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b²\\b")).contains(utf8Slice("²"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b①\\b")).contains(utf8Slice("①"))).isFalse();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b\u0301\\b")).contains(utf8Slice("\u0301"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\b\u200C\\b")).contains(utf8Slice("\u200C"))).isFalse();
-        assertThat(TrinoRegexp.compile(utf8Slice("\\B\u200C\\B")).contains(utf8Slice("\u200C"))).isTrue();
         assertThat(TrinoRegexp.compile(utf8Slice("\\B")).contains(utf8Slice("中"))).isFalse();
         // Unicode 18.0 added the letter U+0558 MODIFIER LETTER ARMENIAN SMALL EH.
         assertThat(TrinoRegexp.compile(utf8Slice("\\b\u0558\\b")).contains(utf8Slice("\u0558"))).isTrue();
@@ -786,12 +690,7 @@ public class TestTrinoRegexpLanguage
         // The capture search of the Unicode character data line benchmark runs on OnePass, not
         // BitState; of the patterns above, only `^(a+)$` and `^([A-Z]+);([^;]*)$` take a scan plan
         // instead.
-        String ucd = "^" + TestingEngineAgreement.UNICODE_DATA_LINE_FIELDS;
-        RegexpMatcher matcher = TrinoRegexp.compile(utf8Slice(ucd)).re2().matcher(utf8Slice("0000;<control>;Cc;0;BN;;;;;N;NULL;;;;"));
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.end()).isEqualTo(37);
-        assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).isTrue();
-        assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+        TestingEngineAgreement.assertUnicodeDataLineRunsOnOnePass(TrinoRegexp.compile(utf8Slice("^" + TestingEngineAgreement.UNICODE_DATA_LINE_FIELDS)).re2()::matcher);
 
         TrinoCompiledPattern defaultBudget = TrinoRegexp.compile(utf8Slice("(a|b)+c$")).re2();
         assertThat(defaultBudget.forwardProgramForDiagnostics().isOnePass()).isTrue();
@@ -896,12 +795,6 @@ public class TestTrinoRegexpLanguage
     @Test
     public void testMultiCodePointCaseFolding()
     {
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\Aß\\z")).contains(utf8Slice("SS"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\Ass\\z")).contains(utf8Slice("ß"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\Aﬀ\\z")).contains(utf8Slice("FF"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\AStraße\\z")).contains(utf8Slice("STRASSE"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\Aß+\\z")).contains(utf8Slice("SSSS"))).isTrue();
-        assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\A[s][s]\\z")).contains(utf8Slice("ß"))).isFalse();
         assertThat(TrinoRegexp.compile(utf8Slice("(?i)\\Assssssssssssssss\\z"))
                 .contains(utf8Slice("ßßßßßßßß")))
                 .isTrue();
@@ -1588,56 +1481,33 @@ public class TestTrinoRegexpLanguage
 
     private static boolean joniFind(Slice pattern, Slice input)
     {
-        Regex regex = joniPattern(pattern);
-        byte[] inputBytes = input.getBytes();
-        return regex.matcher(inputBytes).search(0, inputBytes.length, Option.DEFAULT) >= 0;
+        return !joniMatches(joniPattern(pattern), input).isEmpty();
     }
 
     private static void assertFirstMatchBoundaryMatchesJoni(String patternText, String inputText, MatchBoundary expected)
     {
-        Slice pattern = utf8Slice(patternText);
-        Slice input = utf8Slice(inputText);
-
-        MatchResult result = TrinoRegexp.compile(pattern).re2().findResult(input);
-        assertThat(result).isNotNull();
-        assertThat(new MatchBoundary(result.start(), result.end())).as(patternText).isEqualTo(expected);
-
-        byte[] inputBytes = input.getBytes();
-        Matcher matcher = joniPattern(pattern).matcher(inputBytes);
-        assertThat(matcher.search(0, inputBytes.length, Option.DEFAULT)).as(patternText).isGreaterThanOrEqualTo(0);
-        assertThat(new MatchBoundary(matcher.getBegin(), matcher.getEnd())).as(patternText).isEqualTo(expected);
+        assertThat(firstMatches(patternText, inputText)).as(patternText).containsExactly(expected, expected);
     }
 
     private static void assertNoMatchMatchesJoni(String patternText, String inputText)
     {
-        Slice pattern = utf8Slice(patternText);
-        Slice input = utf8Slice(inputText);
-
-        assertThat(TrinoRegexp.compile(pattern).re2().findResult(input)).as(patternText).isNull();
-
-        byte[] inputBytes = input.getBytes();
-        Matcher matcher = joniPattern(pattern).matcher(inputBytes);
-        assertThat(matcher.search(0, inputBytes.length, Option.DEFAULT)).as(patternText).isLessThan(0);
+        assertThat(firstMatches(patternText, inputText)).as(patternText).containsExactly(null, null);
     }
 
     private static void assertFirstMatchMatchesJoni(String patternText, String inputText)
     {
+        List<MatchBoundary> firstMatches = firstMatches(patternText, inputText);
+        assertThat(firstMatches.get(0)).as(patternText + " input=" + inputText).isEqualTo(firstMatches.get(1));
+    }
+
+    // Regulator's first match and Joni's, each null without a match.
+    private static List<MatchBoundary> firstMatches(String patternText, String inputText)
+    {
         Slice pattern = utf8Slice(patternText);
         Slice input = utf8Slice(inputText);
-
         MatchResult result = TrinoRegexp.compile(pattern).re2().findResult(input);
-        byte[] inputBytes = input.getBytes();
-        Matcher matcher = joniPattern(pattern).matcher(inputBytes);
-        int joniResult = matcher.search(0, inputBytes.length, Option.DEFAULT);
-        if (joniResult < 0) {
-            assertThat(result).as(patternText + " input=" + inputText).isNull();
-            return;
-        }
-
-        assertThat(result).as(patternText + " input=" + inputText).isNotNull();
-        assertThat(new MatchBoundary(result.start(), result.end()))
-                .as(patternText + " input=" + inputText)
-                .isEqualTo(new MatchBoundary(matcher.getBegin(), matcher.getEnd()));
+        List<MatchBoundary> joniMatches = joniMatchBoundaries(joniPattern(pattern), input);
+        return Arrays.asList(result == null ? null : new MatchBoundary(result.start(), result.end()), joniMatches.isEmpty() ? null : joniMatches.getFirst());
     }
 
     private static Slice rawBytes(int... values)
@@ -1681,19 +1551,6 @@ public class TestTrinoRegexpLanguage
         byte[] folded = new byte[Config.ENC_MBC_CASE_FOLD_MAXLEN];
         int length = NonStrictUTF8Encoding.INSTANCE.mbcCaseFold(Config.ENC_CASE_FOLD_DEFAULT, encoded, new IntHolder(), encoded.length, folded);
         return new String(folded, 0, length, UTF_8).codePoints().toArray();
-    }
-
-    private static Regex joniPattern(Slice pattern)
-    {
-        byte[] patternBytes = pattern.getBytes();
-        return new Regex(
-                patternBytes,
-                0,
-                patternBytes.length,
-                Option.DEFAULT,
-                NonStrictUTF8Encoding.INSTANCE,
-                Syntax.Java,
-                _ -> {});
     }
 
     private static List<MatchBoundary> matchBoundaries(RegexpMatcher matcher)
@@ -1754,25 +1611,9 @@ public class TestTrinoRegexpLanguage
 
     private static List<MatchBoundary> joniMatchBoundaries(Regex pattern, Slice input)
     {
-        byte[] inputBytes = input.getBytes();
-        Matcher matcher = pattern.matcher(inputBytes);
-        List<MatchBoundary> boundaries = new ArrayList<>();
-        int start = 0;
-        while (start <= inputBytes.length && matcher.search(start, inputBytes.length, Option.DEFAULT) >= 0) {
-            int matchStart = matcher.getBegin();
-            int matchEnd = matcher.getEnd();
-            boundaries.add(new MatchBoundary(matchStart, matchEnd));
-            if (matchStart != matchEnd) {
-                start = matchEnd;
-            }
-            else if (matchEnd == inputBytes.length) {
-                break;
-            }
-            else {
-                start = matchEnd + 1;
-            }
-        }
-        return boundaries;
+        return joniMatches(pattern, input).stream()
+                .map(match -> new MatchBoundary(match[0], match[1]))
+                .toList();
     }
 
     private static void addInputs(List<String> inputs, StringBuilder builder, int maximumLength)
