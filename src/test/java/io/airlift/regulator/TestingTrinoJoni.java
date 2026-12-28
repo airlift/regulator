@@ -34,7 +34,6 @@ import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePointFromStartByte;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -210,8 +209,15 @@ final class TestingTrinoJoni
     /// Compiles `expression` as Trino compiles a pattern with Joni.
     public static Regex joniPattern(String expression)
     {
-        byte[] pattern = expression.getBytes(UTF_8);
-        return new Regex(pattern, 0, pattern.length, Option.DEFAULT, NonStrictUTF8Encoding.INSTANCE, Syntax.Java);
+        return joniPattern(utf8Slice(expression));
+    }
+
+    /// Compiles the bytes of `pattern`, which need not be UTF-8, as Trino compiles a pattern
+    /// with Joni, without printing Joni's warnings.
+    public static Regex joniPattern(Slice pattern)
+    {
+        byte[] bytes = pattern.getBytes();
+        return new Regex(bytes, 0, bytes.length, Option.DEFAULT, NonStrictUTF8Encoding.INSTANCE, Syntax.Java, _ -> {});
     }
 
     /// Compares every public operation of `regexp` on each source with the matches, as
@@ -327,11 +333,19 @@ final class TestingTrinoJoni
     /// from the previous match end as Trino's Joni functions do.
     public static List<int[]> joniMatches(Regex oracle, Slice source)
     {
+        return joniMatches(oracle, source, 0, source.length());
+    }
+
+    /// Returns the Joni matches that start and end from `regionStart` to `regionEnd` of
+    /// `source`, as [#joniMatches(Regex,Slice)] does, with `^`, `$`, and `\b` seeing the text
+    /// around the region.
+    public static List<int[]> joniMatches(Regex oracle, Slice source, int regionStart, int regionEnd)
+    {
         int base = source.byteArrayOffset();
         Matcher matcher = oracle.matcher(source.byteArray(), base, base + source.length());
         List<int[]> matches = new ArrayList<>();
-        int next = 0;
-        while (next <= source.length() && matcher.search(base + next, base + source.length(), Option.DEFAULT) >= 0) {
+        int next = regionStart;
+        while (next <= regionEnd && matcher.search(base + next, base + regionEnd, Option.DEFAULT) >= 0) {
             Region region = matcher.getEagerRegion();
             int[] match = new int[2 * (oracle.numberOfCaptures() + 1)];
             for (int group = 0; group <= oracle.numberOfCaptures(); group++) {
@@ -341,10 +355,18 @@ final class TestingTrinoJoni
             matches.add(match);
             next = matcher.getEnd();
             if (matcher.getBegin() == next) {
-                next += next < source.length() ? lengthOfCodePointFromStartByte(source.getByte(next)) : 1;
+                next += next < source.length() ? emptyMatchAdvance(source.getByte(next)) : 1;
             }
         }
         return matches;
+    }
+
+    // After an empty match, the search moves past the code point a lead byte starts, or one byte
+    // past a byte that starts none.
+    private static int emptyMatchAdvance(byte next)
+    {
+        int unsigned = next & 0xFF;
+        return (unsigned >= 0x80 && unsigned < 0xC0) || unsigned >= 0xF8 ? 1 : lengthOfCodePointFromStartByte(next);
     }
 
     public static Slice group(Slice source, int[] match, int group)

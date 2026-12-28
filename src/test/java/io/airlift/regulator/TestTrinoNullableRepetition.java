@@ -13,12 +13,6 @@
  */
 package io.airlift.regulator;
 
-import io.airlift.jcodings.specific.NonStrictUTF8Encoding;
-import io.airlift.joni.Matcher;
-import io.airlift.joni.Option;
-import io.airlift.joni.Regex;
-import io.airlift.joni.Region;
-import io.airlift.joni.Syntax;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
@@ -27,6 +21,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static io.airlift.regulator.TestingTrinoJoni.joniMatches;
+import static io.airlift.regulator.TestingTrinoJoni.joniPattern;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -86,7 +82,7 @@ public class TestTrinoNullableRepetition
             }) {
                 assertThat(regulatorMatches(pattern, input))
                         .as("%s against %s", pattern, input)
-                        .isEqualTo(joniMatches(pattern, input));
+                        .isEqualTo(joniSnapshots(pattern, input));
             }
         }
     }
@@ -101,7 +97,7 @@ public class TestTrinoNullableRepetition
         assertThat(regexp.extractAll(input)).containsExactly(utf8Slice("ba"), utf8Slice("a"));
         assertThat(regexp.extractAll(input, 1)).containsExactly(Slices.EMPTY_SLICE, Slices.EMPTY_SLICE);
 
-        List<MatchSnapshot> joniMatches = joniMatches(pattern, input);
+        List<MatchSnapshot> joniMatches = joniSnapshots(pattern, input);
         assertThat(joniMatches).hasSize(1);
         assertThat(joniMatches.get(0).groups[0]).isEqualTo(0);
         assertThat(joniMatches.get(0).groups[1]).isEqualTo(3);
@@ -140,7 +136,7 @@ public class TestTrinoNullableRepetition
                     }) {
                         assertThat(regulatorMatches(pattern, input))
                                 .as("%s against %s", pattern, input)
-                                .isEqualTo(joniMatches(pattern, input));
+                                .isEqualTo(joniSnapshots(pattern, input));
                     }
                 }
             }
@@ -166,7 +162,7 @@ public class TestTrinoNullableRepetition
                     String pattern = template.formatted("(?:");
                     String oracle = template.formatted(innerGroup);
                     for (Slice input : new Slice[] {utf8Slice(""), utf8Slice("aa"), utf8Slice("aab")}) {
-                        assertThat(regulatorMatches(pattern, input)).as("%s against %s", pattern, input).isEqualTo(joniMatches(oracle, input));
+                        assertThat(regulatorMatches(pattern, input)).as("%s against %s", pattern, input).isEqualTo(joniSnapshots(oracle, input));
                     }
                 }
             }
@@ -228,7 +224,7 @@ public class TestTrinoNullableRepetition
             for (Slice input : new Slice[] {utf8Slice("aaa"), utf8Slice("aaaa"), utf8Slice("aba"), utf8Slice("ééé")}) {
                 assertThat(regulatorMatches(pattern, input))
                         .as("%s against %s", pattern, input)
-                        .isEqualTo(joniMatches(pattern, input));
+                        .isEqualTo(joniSnapshots(pattern, input));
             }
         }
 
@@ -251,7 +247,7 @@ public class TestTrinoNullableRepetition
         assertThat(finalLineRegexp.extract(source)).isEqualTo(utf8Slice("aaa"));
 
         assertThat(regulatorMatches("^x(?:a+?){2,}", utf8Slice("xaaa")))
-                .isEqualTo(joniMatches("^x(?:a+?){2,}", utf8Slice("xaaa")));
+                .isEqualTo(joniSnapshots("^x(?:a+?){2,}", utf8Slice("xaaa")));
     }
 
     @Test
@@ -260,15 +256,15 @@ public class TestTrinoNullableRepetition
         Slice backing = utf8Slice("!aab?");
         Slice input = Slices.wrappedBuffer(backing.byteArray(), backing.byteArrayOffset() + 1, 3);
         assertThat(regulatorMatches("(?:(a?)|(b))*", input))
-                .isEqualTo(joniMatches("(?:(a?)|(b))*", input));
+                .isEqualTo(joniSnapshots("(?:(a?)|(b))*", input));
 
         Slice regionInput = utf8Slice("!éaab?");
         assertThat(regulatorMatches("(?:(a?)|(b))*", regionInput, 3, 6))
-                .isEqualTo(joniMatches("(?:(a?)|(b))*", regionInput, 3, 6));
+                .isEqualTo(joniSnapshots("(?:(a?)|(b))*", regionInput, 3, 6));
 
         Slice assertionRegion = utf8Slice("!ab?");
         assertThat(regulatorMatches("a(?:\\b)*b", assertionRegion, 1, 3))
-                .isEqualTo(joniMatches("a(?:\\b)*b", assertionRegion, 1, 3));
+                .isEqualTo(joniSnapshots("a(?:\\b)*b", assertionRegion, 1, 3));
     }
 
     @Test
@@ -308,7 +304,7 @@ public class TestTrinoNullableRepetition
                 true))
                 .isZero();
         assertThat(regulatorMatches("((?:a?|b)*)", input, 512, input.length()))
-                .isEqualTo(joniMatches("((?:a?|b)*)", input, 512, input.length()));
+                .isEqualTo(joniSnapshots("((?:a?|b)*)", input, 512, input.length()));
     }
 
     @Test
@@ -355,53 +351,16 @@ public class TestTrinoNullableRepetition
         return matches;
     }
 
-    private static List<MatchSnapshot> joniMatches(String pattern, Slice input)
+    private static List<MatchSnapshot> joniSnapshots(String pattern, Slice input)
     {
-        return joniMatches(pattern, input, 0, input.length());
+        return joniSnapshots(pattern, input, 0, input.length());
     }
 
-    private static List<MatchSnapshot> joniMatches(String pattern, Slice input, int regionStart, int regionEnd)
+    private static List<MatchSnapshot> joniSnapshots(String pattern, Slice input, int regionStart, int regionEnd)
     {
-        byte[] patternBytes = utf8Slice(pattern).getBytes();
-        Regex regex = new Regex(
-                patternBytes,
-                0,
-                patternBytes.length,
-                Option.DEFAULT,
-                NonStrictUTF8Encoding.INSTANCE,
-                Syntax.Java,
-                _ -> {});
-        byte[] inputBytes = input.getBytes();
-        Matcher matcher = regex.matcher(inputBytes);
-        List<MatchSnapshot> matches = new ArrayList<>();
-        int start = regionStart;
-        while (start <= regionEnd && matcher.search(start, regionEnd, Option.DEFAULT) >= 0) {
-            Region region = matcher.getRegion();
-            int[] groups;
-            if (region == null) {
-                groups = new int[] {matcher.getBegin(), matcher.getEnd()};
-            }
-            else {
-                groups = new int[region.numRegs * 2];
-                for (int group = 0; group < region.numRegs; group++) {
-                    groups[group * 2] = region.beg[group];
-                    groups[group * 2 + 1] = region.end[group];
-                }
-            }
-            matches.add(new MatchSnapshot(groups));
-            int matchStart = matcher.getBegin();
-            int matchEnd = matcher.getEnd();
-            if (matchStart != matchEnd) {
-                start = matchEnd;
-            }
-            else if (matchEnd == regionEnd) {
-                break;
-            }
-            else {
-                start = matchEnd + Utf8.decodedWidth(Utf8.decode(inputBytes, matchEnd, inputBytes.length));
-            }
-        }
-        return matches;
+        return joniMatches(joniPattern(pattern), input, regionStart, regionEnd).stream()
+                .map(MatchSnapshot::new)
+                .toList();
     }
 
     private record MatchSnapshot(int[] groups)

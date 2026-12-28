@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -35,6 +36,31 @@ final class TestingEngineAgreement
     static final String UNICODE_DATA_LINE_FIELDS = "([A-Z0-9]+);([^;]+);([^;]+);([0-9]+);([^;]+);([^;]*);([0-9]*);([0-9]*);([-0-9/]*);([YN]);([^;]*);([^;]*);([^;]*);([^;]*);([^;]*)$";
 
     private TestingEngineAgreement() {}
+
+    /// The capture search of the Unicode character data line benchmark runs on OnePass, not
+    /// BitState: `matcher` returns a matcher of `^` and [#UNICODE_DATA_LINE_FIELDS] in one
+    /// language.
+    static void assertUnicodeDataLineRunsOnOnePass(Function<Slice, RegexpMatcher> matcher)
+    {
+        RegexpMatcher found = matcher.apply(Slices.utf8Slice("0000;<control>;Cc;0;BN;;;;;N;NULL;;;;"));
+        assertThat(found.find()).isTrue();
+        assertThat(found.end()).isEqualTo(37);
+        assertThat(found.onePassWorkspaceInitializedForDiagnostics()).isTrue();
+        assertThat(found.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+    }
+
+    /// The UTF-8 bytes of `text`, with each # replaced by 0xD0, the lead of a Cyrillic letter,
+    /// with no continuation byte after it.
+    static Slice truncatedLeads(String text)
+    {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        for (int index = 0; index < bytes.length; index++) {
+            if (bytes[index] == '#') {
+                bytes[index] = (byte) 0xD0;
+            }
+        }
+        return Slices.wrappedBuffer(bytes);
+    }
 
     /// Returns every text of up to four bytes over `alphabet`.
     static List<byte[]> shortTexts(byte... alphabet)

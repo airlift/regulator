@@ -14,7 +14,6 @@
 package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
-import io.airlift.slice.Slices;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -28,6 +27,7 @@ import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.airlift.regulator.TestingEngineAgreement.truncatedLeads;
 import static io.airlift.slice.Slices.utf8Slice;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -311,12 +311,7 @@ public class TestJavaRegexp
         // The capture search of the Unicode character data line benchmark runs on OnePass, not
         // BitState; of the patterns above, only `^(a+)$` and `^([A-Z]+);([^;]*)$` take a scan plan
         // instead.
-        String ucd = "^" + TestingEngineAgreement.UNICODE_DATA_LINE_FIELDS;
-        RegexpMatcher matcher = JavaRegexp.compile(utf8Slice(ucd)).matcher(utf8Slice("0000;<control>;Cc;0;BN;;;;;N;NULL;;;;"));
-        assertThat(matcher.find()).isTrue();
-        assertThat(matcher.end()).isEqualTo(37);
-        assertThat(matcher.onePassWorkspaceInitializedForDiagnostics()).isTrue();
-        assertThat(matcher.bitStateWorkspaceInitializedForDiagnostics()).isFalse();
+        TestingEngineAgreement.assertUnicodeDataLineRunsOnOnePass(JavaRegexp.compile(utf8Slice("^" + TestingEngineAgreement.UNICODE_DATA_LINE_FIELDS))::matcher);
     }
 
     @Test
@@ -411,17 +406,6 @@ public class TestJavaRegexp
             assertThat(matcher.find()).as(description).isFalse();
             assertThat(Dfa.search(forward, utf8Slice(text), false, Prog.MatchKind.FIRST_MATCH, true)).as(description).isEqualTo(firstEnd);
         }
-    }
-
-    private static Slice truncatedLeads(String text)
-    {
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        for (int index = 0; index < bytes.length; index++) {
-            if (bytes[index] == '#') {
-                bytes[index] = (byte) 0xD0;
-            }
-        }
-        return Slices.wrappedBuffer(bytes);
     }
 
     private static Prog compileJavaProgram(String pattern, boolean reversed)

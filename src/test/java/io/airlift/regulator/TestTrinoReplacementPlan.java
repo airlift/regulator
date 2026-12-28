@@ -56,6 +56,22 @@ public class TestTrinoReplacementPlan
                 .isEqualTo(utf8Slice("tsrqponmlkjihgfedcba-ajti"));
     }
 
+    // Every route writes the replacement into storage of exactly its length, including empty
+    // matches, escaped and two-digit references, and an empty result.
+    @Test
+    public void testReplacementUsesExactOutputStorage()
+    {
+        assertExactReplacementStorage("(a)(?<suffix>b)?", "ab a", "[$1${suffix}]", "[ab] [a]");
+        assertExactReplacementStorage("a", "aba", "[$0]", "[a]b[a]");
+        assertExactReplacementStorage("[0-9]{2}", "12 34", "<$0>", "<12> <34>");
+        assertExactReplacementStorage("cat|dog", "cat dog", "<$0>", "<cat> <dog>");
+        assertExactReplacementStorage("\\p{L}{2,4}", "ab 12 cd", "_", "_ 12 _");
+        assertExactReplacementStorage(".*x.*", "axb", "<$0>", "<axb>");
+        assertExactReplacementStorage("", "a💰", "<$0>", "<>a<>💰<>");
+        assertExactReplacementStorage("(a)(b)", "ab", "\\$1:$01:$10:$2", "$1:a:a0:b");
+        assertExactReplacementStorage("a", "a", "", "");
+    }
+
     @Test
     public void testDenseReplacementMatchesRecordedReplacement()
     {
