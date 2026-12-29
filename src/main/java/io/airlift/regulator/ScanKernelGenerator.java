@@ -55,6 +55,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.zip.CRC32;
 
@@ -858,7 +859,8 @@ final class ScanKernelGenerator
     /// previous match end, as a matcher does. Scans call the copies in [ScanKernelSupport], not
     /// the interpreter's helpers; other shared code is reached only through static calls, calls
     /// on class-data constants, and final engine methods of the pattern itself, including the
-    /// ordinary engine that the generated hook calls for a call off the plan.
+    /// ordinary engine that the generated hook calls for a call off the plan. The batch loops of
+    /// a Trino class also call the class's own operations.
     private static final class ScanEmitter
     {
         // Reflective lookups the emitters would otherwise repeat for every pattern.
@@ -973,8 +975,9 @@ final class ScanKernelGenerator
         }
 
         /// The class of a Trino pattern, with a constructor of the type of its superclass's
-        /// constructor. It declares `contains` only where its routes reach the plan, and every
-        /// other operation that [TrinoRegexp.CompiledScanTrinoRegexp] runs on the plan.
+        /// constructor. It declares `contains` only where its routes reach the plan, every
+        /// other operation that [TrinoRegexp.CompiledScanTrinoRegexp] runs on the plan, and its
+        /// own batch loops.
         private ClassModel defineTrino()
         {
             defineClass(attempt.patternClassName(TrinoRegexp.CompiledScanTrinoRegexp.class));
@@ -1001,6 +1004,11 @@ final class ScanKernelGenerator
             defineExtractAll();
             defineReplace();
             defineReplaceWithCallback();
+            defineFilterRows();
+            defineContainsRows();
+            defineCountRows();
+            defineSliceRows("extractRows", "extract", arg("group", int.class), true);
+            defineSliceRows("replaceRows", "replace", arg("replacement", Slice.class), false);
             return definition.build();
         }
 
@@ -1648,6 +1656,248 @@ final class ScanKernelGenerator
                     .build());
             body.append(writeBytes(output, input, previousEnd, length(input)));
             body.ret(output.invoke("slice", Slice.class));
+        }
+
+        /// The filter loop, a copy of `TrinoRegexp.filterRows` that calls this class's `contains`,
+        /// declared or inherited. The class is final, so the call binds to one method, and each
+        /// generated class runs its rows through its own batch loops, so the per-row call in each
+        /// sees one target.
+        private void defineFilterRows()
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter negated = arg("negated", boolean.class);
+            Parameter output = arg("output", int[].class);
+            MethodDefinition method = batchLoop("filterRows", int.class, column, negated, output);
+            CodeBlock.Builder body = method.body();
+            Variable selected = body.declare("selected", constantInt(0));
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            // A row that is not selected skips to the next, as a NULL row does.
+            emitBatchRows(body, column, index, position, (source, skip) -> CodeBlock.blockBuilder()
+                    .append(ifThenJump(method.thisVariable().invoke("contains", boolean.class, source).equal(negated), skip))
+                    .append(output.setElement(selected, position))
+                    .append(selected.increment())
+                    .build(), null, null);
+            body.ret(selected);
+        }
+
+        /// The value loop, a copy of `TrinoRegexp.containsRows` that calls this class's
+        /// `contains`.
+        private void defineContainsRows()
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter matches = arg("matches", long[].class);
+            Parameter outputValid = arg("outputValid", long[].class);
+            MethodDefinition method = batchLoop("containsRows", boolean.class, column, matches, outputValid);
+            CodeBlock.Builder body = method.body();
+            Variable anyNull = body.declare("anyNull", constantFalse());
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            emitBatchRows(
+                    body,
+                    column,
+                    index,
+                    position,
+                    (source, _) -> CodeBlock.blockBuilder()
+                            .append(IfStatement.builder()
+                                    .condition(method.thisVariable().invoke("contains", boolean.class, source))
+                                    .then(setResultBit(matches, index))
+                                    .otherwise(clearResultBit(matches, index))
+                                    .build())
+                            .append(setResultBit(outputValid, index))
+                            .build(),
+                    CodeBlock.blockBuilder()
+                            .append(clearResultBit(matches, index))
+                            .append(clearResultBit(outputValid, index))
+                            .append(anyNull.set(constantTrue()))
+                            .build(),
+                    null);
+            body.ret(anyNull);
+        }
+
+        /// The count loop, a copy of `TrinoRegexp.countRows` that calls this class's `count`.
+        private void defineCountRows()
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter counts = arg("counts", long[].class);
+            Parameter outputValid = arg("outputValid", long[].class);
+            MethodDefinition method = batchLoop("countRows", boolean.class, column, counts, outputValid);
+            CodeBlock.Builder body = method.body();
+            Variable anyNull = body.declare("anyNull", constantFalse());
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            emitBatchRows(
+                    body,
+                    column,
+                    index,
+                    position,
+                    (source, _) -> CodeBlock.blockBuilder()
+                            .append(counts.setElement(index, method.thisVariable().invoke("count", long.class, source)))
+                            .append(setResultBit(outputValid, index))
+                            .build(),
+                    CodeBlock.blockBuilder()
+                            .append(counts.setElement(index, constantLong(0)))
+                            .append(clearResultBit(outputValid, index))
+                            .append(anyNull.set(constantTrue()))
+                            .build(),
+                    null);
+            body.ret(anyNull);
+        }
+
+        /// The loop `loopName`, a copy of `TrinoRegexp.extractRows` or `replaceRows` that appends
+        /// the result of this class's `operation` on each row's view and `argument`. The result of
+        /// a NULL row is NULL, and with `nullableResult`, so is a `null` result of the operation;
+        /// `replace` never returns `null`. Each result's end offset is written as soon as the
+        /// result is complete.
+        private void defineSliceRows(String loopName, String operation, Parameter argument, boolean nullableResult)
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter sliceOutput = arg("sliceOutput", DynamicSliceOutput.class);
+            Parameter outputOffsets = arg("outputOffsets", int[].class);
+            Parameter outputValid = arg("outputValid", long[].class);
+            MethodDefinition method = batchLoop(loopName, boolean.class, column, argument, sliceOutput, outputOffsets, outputValid);
+            CodeBlock.Builder body = method.body();
+            Variable anyNull = body.declare("anyNull", constantFalse());
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            Variable result = body.declare(Slice.class, "result");
+            body.append(outputOffsets.setElement(constantInt(0), sliceOutput.invoke("size", int.class)));
+            emitBatchRows(
+                    body,
+                    column,
+                    index,
+                    position,
+                    (source, nullRow) -> {
+                        CodeBlock.Builder nonNullRow = CodeBlock.blockBuilder()
+                                .append(result.set(method.thisVariable().invoke(operation, Slice.class, source, argument)));
+                        if (nullableResult) {
+                            nonNullRow.append(ifThenJump(result.isNull(), nullRow));
+                        }
+                        return nonNullRow
+                                .append(sliceOutput.invoke("writeBytes", void.class, result))
+                                .append(setResultBit(outputValid, index))
+                                .build();
+                    },
+                    CodeBlock.blockBuilder()
+                            .append(clearResultBit(outputValid, index))
+                            .append(anyNull.set(constantTrue()))
+                            .build(),
+                    outputOffsets.setElement(index.add(constantInt(1)), sliceOutput.invoke("size", int.class)));
+            body.ret(anyNull);
+        }
+
+        /// Declares the batch loop `name`, a package-private final override taking the column
+        /// and the selection, then `parameters`.
+        private MethodDefinition batchLoop(String name, Class<?> returnType, BatchColumn column, Parameter... parameters)
+        {
+            List<Parameter> allParameters = new ArrayList<>(column.parameters());
+            allParameters.addAll(Arrays.asList(parameters));
+            return definition.method(name, returnType, allParameters.toArray(Parameter[]::new)).access(FINAL);
+        }
+
+        /// Emits the row loop of a batch copy over the selection of `column`: for each `index`
+        /// below the count, its `position`, checked against the row count for a list, and its
+        /// row; then for a row that is not NULL, `nonNullRow` on a view of its bytes, whose slice
+        /// call bounds the row within the values, and for a NULL row `nullRow`, if any; then
+        /// `rowEpilogue`, if any. `nonNullRow` may jump to the label it is given to run `nullRow`
+        /// instead, or fall through to the epilogue.
+        private static void emitBatchRows(
+                CodeBlock.Builder body,
+                BatchColumn column,
+                Variable index,
+                Variable position,
+                BiFunction<Variable, CodeLabel, Statement> nonNullRow,
+                Statement nullRow,
+                Statement rowEpilogue)
+        {
+            Variable row = body.declare(int.class, "row");
+            Variable rowStart = body.declare(int.class, "rowStart");
+            Variable rowEnd = body.declare(int.class, "rowEnd");
+            Variable source = body.declare(Slice.class, "source");
+            CodeLabel nextRow = body.label("nextRow");
+            CodeLabel nullRowLabel = body.label("nullRow");
+            CodeLabel nextIndex = body.label("nextIndex");
+            CodeLabel done = body.label("done");
+
+            body.mark(nextRow);
+            body.append(ifThenJump(index.greaterThanOrEqual(column.count()), done));
+            body.append(IfStatement.builder()
+                    .condition(column.positions().isNull())
+                    .then(position.set(column.first().add(index)))
+                    .otherwise(position.set(invokeStatic(Objects.class, "checkIndex", int.class, column.positions().getElement(column.first().add(index)), column.rowCount())))
+                    .build());
+            body.append(row.set(column.base().add(position)));
+            body.append(ifThenJump(
+                    column.valid().isNotNull().and(column.valid().getElement(row.shiftRightUnsigned(constantInt(6)))
+                            .bitwiseAnd(constantLong(1).shiftLeft(row))
+                            .equal(constantLong(0))),
+                    nullRowLabel));
+            body.append(rowStart.set(column.offsets().getElement(row)));
+            body.append(rowEnd.set(column.offsets().getElement(row.add(constantInt(1)))));
+            body.append(source.set(slice(column.values(), rowStart, rowEnd)));
+            body.append(nonNullRow.apply(source, nullRowLabel));
+            if (nullRow != null) {
+                body.jump(nextIndex);
+                body.mark(nullRowLabel);
+                body.append(nullRow);
+            }
+            else {
+                body.mark(nullRowLabel);
+            }
+            body.mark(nextIndex);
+            if (rowEpilogue != null) {
+                body.append(rowEpilogue);
+            }
+            body.append(index.increment());
+            body.jump(nextRow);
+            body.mark(done);
+        }
+
+        /// Result `index` is bit `index % 64` of `bits[index >>> 6]`, and a `long` shift uses only
+        /// the low six bits of its count, so `1L << index` is the result's bit in its word.
+        private static BytecodeExpression setResultBit(Parameter bits, Variable index)
+        {
+            BytecodeExpression word = index.shiftRightUnsigned(constantInt(6));
+            return bits.setElement(word, bits.getElement(word).bitwiseOr(constantLong(1).shiftLeft(index)));
+        }
+
+        /// Clears bit `index` of the result bits `bits`.
+        private static BytecodeExpression clearResultBit(Parameter bits, Variable index)
+        {
+            BytecodeExpression word = index.shiftRightUnsigned(constantInt(6));
+            return bits.setElement(word, bits.getElement(word).bitwiseAnd(constantLong(1).shiftLeft(index).bitwiseXor(constantLong(-1))));
+        }
+
+        /// The parameters every batch loop takes first: the column, as the arguments the public
+        /// batch method has checked, its row count from the base, and the selection, a range from
+        /// `first` when `positions` is null or else the positions from index `first`.
+        private record BatchColumn(
+                Parameter values,
+                Parameter offsets,
+                Parameter valid,
+                Parameter base,
+                Parameter rowCount,
+                Parameter positions,
+                Parameter first,
+                Parameter count)
+        {
+            static BatchColumn create()
+            {
+                return new BatchColumn(
+                        arg("values", Slice.class),
+                        arg("offsets", int[].class),
+                        arg("valid", long[].class),
+                        arg("base", int.class),
+                        arg("rowCount", int.class),
+                        arg("positions", int[].class),
+                        arg("first", int.class),
+                        arg("count", int.class));
+            }
+
+            List<Parameter> parameters()
+            {
+                return List.of(values, offsets, valid, base, rowCount, positions, first, count);
+            }
         }
 
         /// Throws the exception of [TrinoRegexp#validateGroup(int)] when the pattern has no

@@ -25,8 +25,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 
+import static io.airlift.regulator.TrinoBatchSupport.batchRowCount;
+import static io.airlift.regulator.TrinoBatchSupport.checkBatchPositions;
+import static io.airlift.regulator.TrinoBatchSupport.checkBatchRange;
+import static io.airlift.regulator.TrinoBatchSupport.checkFilterOutput;
+import static io.airlift.regulator.TrinoBatchSupport.checkMatchesOutput;
+import static io.airlift.regulator.TrinoBatchSupport.checkOutputValid;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -102,9 +109,10 @@ public sealed class TrinoRegexp
         }
 
         /// When enabled, compilation generates a hidden class for an eligible pattern, so each
-        /// operation that would run its specialized scan runs dedicated bytecode instead.
-        /// Operations that take another route keep it. Patterns that are not eligible, or whose
-        /// class cannot be generated, compile as they do without this option. Disabled by default.
+        /// operation that would run its specialized scan runs dedicated bytecode instead, and the
+        /// batch forms run the class's own loops. Operations that take another route keep it.
+        /// Patterns that are not eligible, or whose class cannot be generated, compile as they do
+        /// without this option. Disabled by default.
         ///
         /// @see TrinoRegexp#usesGeneratedBytecode()
         public Options setGenerateBytecode(boolean generateBytecode)
@@ -330,8 +338,9 @@ public sealed class TrinoRegexp
 
     /// Returns whether this compiled pattern has a class generated for it, which only
     /// [Options#setGenerateBytecode(boolean)] enables. Such a pattern is an instance of its
-    /// generated class, and each operation that would run its specialized scan runs the
-    /// generated class. A caller that holds the pattern as a constant can bind an operation to
+    /// generated class, and each operation that would run its specialized scan, and each batch
+    /// loop, runs the generated class. A caller that holds the pattern as a constant can bind an
+    /// operation to
     /// it, as `docs/reference/REGULATOR_API.md` describes, so that its call site sees one
     /// generated class.
     public boolean usesGeneratedBytecode()
@@ -933,6 +942,430 @@ public sealed class TrinoRegexp
         }
         output.writeBytes(source, previousEnd, source.length() - previousEnd);
         return output.slice();
+    }
+
+    /// Writes the position of each of the rows `start` through `start + count - 1` of a column that
+    /// is selected to the start of `output`, in order, and returns how many it wrote; the entries
+    /// of `output` past them keep their values. A row is selected when it is not NULL and contains
+    /// a match, or with `negated`, when it is not NULL and does not: a NULL row is never selected,
+    /// as a SQL filter on `regexp_like` or its negation drops it. Each row matches as
+    /// [#contains(Slice)] matches its bytes. A pattern with a generated class matches the whole
+    /// batch in that class's own loop.
+    ///
+    /// Every batch form reads a column laid out as Trino's `VariableWidthBlock` stores one. Row
+    /// `p` holds the bytes of `values` from `offsets[base + p]` to `offsets[base + p + 1]`, and is
+    /// not NULL when `valid` is `null` or bit `base + p` of `valid` is set: bit `i` is bit
+    /// `i % 64` of `valid[i / 64]`. `base` must be an index of `offsets`, and the column holds
+    /// `offsets.length - base - 1` rows: a position `p` is a row when `p` is at least 0 and
+    /// `base + p + 1`, the index of the row's end offset, is below `offsets.length`. The bytes of a
+    /// row that is not NULL must lie within `values`; a NULL row's offsets are not read. `output`
+    /// must not be `offsets`, which the loop reads after it writes `output`.
+    ///
+    /// @param values the bytes of every row; offsets are relative to its start
+    /// @param offsets the row offsets into `values`, the first row's start at index `base`
+    /// @param valid the validity bits, the first row's at bit `base`, or `null` when no row is
+    ///         NULL
+    /// @param base the index of the first row in `offsets`, and its bit in `valid`
+    /// @param output receives the selected positions, and must have room for `count` of them
+    /// @return the number of positions written to the start of `output`
+    /// @throws IllegalArgumentException if `output` is `offsets`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `output` is shorter than `count`, or a row that is not NULL lies
+    ///         outside `values`
+    public final int filterBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, boolean negated, int[] output)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkFilterOutput(count, output, offsets);
+        return filterRows(values, offsets, valid, base, rowCount, null, start, count, negated, output);
+    }
+
+    /// Writes the position of each of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]` that is selected, as
+    /// [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] selects the rows of a
+    /// range, to the start of `output` in the order of `positions`, and returns how many it wrote.
+    /// The positions may be in any order and may repeat. `output` may be `positions` itself,
+    /// which narrows the selection in place: the narrowed list starts at `positions[0]`, even when
+    /// `positionsOffset` is not 0. `output` must not be `offsets`. Each position, and the validity
+    /// word it reads, is checked as the loop reads it, after the positions selected before it are
+    /// written.
+    ///
+    /// @return the number of positions written to the start of `output`
+    /// @throws IllegalArgumentException if `output` is `offsets`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `output` is shorter than `count`, or a row that is not
+    ///         NULL lies outside `values`
+    public final int filterBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, boolean negated, int[] output)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkFilterOutput(count, output, offsets);
+        return filterRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, negated, output);
+    }
+
+    /// Finds which of the rows `start` through `start + count - 1` of a column, laid out as
+    /// [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] reads one, contain a
+    /// match, as the value of `regexp_like`. Result `i`, for the row `start + i`, is what
+    /// [#contains(Slice)] returns for the row's bytes, or NULL for a NULL row, as SQL's
+    /// `regexp_like` is NULL on NULL. Bit `i` of `matches` is set for a result that is true and
+    /// cleared for one that is false or NULL, and bit `i` of `outputValid` is set for a result
+    /// that is not NULL and cleared for a NULL one, both in the layout of `valid` from bit 0; the
+    /// call writes every bit of both below `count` and no other. The results form a column as
+    /// Trino's `BitArrayBlock` stores one, from `matches` and `outputValid`. `matches` and
+    /// `outputValid` must be different arrays, and neither may be `valid`, which the loop reads
+    /// after it writes them.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `matches` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `matches` or `outputValid` has fewer than `count` bits, or a row
+    ///         that is not NULL lies outside `values`
+    public final boolean containsBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, long[] matches, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkMatchesOutput(count, matches, outputValid, valid);
+        return containsRows(values, offsets, valid, base, rowCount, null, start, count, matches, outputValid);
+    }
+
+    /// Finds which of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]` contain a match, as
+    /// [#containsBatch(Slice,int\[\],long\[\],int,int,int,long\[\],long\[\])] finds it for a
+    /// range of rows; result `i` is for the row at `positions[positionsOffset + i]`. Each
+    /// position, and the validity word it reads, is checked as the loop reads it, after the
+    /// results before it are written.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `matches` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `matches` or `outputValid` has fewer than `count`
+    ///         bits, or a row that is not NULL lies outside `values`
+    public final boolean containsBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, long[] matches, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkMatchesOutput(count, matches, outputValid, valid);
+        return containsRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, matches, outputValid);
+    }
+
+    /// Counts the matches in each of the rows `start` through `start + count - 1` of a column, laid
+    /// out as [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] reads one. Result
+    /// `i`, for the row `start + i`, is the count [#count(Slice)] returns for the row's bytes, in
+    /// `counts[i]`, or NULL for a NULL row, with a count of 0. Bit `i` of `outputValid`, in the
+    /// layout of `valid` from bit 0, is set for a result that is not NULL and cleared for a NULL
+    /// one; the call writes every bit below `count` and no other. `counts` and `outputValid` must
+    /// be different arrays, and neither may be `valid`, which the loop reads after it writes them.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `counts` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `counts` is shorter than `count`, `outputValid` has fewer than
+    ///         `count` bits, or a row that is not NULL lies outside `values`
+    public final boolean countBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, long[] counts, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkCountOutput(count, counts, outputValid, valid);
+        return countRows(values, offsets, valid, base, rowCount, null, start, count, counts, outputValid);
+    }
+
+    /// Counts the matches in each of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]`, as
+    /// [#countBatch(Slice,int\[\],long\[\],int,int,int,long\[\],long\[\])] counts a range of
+    /// rows; result `i` is for the row at `positions[positionsOffset + i]`. Each position, and the
+    /// validity word it reads, is checked as the loop reads it, after the results before it are
+    /// written.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `counts` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `counts` is shorter than `count`, `outputValid` has
+    ///         fewer than `count` bits, or a row that is not NULL lies outside `values`
+    public final boolean countBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, long[] counts, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkCountOutput(count, counts, outputValid, valid);
+        return countRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, counts, outputValid);
+    }
+
+    /// Extracts `group` of the first match of each of the rows `start` through
+    /// `start + count - 1` of a column, laid out as
+    /// [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] reads one. Result `i`,
+    /// for the row `start + i`, is what [#extract(Slice,int)] returns for the row's bytes, NULL
+    /// where it returns `null` or the row is NULL. The call appends each result's bytes to
+    /// `sliceOutput` and sets `outputOffsets[i]` to the size of `sliceOutput` before result `i`,
+    /// and `outputOffsets[count]` to its size after the last; a NULL result appends nothing. It
+    /// writes each result's end offset as soon as the result is complete. Bit `i` of
+    /// `outputValid`, in the layout of `valid` from bit 0, is set for a result that is not NULL
+    /// and cleared for a NULL one; the call writes every bit below `count` and no other. The
+    /// results form a column as `VariableWidthBlock` stores one, from `sliceOutput.slice()`,
+    /// `outputOffsets`, and `outputValid`.
+    ///
+    /// An output must not share storage with an input that the loop reads after it writes the
+    /// output: `outputOffsets` must not be `offsets` or `positions`, `outputValid` must not be
+    /// `valid`, and `values` must not share its backing array with the slice `sliceOutput`
+    /// writes to. A `DynamicSliceOutput` keeps its array across `reset()`, so a slice that
+    /// `sliceOutput.slice()` returned before a `reset()` shares it.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if the pattern has no group `group`, as
+    ///         [#extract(Slice,int)] throws it, even when no row is read, or if an output shares
+    ///         storage with an input
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `outputOffsets` has fewer than `count + 1` entries, `outputValid`
+    ///         has fewer than `count` bits, or a row that is not NULL lies outside `values`
+    public final boolean extractBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, int group, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        validateCapturingGroup(group);
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkSliceOutput(count, values, null, sliceOutput, outputOffsets, outputValid, offsets, null, valid);
+        return extractRows(values, offsets, valid, base, rowCount, null, start, count, group, sliceOutput, outputOffsets, outputValid);
+    }
+
+    /// Extracts `group` of the first match of each of the rows at `positions[positionsOffset]`
+    /// through `positions[positionsOffset + count - 1]`, as
+    /// [#extractBatch(Slice,int\[\],long\[\],int,int,int,int,DynamicSliceOutput,int\[\],long\[\])]
+    /// extracts it from a range of rows; result `i` is for the row at
+    /// `positions[positionsOffset + i]`. Each position, and the validity word it reads, is checked
+    /// as the loop reads it, after the results before it are written.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if the pattern has no group `group`, as
+    ///         [#extract(Slice,int)] throws it, even when no row is read, or if an output shares
+    ///         storage with an input
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `outputOffsets` has fewer than `count + 1` entries,
+    ///         `outputValid` has fewer than `count` bits, or a row that is not NULL lies outside
+    ///         `values`
+    public final boolean extractBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, int group, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        validateCapturingGroup(group);
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkSliceOutput(count, values, null, sliceOutput, outputOffsets, outputValid, offsets, positions, valid);
+        return extractRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, group, sliceOutput, outputOffsets, outputValid);
+    }
+
+    /// Replaces every match in each of the rows `start` through `start + count - 1` of a column,
+    /// laid out as [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] reads one,
+    /// with `replacement`. Result `i`, for the row `start + i`, is what [#replace(Slice,Slice)]
+    /// returns for the row's bytes, or NULL for a NULL row, written to `sliceOutput`,
+    /// `outputOffsets`, and `outputValid` as
+    /// [#extractBatch(Slice,int\[\],long\[\],int,int,int,int,DynamicSliceOutput,int\[\],long\[\])]
+    /// writes its results, with the same rules for outputs that share storage with an input;
+    /// `replacement`, like `values`, must not share its backing array with the slice
+    /// `sliceOutput` writes to. The replacement is parsed as `replace` parses it, so a malformed
+    /// one throws only at the first row that holds a match, after the results before it.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if an output shares storage with an input
+    /// @throws TrinoRegexpReplacementException if the replacement is malformed or names an
+    ///         unknown group and a row that is not NULL holds a match
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `outputOffsets` has fewer than `count + 1` entries, `outputValid`
+    ///         has fewer than `count` bits, or a row that is not NULL lies outside `values`
+    public final boolean replaceBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, Slice replacement, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        requireNonNull(replacement, "replacement is null");
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkSliceOutput(count, values, replacement, sliceOutput, outputOffsets, outputValid, offsets, null, valid);
+        return replaceRows(values, offsets, valid, base, rowCount, null, start, count, replacement, sliceOutput, outputOffsets, outputValid);
+    }
+
+    /// Replaces every match in each of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]` with `replacement`, as
+    /// [#replaceBatch(Slice,int\[\],long\[\],int,int,int,Slice,DynamicSliceOutput,int\[\],long\[\])]
+    /// replaces them in a range of rows; result `i` is for the row at
+    /// `positions[positionsOffset + i]`. Each position, and the validity word it reads, is checked
+    /// as the loop reads it, after the results before it are written.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if an output shares storage with an input
+    /// @throws TrinoRegexpReplacementException if the replacement is malformed or names an
+    ///         unknown group and a row that is not NULL holds a match
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `outputOffsets` has fewer than `count + 1` entries,
+    ///         `outputValid` has fewer than `count` bits, or a row that is not NULL lies outside
+    ///         `values`
+    public final boolean replaceBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, Slice replacement, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        requireNonNull(replacement, "replacement is null");
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkSliceOutput(count, values, replacement, sliceOutput, outputOffsets, outputValid, offsets, positions, valid);
+        return replaceRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, replacement, sliceOutput, outputOffsets, outputValid);
+    }
+
+    // The output checks of countBatch, which writes one count per result.
+    private static void checkCountOutput(int count, long[] counts, long[] outputValid, long[] valid)
+    {
+        requireNonNull(counts, "counts is null");
+        if (counts == valid) {
+            throw new IllegalArgumentException("counts and valid must be different arrays");
+        }
+        if (counts == outputValid) {
+            throw new IllegalArgumentException("counts and outputValid must be different arrays");
+        }
+        Objects.checkFromIndexSize(0, count, counts.length);
+        checkOutputValid(count, outputValid, valid);
+    }
+
+    // The output checks of extractBatch and replaceBatch. The loop writes each result's end offset
+    // before it reads the next position, and appends each result before it reads the next row, so
+    // outputOffsets must be neither offsets nor positions, and the inputs must not share an array
+    // with the output's slice. An empty array holds nothing to overwrite: the output replaces it
+    // before it writes a byte.
+    private static void checkSliceOutput(int count, Slice values, Slice replacement, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid, int[] offsets, int[] positions, long[] valid)
+    {
+        requireNonNull(sliceOutput, "sliceOutput is null");
+        requireNonNull(outputOffsets, "outputOffsets is null");
+        if (outputOffsets == offsets) {
+            throw new IllegalArgumentException("outputOffsets and offsets must be different arrays");
+        }
+        if (outputOffsets == positions) {
+            throw new IllegalArgumentException("outputOffsets and positions must be different arrays");
+        }
+        byte[] outputBytes = sliceOutput.getUnderlyingSlice().byteArray();
+        if (outputBytes.length > 0) {
+            if (values.byteArray() == outputBytes) {
+                throw new IllegalArgumentException("values and sliceOutput must not share a backing array");
+            }
+            if (replacement != null && replacement.byteArray() == outputBytes) {
+                throw new IllegalArgumentException("replacement and sliceOutput must not share a backing array");
+            }
+        }
+        // The offsets have an entry for each result and one past the last.
+        Objects.checkIndex(count, outputOffsets.length);
+        checkOutputValid(count, outputValid, valid);
+    }
+
+    // The loops of the batch forms, each over the rows first through first + count - 1, or with
+    // positions, over the positions at those indexes, each checked against rowCount. Each row that
+    // is not NULL is passed to the operation as a view, whose slice call bounds the row within
+    // values. A generated class overrides each loop with a copy that ScanKernelGenerator emits
+    // and that calls the class's own operation, so a batch makes one virtual call and the per-row
+    // call has one target; keep the copies in step.
+    int filterRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, boolean negated, int[] output)
+    {
+        int selected = 0;
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                if (contains(values.slice(rowStart, offsets[row + 1] - rowStart)) != negated) {
+                    output[selected] = position;
+                    selected++;
+                }
+            }
+        }
+        return selected;
+    }
+
+    boolean containsRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, long[] matches, long[] outputValid)
+    {
+        boolean anyNull = false;
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                if (contains(values.slice(rowStart, offsets[row + 1] - rowStart))) {
+                    matches[index >>> 6] |= 1L << index;
+                }
+                else {
+                    matches[index >>> 6] &= ~(1L << index);
+                }
+                outputValid[index >>> 6] |= 1L << index;
+            }
+            else {
+                matches[index >>> 6] &= ~(1L << index);
+                outputValid[index >>> 6] &= ~(1L << index);
+                anyNull = true;
+            }
+        }
+        return anyNull;
+    }
+
+    boolean countRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, long[] counts, long[] outputValid)
+    {
+        boolean anyNull = false;
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                counts[index] = count(values.slice(rowStart, offsets[row + 1] - rowStart));
+                outputValid[index >>> 6] |= 1L << index;
+            }
+            else {
+                counts[index] = 0;
+                outputValid[index >>> 6] &= ~(1L << index);
+                anyNull = true;
+            }
+        }
+        return anyNull;
+    }
+
+    // Each result's end offset is written as soon as the result is complete, so a position the
+    // loop rejects leaves every result before it whole.
+    boolean extractRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, int group, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        boolean anyNull = false;
+        outputOffsets[0] = sliceOutput.size();
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            Slice result = null;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                result = extract(values.slice(rowStart, offsets[row + 1] - rowStart), group);
+            }
+            if (result != null) {
+                sliceOutput.writeBytes(result);
+                outputValid[index >>> 6] |= 1L << index;
+            }
+            else {
+                outputValid[index >>> 6] &= ~(1L << index);
+                anyNull = true;
+            }
+            outputOffsets[index + 1] = sliceOutput.size();
+        }
+        return anyNull;
+    }
+
+    boolean replaceRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, Slice replacement, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        boolean anyNull = false;
+        outputOffsets[0] = sliceOutput.size();
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                sliceOutput.writeBytes(replace(values.slice(rowStart, offsets[row + 1] - rowStart), replacement));
+                outputValid[index >>> 6] |= 1L << index;
+            }
+            else {
+                outputValid[index >>> 6] &= ~(1L << index);
+                anyNull = true;
+            }
+            outputOffsets[index + 1] = sliceOutput.size();
+        }
+        return anyNull;
     }
 
     final void validateGroup(int group)
@@ -2250,7 +2683,9 @@ public sealed class TrinoRegexp
     /// route it has without the class, decided once when the pattern compiles: the generated class
     /// declares each operation that would run the plan, and any other runs the inherited Java
     /// route. Short boolean calls that the interpreter hands to the ordinary engine to avoid its
-    /// operation dispatch also stay on the generated class. The generated class adds no state.
+    /// operation dispatch also stay on the generated class. The generated class also declares its
+    /// own batch loops, which call its operations, so a batch makes one virtual call and the
+    /// per-row call has one target. The generated class adds no state.
     /// Callers that never enable [Options#setGenerateBytecode(boolean)] never load this class.
     abstract static non-sealed class CompiledScanTrinoRegexp
             extends TrinoRegexp
