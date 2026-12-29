@@ -23,6 +23,10 @@ Use two entry points:
 Both take `Slice` values directly, matching Trino's UTF-8 storage without
 `String` conversion or UTF-16 index translation
 ([Working with Slice inputs](../GETTING_STARTED.md#working-with-slice-inputs)).
+Both also filter or project a whole column of a `VariableWidthBlock` in one
+call, with the batch forms of `contains`, `count`, `extract`, and `replace` for
+`TrinoRegexp` and of `matches` for `TrinoLikePattern`
+([Batch matching](../reference/REGULATOR_API.md#batch-matching)).
 Matchers report zero-based byte offsets with zero-copy group views; `position()`
 takes and returns one-based code-point positions (see
 [Operations](../reference/languages/TRINO_REGEXP.md#operations)).

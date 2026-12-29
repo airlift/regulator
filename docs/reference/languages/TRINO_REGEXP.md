@@ -104,6 +104,10 @@ operations:
 - **`forEachMatch(source, consumer)`** passes the zero-based byte offsets of
   each match that `matcher(source, 0)` finds until the consumer returns `false`
   or the search ends ([Matching APIs](../REGULATOR_API.md#matching-apis)).
+- **`filterBatch`**, **`containsBatch`**, **`countBatch`**, **`extractBatch`**,
+  and **`replaceBatch`** filter a column or project `contains`, `count`,
+  `extract`, or `replace` over it in one call
+  ([Batch matching](../REGULATOR_API.md#batch-matching)).
 
 Use `matcher` to iterate matches or captures without building extraction lists
 or replacement output:

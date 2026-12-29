@@ -19,10 +19,10 @@ import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 
-/// The argument checks of the batch forms of [TrinoLikePattern]. Each batch form reads a column
-/// laid out as Trino's `VariableWidthBlock` stores one and checks it, its selection, and its
-/// outputs here before its loop reads a row. An output must not share an array with an input that
-/// the loop reads after writing that output, or with another output.
+/// The argument checks the batch forms of [TrinoLikePattern] and [TrinoRegexp] share. Each batch
+/// form reads a column laid out as Trino's `VariableWidthBlock` stores one and checks it, its
+/// selection, and its outputs before its loop reads a row. An output must not share an array with
+/// an input that the loop reads after writing that output, or with another output.
 final class TrinoBatchSupport
 {
     private TrinoBatchSupport() {}
@@ -64,8 +64,8 @@ final class TrinoBatchSupport
         Objects.checkFromIndexSize(0, count, output.length);
     }
 
-    /// Checks the outputs of a boolean projection, such as `matchesBatch`: a bit of each for each
-    /// result.
+    /// Checks the outputs of a boolean projection, `matchesBatch` or `containsBatch`: a bit of each
+    /// for each result.
     static void checkMatchesOutput(int count, long[] matches, long[] outputValid, long[] valid)
     {
         requireNonNull(matches, "matches is null");

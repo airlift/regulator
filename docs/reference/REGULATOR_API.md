@@ -398,9 +398,10 @@ This grammar is intentionally separate from `TrinoRegexp` (`$1` and `${name}`).
 `TrinoRegexp` implements Trino's SQL regular-expression language (a fork of
 Joni's Java-syntax language, distinct from stock Joni and JDK `Pattern`) and
 Trino's operations: `contains`, `count`, `forEachMatch`, `position`, `extract`,
-`extractAll`, `split`, and `replace`. See the
-[Trino regular-expression language reference](languages/TRINO_REGEXP.md) for the
-complete contract. Integration into Trino still requires SQL function
+`extractAll`, `split`, and `replace`, and filter or project a whole column with
+[batch forms](#batch-matching) of `contains`, `count`, `extract`, and `replace`.
+See the [Trino regular-expression language reference](languages/TRINO_REGEXP.md)
+for the complete contract. Integration into Trino still requires SQL function
 registration, block construction, cancellation, and error translation in the
 Trino repository. SQL string literals and Java source strings use different
 escaping rules.
@@ -641,8 +642,8 @@ default) to compile an eligible pattern into a dedicated hidden JVM class during
 - `TrinoRegexp.Options.setGenerateBytecode(true)` — compiles an eligible
   pattern's scan plan into a hidden class declaring its own `count`, `position`,
   `extract`, `extractAll`, `split`, and `replace` (and `contains` when
-  `contains` runs the plan rather than a retained literal kernel); other
-  overloads delegate to these.
+  `contains` runs the plan rather than a retained literal kernel), and batch
+  loops that call them; other overloads delegate to these.
 - `TrinoLikePattern.Options.setGenerateBytecode(true)` — compiles the LIKE
   pattern's `matches` and batch loops into a hidden class, lacking one only if
   class generation fails or would be too large for HotSpot to compile.
@@ -700,15 +701,16 @@ the caller already ran).
 
 ## Batch matching
 
-A query engine whose generated code holds many LIKE patterns in one shared
-filter or projection class calls each pattern from the same call site, which
-sees every pattern's generated class. The batch methods of `TrinoLikePattern`
-cross that call site once per batch instead of once per row:
+A query engine whose generated code holds many patterns in one shared filter or
+projection class calls each pattern from the same call site, which sees every
+pattern's generated class. The batch methods of `TrinoLikePattern` and
+`TrinoRegexp` cross that call site once per batch instead of once per row:
 
 ```java
-int selected = pattern.filterBatch(values, offsets, valid, base, start, count, negated, output);
-int narrowed = pattern.filterBatch(values, offsets, valid, base, positions, positionsOffset, count, negated, positions);
-boolean anyNull = pattern.matchesBatch(values, offsets, valid, base, start, count, matches, outputValid);
+int selected = likePattern.filterBatch(values, offsets, valid, base, start, count, negated, output);
+int narrowed = likePattern.filterBatch(values, offsets, valid, base, positions, positionsOffset, count, negated, positions);
+boolean anyNullMatch = likePattern.matchesBatch(values, offsets, valid, base, start, count, matches, outputValid);
+boolean anyNullGroup = regexp.extractBatch(values, offsets, valid, base, start, count, group, sliceOutput, outputOffsets, outputValid);
 ```
 
 The arguments are a column as Trino's `VariableWidthBlock` stores one, passed
@@ -724,48 +726,85 @@ unchanged from its raw slice, offsets, validity bits, and array base:
 
 `filterBatch` filters. Each call writes the position of every selected row to
 the start of `output`, in the order of the range or list, and returns how many
-it wrote; it writes nothing past them. A row is selected when it is not NULL and matches, or with
-`negated`, when it is not NULL and does not match: a NULL row is never selected,
-as SQL drops it from the result of `LIKE` and of `NOT LIKE`. Each row matches as
-`matches` matches its bytes. `output` may be `positions` itself, which narrows
-the selection in place: the narrowed list starts at `positions[0]`, even when
-`positionsOffset` is not 0.
+it wrote; it writes nothing past them. A row is selected when it is not NULL and
+matches, or with `negated`, when it is not NULL and does not match: a NULL row
+is never selected, as SQL drops it from the result of a predicate and of its
+negation. Each row matches as `TrinoLikePattern.matches` or
+`TrinoRegexp.contains` matches its bytes. `output` may be `positions` itself,
+which narrows the selection in place: the narrowed list starts at
+`positions[0]`, even when `positionsOffset` is not 0.
 
-`matchesBatch` gives `LIKE` as a value, as a `CASE` or a projection needs it.
-Result `i` is for the `i`th row of the range or list, and is what `matches`
-returns for the row's bytes, or NULL for a NULL row, as SQL's `LIKE` is:
+`TrinoLikePattern.matchesBatch` and `TrinoRegexp.containsBatch`, `countBatch`,
+`extractBatch`, and `replaceBatch` project. Result `i` is for the `i`th row of
+the range or list, and is what `matches`, `contains`, `count`,
+`extract(source, group)`, or `replace(source, replacement)` returns for the
+row's bytes, or NULL for a NULL row and for an extraction that returns `null`.
+`matchesBatch` and `containsBatch` give `LIKE` and `regexp_like` as values, as a
+`CASE` or a projection needs them. Each projection writes:
 
-- Bit `i` of `matches`, in the layout of `valid` from bit 0, is set for a true
-  result and cleared for a false or NULL one.
-- Bit `i` of `outputValid`, in the same layout, is set for a result that is not
-  NULL and cleared for a NULL one. Every bit below `count` of `outputValid` and
-  `matches` is written and no other.
-- It returns whether any result is NULL, so the results form a column as
-  `new BitArrayBlock(count, anyNull ? Optional.of(outputValid) : Optional.empty(), matches)`
-  builds one.
+- For `matchesBatch` and `containsBatch`, bit `i` of `matches`, in the layout
+  of `valid` from bit 0, set for a true result and cleared for a false or NULL
+  one.
+- For `countBatch`, result `i` in `counts[i]`, 0 for a NULL result.
+- For `extractBatch` and `replaceBatch`, each result's bytes, appended to
+  `sliceOutput`, a `DynamicSliceOutput` that may already hold bytes, with
+  `outputOffsets[i]` set to its size before result `i` and
+  `outputOffsets[count]` to its size after the last. A NULL result appends
+  nothing.
+- For every projection, bit `i` of `outputValid`, in the layout of `valid` from
+  bit 0, set for a result that is not NULL and cleared for a NULL one.
 
-An output must not share an array with an input that the loop reads after
+A projection writes every bit below `count` of `outputValid` and `matches`, and
+no other. It returns whether any result is NULL. The results of `matchesBatch`
+and `containsBatch` then form a column as
+`new BitArrayBlock(count, anyNull ? Optional.of(outputValid) : Optional.empty(), matches)`
+builds one, and those of `extractBatch` and `replaceBatch` a column as
+`new VariableWidthBlock(count, sliceOutput.slice(), outputOffsets, anyNull ? Optional.of(outputValid) : Optional.empty())`
+builds one. The counts of `countBatch` are the values of its column, and
+`outputValid` marks which are NULL.
+
+An output must not share storage with an input that the loop reads after
 writing that output, or with another output. A call throws
 `IllegalArgumentException` when:
 
-- `output` is `offsets`.
-- `matches` or `outputValid` is `valid`.
-- `outputValid` is `matches`.
+- `output` or `outputOffsets` is `offsets`.
+- `outputOffsets` is `positions`.
+- `matches`, `counts`, or `outputValid` is `valid`.
+- `outputValid` is `matches` or `counts`.
+- `values`, or the replacement of `replaceBatch`, shares its backing array with
+  the slice `sliceOutput` writes to. A `DynamicSliceOutput` keeps its array
+  across `reset()`, so a slice that `sliceOutput.slice()` returned before a
+  `reset()` shares it.
 
 `output` may still be `positions`, as above.
 
-A call checks its arguments before it reads a row, except each listed
-position, which it checks, with the validity word it reads, as it reads it,
-after the results before it are written. It checks each row that is not NULL
-before matching it, throwing `IndexOutOfBoundsException` for a row outside
-`values`; a NULL row's offsets are not read. No batch form allocates once the
-thread's wildcard workspace is warm.
+A call checks its arguments before it reads a row, including the group of
+`extractBatch` as `extract` checks it. The exception is each listed position,
+which a call checks, with the validity word it reads, as it reads it, after the
+results before it are written. A call checks each row that is not NULL before
+reading it, and throws `IndexOutOfBoundsException` for a row outside `values`;
+a NULL row's offsets are not read. Each row then fails as its
+single-value call would, after the results before it. `replaceBatch` parses its
+replacement as `replace` does, on the first match, so a malformed replacement
+fails only at a row that is not NULL and holds a match. The pattern's cached
+replacement template serves later rows as it serves later `replace` calls.
 
-A pattern with generated bytecode declares its own batch loops, which call the
-class's own `matchesRange`, so the per-row call has one target and the shared call site
+No LIKE batch form allocates once the thread's wildcard workspace is warm. A
+`TrinoRegexp` batch passes each row that is not NULL to its operation as a view
+of `values`, and copies each result of `extractBatch` and `replaceBatch` into
+`sliceOutput`; `replaceBatch` first builds each replaced row, as `replace`
+does.
+
+A pattern with generated bytecode declares its own batch loops. Each calls the
+class's own `matchesRange` for LIKE, or the class's own operations for a
+regular expression, so the per-row call has one target and the shared call site
 makes one virtual call per batch. An interpreted pattern runs the same loops in
-`TrinoLikePattern`. Every form can be [bound](#binding-a-compiled-pattern) like
-any public method.
+`TrinoLikePattern` or `TrinoRegexp`. A `TrinoRegexp` pattern that compiles to a
+specialized shape class, such as `abc`, `cat|dog`, `[0-9]+`, or `.*foo.*`, gets
+no generated class even with generation on. It runs the shared loops in
+`TrinoRegexp`, whose per-row call sees every shape class that reaches it, so
+that call is not monomorphic across shapes. Every form can be
+[bound](#binding-a-compiled-pattern) like any public method.
 
 ## Byte frequencies
 

@@ -35,12 +35,14 @@ import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -167,13 +169,25 @@ public class TestScanKernel
             new Route("^(a)", BOOLEAN_ATTEMPT, false),
             new Route("^(😀)$", BOOLEAN_ATTEMPT, false));
 
-    /// An eligible pattern runs on the generated class, with the attempt of its plan's shape and an
-    /// entry for each operation that reaches the plan, while the same pattern compiled without the
-    /// option keeps no generated code. Patterns that have no scan plan or compile to another
+    // The operation each batch loop of TrinoRegexp calls on its row views.
+    private static final Map<String, String> BATCH_LOOP_CALLS = Map.of(
+            "filterRows", "contains(Lio/airlift/slice/Slice;)Z",
+            "containsRows", "contains(Lio/airlift/slice/Slice;)Z",
+            "countRows", "count(Lio/airlift/slice/Slice;)J",
+            "extractRows", "extract(Lio/airlift/slice/Slice;I)Lio/airlift/slice/Slice;",
+            "replaceRows", "replace(Lio/airlift/slice/Slice;Lio/airlift/slice/Slice;)Lio/airlift/slice/Slice;");
+
+    /// An eligible pattern runs on the generated class, with the attempt of its plan's shape, an
+    /// entry for each operation that reaches the plan, and its own batch loops, while the same
+    /// pattern compiled without the option keeps no generated code. Patterns that have no scan plan or compile to another
     /// subclass keep the class they have without the option.
     @Test
     public void testRouteSelection()
     {
+        List<Method> batchLoops = Arrays.stream(TrinoRegexp.class.getDeclaredMethods())
+                .filter(method -> method.getName().endsWith("Rows"))
+                .toList();
+        assertThat(batchLoops).extracting(Method::getName).containsExactlyInAnyOrderElementsOf(BATCH_LOOP_CALLS.keySet());
         for (Route route : ROUTES) {
             String expression = route.expression();
             TrinoRegexp generated = generated(expression);
@@ -191,6 +205,23 @@ public class TestScanKernel
                 entries.add("contains(Slice)");
             }
             assertThat(declaredEntries(generated)).as(expression).containsExactlyInAnyOrderElementsOf(entries);
+            // The class overrides each batch loop with its own, whose only call on the class is to
+            // the loop's own operation, so that call sees one class.
+            ClassModel model = ClassFile.of().parse(ScanKernelGenerator.trinoClassfileForDiagnostics(TrinoRoutes.of(generated.re2())));
+            for (Method batchLoop : batchLoops) {
+                MethodModel loop = model.methods().stream()
+                        .filter(method -> method.methodName().equalsString(batchLoop.getName()))
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(loop.methodTypeSymbol().descriptorString()).as(expression).isEqualTo(MethodType.methodType(batchLoop.getReturnType(), batchLoop.getParameterTypes()).toMethodDescriptorString());
+                assertThat(loop.code().orElseThrow().elementStream()
+                        .filter(InvokeInstruction.class::isInstance)
+                        .map(InvokeInstruction.class::cast)
+                        .filter(invoke -> invoke.owner().equals(model.thisClass()))
+                        .map(invoke -> invoke.name().stringValue() + invoke.typeSymbol().descriptorString()))
+                        .as("%s %s", expression, batchLoop.getName())
+                        .containsExactly(BATCH_LOOP_CALLS.get(batchLoop.getName()));
+            }
 
             TrinoRegexp interpreted = TrinoRegexp.compile(utf8Slice(expression));
             assertThat(interpreted.getClass()).as(expression).isEqualTo(TrinoRegexp.class);

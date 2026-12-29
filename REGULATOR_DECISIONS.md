@@ -4217,6 +4217,14 @@ with constant limits where needed. Keep the interpreter's retries,
 captures, results and handoffs. Keep a retained literal `contains`
 kernel, but run short boolean calls on the generated plan because there
 is no interpreter dispatch to avoid.
+The class also emits its own batch loops for `filterBatch`, `containsBatch`,
+`countBatch`, `extractBatch` and `replaceBatch`, each calling the class's
+own operation, so a shared caller dispatches once per batch rather than
+once per row. The selection, a range of rows or a list of positions,
+follows Trino's columnar `SelectedPositions`. The known loss: a pattern
+with a specialized shape class gets no generated class, so its batches
+run the shared loops in `TrinoRegexp`, whose per-row call sees every
+shape class that reaches it.
 
 **Shared generation rules.** These also apply to
 [RE2, Java and Rust](#generated-re2-scan-kernels).

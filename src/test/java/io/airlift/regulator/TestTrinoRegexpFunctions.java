@@ -13,18 +13,26 @@
  */
 package io.airlift.regulator;
 
+import io.airlift.regulator.TestingTrinoBatches.Column;
+import io.airlift.regulator.TestingTrinoBatches.Selection;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -38,13 +46,23 @@ import java.util.stream.Stream;
 
 import static io.airlift.regulator.CompiledPattern.BooleanPlanKind.ORDERED_LITERALS;
 import static io.airlift.regulator.TestingPatternShapes.shape;
+import static io.airlift.regulator.TestingTrinoBatches.assertBitsUnchanged;
+import static io.airlift.regulator.TestingTrinoBatches.assertFilterBatch;
+import static io.airlift.regulator.TestingTrinoBatches.assertMatchesBatch;
+import static io.airlift.regulator.TestingTrinoBatches.column;
+import static io.airlift.regulator.TestingTrinoBatches.isSet;
+import static io.airlift.regulator.TestingTrinoBatches.randomBits;
+import static io.airlift.regulator.TestingTrinoBatches.selections;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 public class TestTrinoRegexpFunctions
 {
     private static final String FUNCTION_CASES = "/io/airlift/regulator/trino-function-cases.tsv";
+    // More than 64 literals take the literal set, whose filler words never occur in the sources.
+    private static final String LITERAL_SET = "ERROR|WARN|FATAL|" + IntStream.range(0, 62).mapToObj(index -> "filler" + index).collect(Collectors.joining("|"));
 
     @Test
     public void testMemoryBudget()
@@ -151,9 +169,7 @@ public class TestTrinoRegexpFunctions
     @Test
     public void testDirectRoutesAnswerWithoutDfa()
     {
-        // More than 64 literals take the literal set, whose filler words never occur in the source.
-        String largeSet = "ERROR|WARN|FATAL|" + IntStream.range(0, 62).mapToObj(index -> "filler" + index).collect(Collectors.joining("|"));
-        assertThat(TrinoRegexp.compile(utf8(largeSet)).usesLiteralSetMatcherForDiagnostics()).isTrue();
+        assertThat(TrinoRegexp.compile(utf8(LITERAL_SET)).usesLiteralSetMatcherForDiagnostics()).isTrue();
         // A case-insensitive alternation keeps its engine, but this short ASCII source runs on its
         // folded literals. Without the Vector API it has no folded literals.
         String foldedNames = "(?i)error|warn|fatal";
@@ -167,7 +183,7 @@ public class TestTrinoRegexpFunctions
                 new DirectRoute(".*coolfunctionname.*", "before\nxxcoolfunctionnameyy\nafter\ncoolfunctionname!", 2, 35, "xxcoolfunctionnameyy", List.of("xxcoolfunctionnameyy", "coolfunctionname!"), List.of("before\n", "\nafter\n", ""), "before\n_\nafter\n_"),
                 new DirectRoute("[0-9]{4}-[0-9]{2}-[0-9]{2}", "bad 2026/08/10 then 2025-12-09 and 2024-01-31", 2, 36, "2025-12-09", List.of("2025-12-09", "2024-01-31"), List.of("bad 2026/08/10 then ", " and ", ""), "bad 2026/08/10 then _ and _"),
                 new DirectRoute("ERROR|WARN|FATAL", logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"),
-                new DirectRoute(largeSet, logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"),
+                new DirectRoute(LITERAL_SET, logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"),
                 new DirectRoute("\\p{L}{2,4}", "abéж 12 cdefgh", 3, 9, "abéж", List.of("abéж", "cdef", "gh"), List.of("", " 12 ", "", ""), "_ 12 __")));
         if (VectorSupport.isAvailable()) {
             routes.add(new DirectRoute(foldedNames, logLine, 3, 16, "WARN", List.of("WARN", "ERROR", "FATAL"), logParts, "info _ then _ and _"));
@@ -1097,6 +1113,549 @@ public class TestTrinoRegexpFunctions
         assertThatThrownBy(() -> regexp.extract(source, 2)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    /// Each batch gives, for each selected row, the result of the single-value operation on an
+    /// exact-length copy of the row's bytes, which has no neighboring bytes to read: `contains`
+    /// for `filterBatch`, negated either way, and `contains`, `count`, `extract` of each group, and
+    /// `replace` for the projections, with NULL for a NULL row and for an extraction that returns
+    /// `null`. The single-value results come from the pattern compiled again without generation,
+    /// so the batch does not find a replacement template that they cached. A replacement that
+    /// fails on a row fails the batch there with the same exception, after the results before it.
+    /// The patterns reach every [TrinoRegexp] class, interpreted and generated, including a
+    /// generated delimited capture, empty matches, an unmatched group, `\b`, `^`, and `$` at row
+    /// edges, and Trino's `$` before a final line feed, which the URL replacement keeps, and each
+    /// matches some row. The columns are laid out as [TestingTrinoBatches#column] lays them out,
+    /// over rows of multi-byte and malformed UTF-8, each run as a range and as a list of positions
+    /// out of order and repeated, and the projections write over random bits and append to an
+    /// output that already holds bytes. A range of 65 rows, the last of them a match, writes the
+    /// second word of each bitmap.
+    @Test
+    public void testBatchOperations()
+    {
+        List<String> patterns = new ArrayList<>(List.of(
+                "(?m)^",
+                "first(?s:.*)second(?s:.*)third",
+                ".*foo.*",
+                "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+                "cat|dog",
+                LITERAL_SET,
+                "abc",
+                "\\p{L}{2,4}",
+                "\\bab\\b",
+                "^ab$",
+                "a*",
+                "x?",
+                "(a)|b",
+                TestScanPlan.URL,
+                "^([^/]*)/([^:]+):(.*)$",
+                "x([a-z]+)!"));
+        if (VectorSupport.isAvailable()) {
+            patterns.add("(?i)error|warn|fatal");
+        }
+        List<byte[]> symbols = new ArrayList<>();
+        for (String symbol : List.of("a", "b", "x", "ab", "abc", "é", "😀", " ", "\n", "/", ":", "!", "-", "1", "2026", "12", "foo", "cat", "dog", "WARN", "error", "first", "second", "third", "http://", "https://www.", "host")) {
+            symbols.add(symbol.getBytes(UTF_8));
+        }
+        symbols.add(bytes(0xFF));
+        symbols.add(bytes(0xC3));
+        symbols.add(bytes(0xED, 0xA0, 0x80));
+        // Rows that each pattern matches, among them two captures in one row and paths that the
+        // anchored patterns match.
+        List<String> fixedSources = List.of("", "http://host/path", "http://host/path\n", "https://www.host/\n", "https://host/x\ny", "ab", "xab", "abx", "2026-12-28", "first second third", "foo cat abc WARN", "xa!xb!", "a/b:c");
+        List<String> replacements = List.of("_", "<$0>", "", "[$1]", "x$");
+        Random random = new Random(20261229);
+        Set<Class<?>> classes = new HashSet<>();
+        boolean delimitedCapture = false;
+        for (String pattern : patterns) {
+            TrinoRegexp oracle = TrinoRegexp.compile(utf8(pattern));
+            boolean anyMatch = false;
+            for (boolean generateBytecode : new boolean[] {false, true}) {
+                TrinoRegexp regexp = TrinoRegexp.compile(utf8(pattern), TrinoRegexp.Options.defaults().setGenerateBytecode(generateBytecode));
+                classes.add(regexp.usesGeneratedBytecode() ? TrinoRegexp.CompiledScanTrinoRegexp.class : regexp.getClass());
+                delimitedCapture |= regexp.usesGeneratedBytecode() && regexp.re2().scanPlan().operationsForDiagnostics().contains("RE2_DELIMITED_CAPTURE");
+                String description = pattern + " generateBytecode=" + generateBytecode;
+                for (int columnIndex = 0; columnIndex < 2; columnIndex++) {
+                    List<Slice> sources = new ArrayList<>();
+                    for (String source : fixedSources) {
+                        sources.add(utf8(source));
+                    }
+                    for (int index = 0; index < 30; index++) {
+                        ByteArrayOutputStream source = new ByteArrayOutputStream();
+                        for (int symbol = random.nextInt(7); symbol > 0; symbol--) {
+                            source.writeBytes(symbols.get(random.nextInt(symbols.size())));
+                        }
+                        sources.add(Slices.wrappedBuffer(source.toByteArray()));
+                    }
+                    Collections.shuffle(sources, random);
+                    Column column = column(random, sources);
+                    anyMatch |= assertBatches(description, regexp, oracle, replacements, column, selections(random, column.rowCount()), random);
+                }
+                assertBatches(description + " wide", regexp, oracle, replacements, wideColumn(oracle, fixedSources), List.of(new Selection(null, 0, 65)), random);
+            }
+            assertThat(anyMatch).as(pattern).isTrue();
+        }
+        Set<Class<?>> expectedClasses = new HashSet<>(Arrays.asList(TrinoRegexp.class.getPermittedSubclasses()));
+        expectedClasses.add(TrinoRegexp.class);
+        if (!VectorSupport.isAvailable()) {
+            expectedClasses.remove(TrinoRegexp.FullCaseFoldAlternationTrinoRegexp.class);
+        }
+        assertThat(classes).containsExactlyInAnyOrderElementsOf(expectedClasses);
+        assertThat(delimitedCapture).isTrue();
+    }
+
+    /// Each batch form checks its arguments before it reads a row, except each listed position,
+    /// which it checks as it reads it, and checks each row that is not NULL before it runs the
+    /// operation on it, as [TestTrinoLikeKernel#testFilterBatchArgumentChecks] checks LIKE's, both
+    /// interpreted and generated. A rejected call writes nothing, apart from the results before a
+    /// listed position it rejects. An extraction checks its group as `extract` does, and a
+    /// replacement its template for null, even when it reads no row. A batch rejects an output
+    /// that shares storage with an input that the loop reads after writing the output, or with
+    /// another output.
+    @Test
+    public void testBatchArgumentChecks()
+    {
+        // The rows xa!, -, xb!, and --, in a backing array with bytes on both sides.
+        Slice values = utf8("[xa!-xb!--]").slice(1, 9);
+        int[] offsets = {0, 3, 4, 7, 9};
+        int[] all = {0, 1, 2, 3};
+        TrinoRegexp generated = TrinoRegexp.compile(utf8("x([a-z]+)!"), TrinoRegexp.Options.defaults().setGenerateBytecode(true));
+        assertThat(generated.usesGeneratedBytecode()).isTrue();
+        // Each batch method, writing to outputs with room for four results.
+        List<BatchCall> calls = List.of(
+                (regexp, rows, rowOffsets, valid, base, positions, first, count, outputs) -> {
+                    if (positions == null) {
+                        regexp.filterBatch(rows, rowOffsets, valid, base, first, count, false, outputs.selected());
+                    }
+                    else {
+                        regexp.filterBatch(rows, rowOffsets, valid, base, positions, first, count, false, outputs.selected());
+                    }
+                },
+                (regexp, rows, rowOffsets, valid, base, positions, first, count, outputs) -> {
+                    if (positions == null) {
+                        regexp.containsBatch(rows, rowOffsets, valid, base, first, count, outputs.matches(), outputs.outputValid());
+                    }
+                    else {
+                        regexp.containsBatch(rows, rowOffsets, valid, base, positions, first, count, outputs.matches(), outputs.outputValid());
+                    }
+                },
+                (regexp, rows, rowOffsets, valid, base, positions, first, count, outputs) -> {
+                    if (positions == null) {
+                        regexp.countBatch(rows, rowOffsets, valid, base, first, count, outputs.counts(), outputs.outputValid());
+                    }
+                    else {
+                        regexp.countBatch(rows, rowOffsets, valid, base, positions, first, count, outputs.counts(), outputs.outputValid());
+                    }
+                },
+                (regexp, rows, rowOffsets, valid, base, positions, first, count, outputs) -> {
+                    if (positions == null) {
+                        regexp.extractBatch(rows, rowOffsets, valid, base, first, count, 1, outputs.sliceOutput(), outputs.outputOffsets(), outputs.outputValid());
+                    }
+                    else {
+                        regexp.extractBatch(rows, rowOffsets, valid, base, positions, first, count, 1, outputs.sliceOutput(), outputs.outputOffsets(), outputs.outputValid());
+                    }
+                },
+                (regexp, rows, rowOffsets, valid, base, positions, first, count, outputs) -> {
+                    if (positions == null) {
+                        regexp.replaceBatch(rows, rowOffsets, valid, base, first, count, utf8("$1"), outputs.sliceOutput(), outputs.outputOffsets(), outputs.outputValid());
+                    }
+                    else {
+                        regexp.replaceBatch(rows, rowOffsets, valid, base, positions, first, count, utf8("$1"), outputs.sliceOutput(), outputs.outputOffsets(), outputs.outputValid());
+                    }
+                });
+        for (TrinoRegexp regexp : List.of(TrinoRegexp.compile(utf8("x([a-z]+)!")), generated)) {
+            String description = "generated=" + regexp.usesGeneratedBytecode();
+            // Each output starts with the opposite of what the call writes.
+            int[] output = {-1, -1, -1, -1};
+            assertThat(regexp.filterBatch(values, offsets, null, 0, 0, 4, false, output)).as(description).isEqualTo(2);
+            assertThat(output).as(description).containsExactly(0, 2, -1, -1);
+            assertThat(regexp.filterBatch(values, offsets, new long[] {-1}, 0, all, 0, 4, true, output)).as(description).isEqualTo(2);
+            assertThat(output).as(description).containsExactly(1, 3, -1, -1);
+            long[] matches = {~0b0001L};
+            long[] outputValid = {~0b1011L};
+            assertThat(regexp.containsBatch(values, offsets, new long[] {0b1011}, 0, all, 0, 4, matches, outputValid)).as(description).isTrue();
+            assertThat(matches).as(description).containsExactly(0b0001 | -16L);
+            assertThat(outputValid).as(description).containsExactly(0b1011 | -16L);
+            long[] counts = {0, 1, 1, 1};
+            outputValid[0] = ~0b1011L;
+            assertThat(regexp.countBatch(values, offsets, new long[] {0b1011}, 0, 0, 4, counts, outputValid)).as(description).isTrue();
+            assertThat(counts).as(description).containsExactly(1, 0, 0, 0);
+            assertThat(outputValid).as(description).containsExactly(0b1011 | -16L);
+
+            // The base, the selection, and the validity bits the range covers. Every rejection
+            // before the loop leaves the outputs as they were.
+            Outputs untouched = new Outputs();
+            for (BatchCall call : calls) {
+                for (int[] positions : Arrays.asList(null, all)) {
+                    assertThatThrownBy(() -> call.run(regexp, values, offsets, null, -1, positions, 0, 1, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                    assertThatThrownBy(() -> call.run(regexp, values, offsets, null, 5, positions, 0, 0, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                    assertThatThrownBy(() -> call.run(regexp, values, offsets, null, 0, positions, -1, 1, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                    assertThatThrownBy(() -> call.run(regexp, values, offsets, null, 0, positions, 0, -1, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                    assertThatThrownBy(() -> call.run(regexp, values, offsets, null, 0, positions, 1, 4, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                }
+                assertThatThrownBy(() -> call.run(regexp, values, offsets, null, 1, null, 0, 4, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                assertThatThrownBy(() -> call.run(regexp, values, offsets, new long[0], 0, null, 0, 1, untouched)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            }
+            untouched.assertUntouched(description);
+
+            // Each row that is not NULL lies within the values, whose backing array has bytes on
+            // both sides; a NULL row's offsets are not read. The validity word a listed position
+            // reads is checked as the loop reads it.
+            for (BatchCall call : calls) {
+                for (int[] badOffsets : List.of(new int[] {0, 10}, new int[] {-1, 1}, new int[] {2, 1})) {
+                    for (int[] positions : Arrays.asList(null, new int[] {0})) {
+                        assertThatThrownBy(() -> call.run(regexp, values, badOffsets, null, 0, positions, 0, 1, new Outputs())).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+                        call.run(regexp, values, badOffsets, new long[] {0}, 0, positions, 0, 1, new Outputs());
+                    }
+                }
+                assertThatThrownBy(() -> call.run(regexp, values, new int[67], new long[1], 1, new int[] {64}, 0, 1, new Outputs())).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            }
+
+            // A listed position is checked when the loop reads it, after the results before it:
+            // a negative position whose row, at a positive base, has readable offsets, and a
+            // position past the last row whose validity bit is clear, so neither reads anything
+            // the loop would reject.
+            assertSecondPositionRejected(description, regexp, values, new int[] {0, 0, 3, 4, 7, 9}, null, 1, new int[] {0, -1});
+            assertSecondPositionRejected(description, regexp, values, offsets, new long[] {0b0111}, 0, new int[] {0, 4});
+
+            // The outputs: room for the selection, and a bit of each bitmap for each result.
+            int[] empty = new int[66];
+            int[] shortPositions = {-9, -9, -9};
+            long[] shortCounts = {-9, -9, -9};
+            int[] shortOffsets = {-9, -9, -9, -9};
+            long[] oneWord = {5};
+            DynamicSliceOutput unwritten = new DynamicSliceOutput(4);
+            assertThatThrownBy(() -> regexp.filterBatch(values, offsets, null, 0, 0, 4, false, shortPositions)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.filterBatch(values, offsets, null, 0, all, 0, 4, false, shortPositions)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThat(regexp.containsBatch(values, empty, null, 0, 0, 64, new long[1], new long[1])).as(description).isFalse();
+            assertThatThrownBy(() -> regexp.containsBatch(values, empty, null, 0, 0, 65, oneWord, new long[2])).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.containsBatch(values, empty, null, 0, 0, 65, new long[2], oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.containsBatch(values, offsets, null, 0, all, 0, 4, new long[0], oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThat(regexp.countBatch(values, empty, null, 0, 0, 64, new long[64], new long[1])).as(description).isFalse();
+            assertThatThrownBy(() -> regexp.countBatch(values, offsets, null, 0, 0, 4, shortCounts, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.countBatch(values, offsets, null, 0, all, 0, 4, shortCounts, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.countBatch(values, empty, null, 0, 0, 65, new long[65], oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.extractBatch(values, offsets, null, 0, 0, 4, 1, unwritten, shortOffsets, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.extractBatch(values, offsets, null, 0, all, 0, 4, 1, unwritten, shortOffsets, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.extractBatch(values, empty, null, 0, 0, 65, 1, unwritten, new int[66], oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, null, 0, 0, 4, utf8("_"), unwritten, shortOffsets, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, null, 0, all, 0, 4, utf8("_"), unwritten, shortOffsets, oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.replaceBatch(values, empty, null, 0, 0, 65, utf8("_"), unwritten, new int[66], oneWord)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            long[] untouchedCounts = {-9, -9, -9, -9};
+            int[] untouchedOffsets = {-9, -9, -9, -9, -9};
+            assertThatThrownBy(() -> regexp.countBatch(values, offsets, null, 0, all, 0, 4, untouchedCounts, new long[0])).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.extractBatch(values, offsets, null, 0, all, 0, 4, 1, unwritten, untouchedOffsets, new long[0])).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, null, 0, all, 0, 4, utf8("_"), unwritten, untouchedOffsets, new long[0])).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThat(shortPositions).as(description).containsOnly(-9);
+            assertThat(shortCounts).as(description).containsOnly(-9);
+            assertThat(shortOffsets).as(description).containsOnly(-9);
+            assertThat(untouchedCounts).as(description).containsOnly(-9);
+            assertThat(untouchedOffsets).as(description).containsOnly(-9);
+            assertThat(oneWord).as(description).containsOnly(5);
+            assertThat(unwritten.size()).as(description).isZero();
+
+            // The filter output may be the positions but not the offsets, and no other output may
+            // share storage with an input that the loop reads after writing the output, or with
+            // another output.
+            int[] sharedOffsets = offsets.clone();
+            int[] sharedPositions = all.clone();
+            long[] sharedBits = {-1};
+            assertAliasRejected(
+                    description,
+                    "output and offsets must be different arrays",
+                    () -> regexp.filterBatch(values, sharedOffsets, null, 0, 0, 4, false, sharedOffsets),
+                    () -> regexp.filterBatch(values, sharedOffsets, null, 0, all, 0, 4, false, sharedOffsets));
+            assertAliasRejected(
+                    description,
+                    "matches and valid must be different arrays",
+                    () -> regexp.containsBatch(values, offsets, sharedBits, 0, 0, 4, sharedBits, new long[1]),
+                    () -> regexp.containsBatch(values, offsets, sharedBits, 0, all, 0, 4, sharedBits, new long[1]));
+            assertAliasRejected(
+                    description,
+                    "matches and outputValid must be different arrays",
+                    () -> regexp.containsBatch(values, offsets, null, 0, 0, 4, sharedBits, sharedBits),
+                    () -> regexp.containsBatch(values, offsets, null, 0, all, 0, 4, sharedBits, sharedBits));
+            assertAliasRejected(
+                    description,
+                    "counts and valid must be different arrays",
+                    () -> regexp.countBatch(values, offsets, sharedBits, 0, 0, 1, sharedBits, new long[1]),
+                    () -> regexp.countBatch(values, offsets, sharedBits, 0, all, 0, 1, sharedBits, new long[1]));
+            assertAliasRejected(
+                    description,
+                    "counts and outputValid must be different arrays",
+                    () -> regexp.countBatch(values, offsets, null, 0, 0, 1, sharedBits, sharedBits),
+                    () -> regexp.countBatch(values, offsets, null, 0, all, 0, 1, sharedBits, sharedBits));
+            assertAliasRejected(
+                    description,
+                    "outputValid and valid must be different arrays",
+                    () -> regexp.containsBatch(values, offsets, sharedBits, 0, 0, 4, new long[1], sharedBits),
+                    () -> regexp.containsBatch(values, offsets, sharedBits, 0, all, 0, 4, new long[1], sharedBits),
+                    () -> regexp.countBatch(values, offsets, sharedBits, 0, 0, 4, new long[4], sharedBits),
+                    () -> regexp.countBatch(values, offsets, sharedBits, 0, all, 0, 4, new long[4], sharedBits),
+                    () -> regexp.extractBatch(values, offsets, sharedBits, 0, 0, 4, 1, new DynamicSliceOutput(0), new int[5], sharedBits),
+                    () -> regexp.extractBatch(values, offsets, sharedBits, 0, all, 0, 4, 1, new DynamicSliceOutput(0), new int[5], sharedBits),
+                    () -> regexp.replaceBatch(values, offsets, sharedBits, 0, 0, 4, utf8("_"), new DynamicSliceOutput(0), new int[5], sharedBits),
+                    () -> regexp.replaceBatch(values, offsets, sharedBits, 0, all, 0, 4, utf8("_"), new DynamicSliceOutput(0), new int[5], sharedBits));
+            assertAliasRejected(
+                    description,
+                    "outputOffsets and offsets must be different arrays",
+                    () -> regexp.extractBatch(values, sharedOffsets, null, 0, 0, 3, 1, new DynamicSliceOutput(0), sharedOffsets, new long[1]),
+                    () -> regexp.extractBatch(values, sharedOffsets, null, 0, all, 0, 3, 1, new DynamicSliceOutput(0), sharedOffsets, new long[1]),
+                    () -> regexp.replaceBatch(values, sharedOffsets, null, 0, 0, 3, utf8("_"), new DynamicSliceOutput(0), sharedOffsets, new long[1]),
+                    () -> regexp.replaceBatch(values, sharedOffsets, null, 0, all, 0, 3, utf8("_"), new DynamicSliceOutput(0), sharedOffsets, new long[1]));
+            assertAliasRejected(
+                    description,
+                    "outputOffsets and positions must be different arrays",
+                    () -> regexp.extractBatch(values, offsets, null, 0, sharedPositions, 0, 3, 1, new DynamicSliceOutput(0), sharedPositions, new long[1]),
+                    () -> regexp.replaceBatch(values, offsets, null, 0, sharedPositions, 0, 3, utf8("_"), new DynamicSliceOutput(0), sharedPositions, new long[1]));
+            // A DynamicSliceOutput keeps its array across reset, so a slice it returned before the
+            // reset shares the array that the batch writes its results to.
+            DynamicSliceOutput reused = new DynamicSliceOutput(16);
+            reused.writeBytes(utf8("xa!-xb!--"));
+            Slice earlier = reused.slice();
+            reused.reset();
+            assertAliasRejected(
+                    description,
+                    "values and sliceOutput must not share a backing array",
+                    () -> regexp.extractBatch(earlier, offsets, null, 0, 0, 4, 1, reused, new int[5], new long[1]),
+                    () -> regexp.extractBatch(earlier, offsets, null, 0, all, 0, 4, 1, reused, new int[5], new long[1]),
+                    () -> regexp.replaceBatch(earlier, offsets, null, 0, 0, 4, utf8("_"), reused, new int[5], new long[1]),
+                    () -> regexp.replaceBatch(earlier, offsets, null, 0, all, 0, 4, utf8("_"), reused, new int[5], new long[1]));
+            assertAliasRejected(
+                    description,
+                    "replacement and sliceOutput must not share a backing array",
+                    () -> regexp.replaceBatch(values, offsets, null, 0, 0, 4, earlier, reused, new int[5], new long[1]),
+                    () -> regexp.replaceBatch(values, offsets, null, 0, all, 0, 4, earlier, reused, new int[5], new long[1]));
+            assertThat(reused.size()).as(description).isZero();
+
+            // The group and the replacement are checked first, as extract and replace check them,
+            // even with no row to read.
+            for (int group : new int[] {-1, 2}) {
+                Throwable expected = catchThrowable(() -> regexp.extract(values, group));
+                assertThat(expected).as(description).isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> regexp.extractBatch(values, offsets, null, -1, 0, 0, group, new DynamicSliceOutput(0), new int[1], new long[0]))
+                        .as(description)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage(expected.getMessage());
+                assertThatThrownBy(() -> regexp.extractBatch(values, offsets, null, -1, all, 0, 0, group, new DynamicSliceOutput(0), new int[1], new long[0]))
+                        .as(description)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage(expected.getMessage());
+            }
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, null, -1, 0, 0, null, new DynamicSliceOutput(0), new int[1], new long[0]))
+                    .as(description)
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessage("replacement is null");
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, null, -1, all, 0, 0, null, new DynamicSliceOutput(0), new int[1], new long[0]))
+                    .as(description)
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessage("replacement is null");
+
+            // A malformed replacement fails at the first row that holds a match, as replace fails
+            // on a source that holds one, after the results before it: here a NULL row that
+            // holds a match and a row that holds none.
+            DynamicSliceOutput replaced = new DynamicSliceOutput(0);
+            int[] replacedOffsets = {-7, -7, -7, -7};
+            long[] replacedValid = {-7};
+            assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, new long[] {0b1110}, 0, new int[] {0, 1, 2}, 0, 3, utf8("$1$"), replaced, replacedOffsets, replacedValid))
+                    .as(description)
+                    .isInstanceOfSatisfying(TrinoRegexpReplacementException.class, failure -> {
+                        assertThat(failure).as(description).hasMessage("dollar sign cannot be last in replacement at byte offset 2");
+                        assertThat(failure.byteOffset()).as(description).isEqualTo(2);
+                    });
+            assertThat(replaced.slice()).as(description).isEqualTo(utf8("-"));
+            assertThat(replacedOffsets).as(description).containsExactly(0, 0, 1, -7);
+            assertThat(replacedValid).as(description).containsExactly(-6);
+        }
+
+        // Extracting `.` from the rows b and a of an earlier slice of the output would overwrite
+        // b with the first result, b, and then extract b again.
+        DynamicSliceOutput output = new DynamicSliceOutput(2);
+        output.writeBytes(utf8("ab"));
+        Slice rows = output.slice();
+        output.reset();
+        assertThatThrownBy(() -> TrinoRegexp.compile(utf8(".")).extractBatch(rows, new int[] {0, 1, 2}, null, 0, new int[] {1, 0}, 0, 2, 0, output, new int[3], new long[1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("values and sliceOutput must not share a backing array");
+    }
+
+    /// Requires each batch of `regexp` over the rows at `positions`, the first of them `xa!` and
+    /// the second one that the batch rejects, to write the first result and then throw. An
+    /// extraction and a replacement write the first result's end offset before they read the
+    /// second position.
+    private static void assertSecondPositionRejected(String description, TrinoRegexp regexp, Slice values, int[] offsets, long[] valid, int base, int[] positions)
+    {
+        int[] selected = {-9, -9};
+        assertThatThrownBy(() -> regexp.filterBatch(values, offsets, valid, base, positions, 0, 2, false, selected)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(selected).as(description).containsExactly(0, -9);
+        long[] matches = {-4};
+        long[] outputValid = {-4};
+        assertThatThrownBy(() -> regexp.containsBatch(values, offsets, valid, base, positions, 0, 2, matches, outputValid)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(matches).as(description).containsExactly(-3);
+        assertThat(outputValid).as(description).containsExactly(-3);
+        long[] counts = {-9, -9};
+        outputValid[0] = -4;
+        assertThatThrownBy(() -> regexp.countBatch(values, offsets, valid, base, positions, 0, 2, counts, outputValid)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(counts).as(description).containsExactly(1, -9);
+        assertThat(outputValid).as(description).containsExactly(-3);
+        DynamicSliceOutput extracted = new DynamicSliceOutput(0);
+        int[] outputOffsets = {-7, -7, -7};
+        outputValid[0] = -4;
+        assertThatThrownBy(() -> regexp.extractBatch(values, offsets, valid, base, positions, 0, 2, 1, extracted, outputOffsets, outputValid)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(extracted.slice()).as(description).isEqualTo(utf8("a"));
+        assertThat(outputOffsets).as(description).containsExactly(0, 1, -7);
+        assertThat(outputValid).as(description).containsExactly(-3);
+        DynamicSliceOutput replaced = new DynamicSliceOutput(0);
+        Arrays.fill(outputOffsets, -7);
+        outputValid[0] = -4;
+        assertThatThrownBy(() -> regexp.replaceBatch(values, offsets, valid, base, positions, 0, 2, utf8("<$1>"), replaced, outputOffsets, outputValid)).as(description).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(replaced.slice()).as(description).isEqualTo(utf8("<a>"));
+        assertThat(outputOffsets).as(description).containsExactly(0, 3, -7);
+        assertThat(outputValid).as(description).containsExactly(-3);
+    }
+
+    private static void assertAliasRejected(String description, String message, ThrowingCallable... calls)
+    {
+        for (ThrowingCallable call : calls) {
+            assertThatThrownBy(call)
+                    .as(description)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message);
+        }
+    }
+
+    /// Requires every batch of `regexp` over each of `selections` of `column`, with the column's
+    /// validity bits and without any, to give the results of `oracle`'s single-value operations
+    /// on exact-length copies of its rows, as [#testBatchOperations()] describes, and returns
+    /// whether any row matches.
+    private static boolean assertBatches(String description, TrinoRegexp regexp, TrinoRegexp oracle, List<String> replacements, Column column, List<Selection> selections, Random random)
+    {
+        boolean[] matches = new boolean[column.rowCount()];
+        boolean anyMatch = false;
+        for (int position = 0; position < column.rowCount(); position++) {
+            matches[position] = oracle.contains(column.rowCopy(position));
+            anyMatch |= matches[position];
+        }
+        for (Selection selection : selections) {
+            int[] rows = selection.rows();
+            for (long[] valid : Arrays.asList(column.valid(), null)) {
+                boolean nullable = valid != null;
+                assertFilterBatch(description, column, nullable, matches, selection, (negated, batchRows, output) -> batchRows.positions() == null
+                        ? regexp.filterBatch(column.values(), column.offsets(), valid, column.base(), batchRows.first(), batchRows.count(), negated, output)
+                        : regexp.filterBatch(column.values(), column.offsets(), valid, column.base(), batchRows.positions(), batchRows.first(), batchRows.count(), negated, output));
+                assertMatchesBatch(description + " contains", column, nullable, matches, selection, random, (results, resultsValid) -> selection.positions() == null
+                        ? regexp.containsBatch(column.values(), column.offsets(), valid, column.base(), selection.first(), selection.count(), results, resultsValid)
+                        : regexp.containsBatch(column.values(), column.offsets(), valid, column.base(), selection.positions(), selection.first(), selection.count(), results, resultsValid));
+
+                String batch = "%s %s nullable=%s".formatted(description, selection.description(), nullable);
+                long[] counts = new long[rows.length + 1];
+                Arrays.fill(counts, -7);
+                long[] countValid = randomBits(random, rows.length);
+                long[] originalCountValid = countValid.clone();
+                boolean anyNull = selection.positions() == null
+                        ? regexp.countBatch(column.values(), column.offsets(), valid, column.base(), selection.first(), selection.count(), counts, countValid)
+                        : regexp.countBatch(column.values(), column.offsets(), valid, column.base(), selection.positions(), selection.first(), selection.count(), counts, countValid);
+                boolean expectedAnyNull = false;
+                for (int index = 0; index < rows.length; index++) {
+                    boolean isNull = nullable && column.isNull(rows[index]);
+                    expectedAnyNull |= isNull;
+                    assertThat(counts[index]).as("%s count %s", batch, index).isEqualTo(isNull ? 0 : oracle.count(column.rowCopy(rows[index])));
+                    assertThat(isSet(countValid, index)).as("%s count %s", batch, index).isEqualTo(!isNull);
+                }
+                assertThat(anyNull).as("%s count", batch).isEqualTo(expectedAnyNull);
+                assertThat(counts[rows.length]).as("%s count", batch).isEqualTo(-7);
+                assertBitsUnchanged(batch + " count", countValid, originalCountValid, rows.length);
+
+                for (int group = 0; group <= regexp.capturingGroupCount(); group++) {
+                    int extractGroup = group;
+                    assertSliceBatch(batch + " extract " + group, column, nullable, rows, random, source -> oracle.extract(source, extractGroup), (sliceOutput, outputOffsets, outputValid) -> selection.positions() == null
+                            ? regexp.extractBatch(column.values(), column.offsets(), valid, column.base(), selection.first(), selection.count(), extractGroup, sliceOutput, outputOffsets, outputValid)
+                            : regexp.extractBatch(column.values(), column.offsets(), valid, column.base(), selection.positions(), selection.first(), selection.count(), extractGroup, sliceOutput, outputOffsets, outputValid));
+                }
+                for (String replacement : replacements) {
+                    Slice template = utf8(replacement);
+                    assertSliceBatch(batch + " replace " + replacement, column, nullable, rows, random, source -> oracle.replace(source, template), (sliceOutput, outputOffsets, outputValid) -> selection.positions() == null
+                            ? regexp.replaceBatch(column.values(), column.offsets(), valid, column.base(), selection.first(), selection.count(), template, sliceOutput, outputOffsets, outputValid)
+                            : regexp.replaceBatch(column.values(), column.offsets(), valid, column.base(), selection.positions(), selection.first(), selection.count(), template, sliceOutput, outputOffsets, outputValid));
+                }
+            }
+        }
+        return anyMatch;
+    }
+
+    /// Requires a batch that appends its results to an output to give, for each of `rows`,
+    /// `operation`'s result on a copy of the row, or NULL for a row that is NULL, counting no row
+    /// NULL unless `nullable`, or a `null` result, up to the first row on which `operation` throws
+    /// a replacement failure, and to throw that failure there. The output already holds bytes,
+    /// and the batch leaves them as they were. It ends each result it completes at the size of
+    /// the output and leaves the offsets and validity bits past the last such result as they
+    /// were.
+    private static void assertSliceBatch(String description, Column column, boolean nullable, int[] rows, Random random, Function<Slice, Slice> operation, SliceBatch batch)
+    {
+        List<Slice> expected = new ArrayList<>();
+        TrinoRegexpReplacementException failure = null;
+        for (int position : rows) {
+            if (nullable && column.isNull(position)) {
+                expected.add(null);
+                continue;
+            }
+            try {
+                expected.add(operation.apply(column.rowCopy(position)));
+            }
+            catch (TrinoRegexpReplacementException e) {
+                failure = e;
+                break;
+            }
+        }
+
+        Slice prior = utf8("prior");
+        DynamicSliceOutput sliceOutput = new DynamicSliceOutput(0);
+        sliceOutput.writeBytes(prior);
+        int[] outputOffsets = new int[rows.length + 2];
+        Arrays.fill(outputOffsets, -7);
+        long[] outputValid = randomBits(random, rows.length);
+        long[] originalValid = outputValid.clone();
+        if (failure != null) {
+            TrinoRegexpReplacementException expectedFailure = failure;
+            assertThatThrownBy(() -> batch.run(sliceOutput, outputOffsets, outputValid))
+                    .as(description)
+                    .isInstanceOfSatisfying(TrinoRegexpReplacementException.class, actual -> {
+                        assertThat(actual).as(description).hasMessage(expectedFailure.getMessage());
+                        assertThat(actual.byteOffset()).as(description).isEqualTo(expectedFailure.byteOffset());
+                    });
+        }
+        else {
+            assertThat(batch.run(sliceOutput, outputOffsets, outputValid)).as(description).isEqualTo(expected.contains(null));
+        }
+        int completed = expected.size();
+        assertThat(sliceOutput.slice().slice(0, prior.length())).as(description).isEqualTo(prior);
+        assertThat(outputOffsets[0]).as(description).isEqualTo(prior.length());
+        for (int index = 0; index < completed; index++) {
+            Slice result = sliceOutput.slice().slice(outputOffsets[index], outputOffsets[index + 1] - outputOffsets[index]);
+            Slice expectedResult = expected.get(index);
+            assertThat(isSet(outputValid, index)).as("%s result %s", description, index).isEqualTo(expectedResult != null);
+            assertThat(result).as("%s result %s", description, index).isEqualTo(expectedResult == null ? Slices.EMPTY_SLICE : expectedResult);
+        }
+        assertThat(outputOffsets[completed]).as(description).isEqualTo(sliceOutput.size());
+        assertThat(Arrays.copyOfRange(outputOffsets, completed + 1, outputOffsets.length)).as(description).containsOnly(-7);
+        assertBitsUnchanged(description, outputValid, originalValid, completed);
+    }
+
+    /// Returns a column of 65 rows: 64 of `-`, the fourth of them NULL, and then the first of
+    /// `sources` that `regexp` matches, whose bits lie in the second word of each bitmap.
+    private static Column wideColumn(TrinoRegexp regexp, List<String> sources)
+    {
+        byte[] match = sources.stream()
+                .map(TestTrinoRegexpFunctions::utf8)
+                .filter(regexp::contains)
+                .findFirst()
+                .orElseThrow()
+                .getBytes();
+        byte[] values = new byte[64 + match.length];
+        Arrays.fill(values, 0, 64, (byte) '-');
+        System.arraycopy(match, 0, values, 64, match.length);
+        int[] offsets = IntStream.rangeClosed(0, 65).map(position -> position == 65 ? values.length : position).toArray();
+        return new Column(Slices.wrappedBuffer(values), offsets, new long[] {~(1L << 3), -1}, 0, 65);
+    }
+
     @Test
     public void testMalformedUtf8IsNotValidated()
     {
@@ -1113,7 +1672,6 @@ public class TestTrinoRegexpFunctions
         // byte offset: before, inside, and after its matches, and inside its characters. The
         // reference is the whole expression on the plain engine's NFA.
         TrinoRegexp.Options generating = TrinoRegexp.Options.defaults().setGenerateBytecode(true);
-        String literalSet = "ERROR|WARN|FATAL|" + IntStream.range(0, 62).mapToObj(index -> "filler" + index).collect(Collectors.joining("|"));
         List<MalformedInputRoute> routes = List.of(
                 new MalformedInputRoute("fixed-width byte", TrinoRegexp.compile(utf8("\\d{3}-\\d{2}")), "123-45é", regexp -> regexp instanceof TrinoRegexp.FixedWidthByteTrinoRegexp),
                 new MalformedInputRoute("character class", TrinoRegexp.compile(utf8("\\p{L}+")), "aé 中", regexp -> regexp.re2().hasCharacterClassSpan()),
@@ -1122,7 +1680,7 @@ public class TestTrinoRegexpFunctions
                 new MalformedInputRoute("dot-star literal", TrinoRegexp.compile(utf8(".*ab.*")), "éab\nab", TrinoRegexp::usesDotStarLiteralSpanMatcherForDiagnostics),
                 new MalformedInputRoute("literal alternation", TrinoRegexp.compile(utf8("WARN|é中")), "WARN é中", regexp -> regexp.literalAlternationSpanMatcher() != null),
                 new MalformedInputRoute("folded literal alternation", TrinoRegexp.compile(utf8("[Xx]ylophone|[Zz]ephyr")), "Xylophone ézephyr", regexp -> (regexp.literalAlternationSpanMatcher() instanceof LiteralAlternationSpanMatcher.FoldedMatcher) == VectorSupport.isAvailable()),
-                new MalformedInputRoute("literal set", TrinoRegexp.compile(utf8(literalSet)), "WARN éERROR", TrinoRegexp::usesLiteralSetMatcherForDiagnostics),
+                new MalformedInputRoute("literal set", TrinoRegexp.compile(utf8(LITERAL_SET)), "WARN éERROR", TrinoRegexp::usesLiteralSetMatcherForDiagnostics),
                 new MalformedInputRoute("exact literal", TrinoRegexp.compile(utf8("é中")), "aé中b", regexp -> regexp.re2().hasExactLiteralSpan()),
                 new MalformedInputRoute("begin line", TrinoRegexp.compile(utf8("(?m)^")), "é\nb", TrinoRegexp::usesTrinoBeginLineCountForDiagnostics),
                 new MalformedInputRoute("scan plan", TrinoRegexp.compile(utf8("https?://([^/]+)/")), "http://hé/", regexp -> regexp.re2().usesScanPlanForDiagnostics()),
@@ -1444,4 +2002,37 @@ public class TestTrinoRegexpFunctions
     private record DirectRoute(String pattern, String source, long count, long secondPosition, String first, List<String> all, List<String> split, String replaced) {}
 
     private record MalformedInputRoute(String name, TrinoRegexp regexp, String sample, Predicate<TrinoRegexp> route) {}
+
+    /// A batch that appends its results to `sliceOutput`.
+    private interface SliceBatch
+    {
+        boolean run(DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid);
+    }
+
+    /// A batch method over a column and a selection, a range from `first` when `positions` is
+    /// null, that writes to `outputs`.
+    private interface BatchCall
+    {
+        void run(TrinoRegexp regexp, Slice values, int[] offsets, long[] valid, int base, int[] positions, int first, int count, Outputs outputs);
+    }
+
+    /// Outputs with room for four results, holding values that a batch over the rows of
+    /// [#testBatchArgumentChecks()] would change.
+    private record Outputs(int[] selected, long[] matches, long[] counts, DynamicSliceOutput sliceOutput, int[] outputOffsets, long[] outputValid)
+    {
+        Outputs()
+        {
+            this(new int[] {-9, -9, -9, -9}, new long[] {0b1010}, new long[] {-9, -9, -9, -9}, new DynamicSliceOutput(4), new int[] {-9, -9, -9, -9, -9}, new long[] {-16});
+        }
+
+        void assertUntouched(String description)
+        {
+            assertThat(selected).as(description).containsOnly(-9);
+            assertThat(matches).as(description).containsExactly(0b1010);
+            assertThat(counts).as(description).containsOnly(-9);
+            assertThat(sliceOutput.size()).as(description).isZero();
+            assertThat(outputOffsets).as(description).containsOnly(-9);
+            assertThat(outputValid).as(description).containsExactly(-16);
+        }
+    }
 }
