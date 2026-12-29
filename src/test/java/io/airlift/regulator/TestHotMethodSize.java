@@ -232,9 +232,10 @@ public class TestHotMethodSize
         }
     }
 
-    /// Keeps the generated `matches` of a LIKE pattern small enough for C2 to inline into a
-    /// caller that holds the pattern as a constant, with the longest prefix and suffix that it
-    /// compares inline on both sides of a middle.
+    /// Keeps the generated `matches` of a LIKE pattern small enough for C2 to inline into a caller
+    /// that holds the pattern as a constant, and its `matchesRange` small enough to inline into the
+    /// batch loops, with the longest prefix and suffix that it compares inline on both sides of a
+    /// middle.
     @Test
     public void testGeneratedLikeMatchesFitsInlineSize()
     {
@@ -250,7 +251,10 @@ public class TestHotMethodSize
                 "abcdefghijklmnopq%abcdefghijklmnopq")) {
             TrinoLikePattern compiled = TrinoLikePattern.compile(utf8Slice(pattern));
             for (boolean aarch64 : new boolean[] {false, true}) {
-                assertEntriesFitInlineSize("LIKE " + pattern + " aarch64=" + aarch64, TrinoLikeKernelGenerator.classfileForDiagnostics(compiled.kernelForDiagnostics(), aarch64));
+                String description = "LIKE " + pattern + " aarch64=" + aarch64;
+                byte[] classfile = TrinoLikeKernelGenerator.classfileForDiagnostics(compiled.kernelForDiagnostics(), aarch64);
+                assertEntriesFitInlineSize(description, classfile);
+                assertMethodsFitInlineSize(description, "matchesRange", classfile, method -> method.methodName().equalsString("matchesRange"));
             }
         }
     }

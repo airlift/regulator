@@ -15,8 +15,16 @@ package io.airlift.regulator;
 
 import io.airlift.slice.Slice;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
+
 final class LiteralMatchKernel
 {
+    private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final long LOW_BITS = 0x0101010101010101L;
+    private static final long HIGH_BITS = 0x8080808080808080L;
+
     private LiteralMatchKernel() {}
 
     static int shortLiteralWidth(int length)
@@ -92,5 +100,34 @@ final class LiteralMatchKernel
     {
         int literalLength = literal.length();
         return input.equals(offset, literalLength, literal, 0, literalLength);
+    }
+
+    /// Returns the array index of the first `value` in `input` at an index from `offset` up to,
+    /// but not including, `end`, or `-1`, as [Slice#indexOf(Slice,int)] searches for a one-byte
+    /// literal: a word at a time, then byte by byte through the at most seven bytes left. The
+    /// zero-byte test can also flag a byte above a zero byte, but never one below the first, so
+    /// the lowest flagged byte is the first match.
+    ///
+    /// Unlike the other zero-byte word loops, it builds its constants in the loop, as
+    /// `Slice.indexOf` does, rather than reading them from a field, which AArch64 C2 may need to
+    /// avoid rebuilding them on every word. It keeps the form of the scan it replaced until a
+    /// measurement on the AWS hosts shows the field form is faster.
+    static int findByte(byte[] input, int offset, int end, byte value)
+    {
+        long broadcast = (value & 0xFFL) * LOW_BITS;
+        int index = offset;
+        for (; index <= end - Long.BYTES; index += Long.BYTES) {
+            long difference = ((long) LONG_HANDLE.get(input, index)) ^ broadcast;
+            long zeroBytes = (difference - LOW_BITS) & ~difference & HIGH_BITS;
+            if (zeroBytes != 0) {
+                return index + (Long.numberOfTrailingZeros(zeroBytes) >>> 3);
+            }
+        }
+        for (; index < end; index++) {
+            if (input[index] == value) {
+                return index;
+            }
+        }
+        return -1;
     }
 }

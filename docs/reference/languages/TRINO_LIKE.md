@@ -30,7 +30,9 @@ boolean matches = pattern.matches(Slices.utf8Slice("100%"));
 ## Matching
 
 `matches(input)` always matches the complete input. There are no partial-match,
-capture, or replacement operations.
+capture, or replacement operations. `filterBatch` and `matchesBatch` filter a
+column or match it as a value in one call
+([Batch matching](../REGULATOR_API.md#batch-matching)).
 
 Compiled patterns are immutable and safe to share across threads, and
 `pattern()` returns a copy of the pattern bytes passed to `compile`

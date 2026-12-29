@@ -863,6 +863,9 @@ checks, and folded-byte scans stay on a fixed 128-bit species.
   `TrinoLikeKernelGenerator.LikeEmitter.broadcastOperand`
 - **Applies when:** A word loop repeatedly tests for a zero byte. The class
   counter and generated LIKE broadcasts use the field form only on AArch64.
+  Interpreted one-byte LIKE contains, `LiteralMatchKernel.findByte`, is a
+  deliberate exception: it keeps the in-loop constant of the `Slice.indexOf`
+  scan it replaced until a measurement shows the field form is faster there.
   [Vector API](ENGINE_MAP.md#vector-api).
 - **What it does:** aarch64 cannot encode the subtraction of
   `0x0101010101010101` as an immediate, and C2 rebuilt the constant with four

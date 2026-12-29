@@ -24,7 +24,9 @@ bytecode enabled.
 ## Working with Slice inputs
 
 Patterns and inputs are `io.airlift.slice.Slice` values; there are no `String`
-or `CharSequence` overloads.
+or `CharSequence` overloads. The Trino batch methods read a column as its
+values slice, offsets, and validity bits
+([Batch matching](reference/REGULATOR_API.md#batch-matching)).
 
 - **Match and capture spans use byte offsets** from the start of the logical
   `Slice`. These differ from UTF-16 `String` indexes and backing-array offsets.
