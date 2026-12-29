@@ -849,13 +849,16 @@ Mycroft's zero-byte test and memchr's overlapping final load. Verify
 candidates outside the loop so C2 can unroll it. Switch to Knuth–Morris–Pratt
 when failed comparisons exceed the bytes covered plus a fixed allowance,
 bounding work on long partial matches. Interpreted one-byte contains uses
-`Slice.indexOf`.
+the word scan of `Slice.indexOf`, on the backing array.
 
 AArch64 C2 cannot encode the negated SWAR constant as an immediate and can
 rebuild it on every word. Read the positive constant from a field so C2 can
 keep it in a register.
 [`klauspost/compress` and the Go compiler report](docs/reference/OPTIMIZATION_CATALOG.md#swar-constants-held-in-registers)
-describe the same problem on ARM.
+describe the same problem on ARM. Interpreted one-byte contains is a
+deliberate exception: it keeps the in-loop constant of the `Slice.indexOf`
+scan it replaced until a measurement on the AWS hosts shows the field form
+is faster there.
 
 The pair scan beat `Slice.indexOf` on the normative rows overall on r9g and
 r8i. It saves work when the first byte is common but does extra work when it
@@ -4257,11 +4260,13 @@ against the ordinary engine even alongside generated patterns.
 ### Generated Trino LIKE Kernels
 
 `TrinoLikePattern.Options.setGenerateBytecode` is off by default.
-Every LIKE strategy is eligible. Its only entry, `matches`, checks the
-whole input, so even `%`, `%%` and the empty pattern qualify. Giving
+Every LIKE strategy is eligible. Its single-value entry, `matches`, checks
+the whole input, so even `%`, `%%` and the empty pattern qualify. Giving
 each hot pattern its own entry isolates its profile from the shared
-strategy switch. Preserve the interpreter's result even on malformed
-UTF-8.
+strategy switch. The class also emits its own `filterBatch` and
+`matchesBatch` row loops, which call its own kernel, so a shared caller
+dispatches once per batch rather than once per row. Preserve the
+interpreter's result even on malformed UTF-8.
 
 Use the [Trino generation rules](#generated-trino-scan-kernels) for
 compile-time generation, silent fallback, hidden classes, hot constants

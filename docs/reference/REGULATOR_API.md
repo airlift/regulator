@@ -25,9 +25,10 @@ compiled plans can also share specialized literal and literal-gap kernels where
 the languages agree.
 
 Patterns, inputs, captures, and transformed text use `io.airlift.slice.Slice`;
-there are no `String` or `CharSequence` overloads. Boolean, count, position, and
-pattern-ID operations return primitive values or arrays, and decoding bytes into
-strings is always explicit. Captures are zero-copy `Slice` views that retain
+there are no `String` or `CharSequence` overloads. The
+[batch methods](#batch-matching) read a column as its values slice, offsets, and
+validity bits. Boolean, count, position, and pattern-ID operations return
+primitive values or arrays, and decoding bytes into strings is always explicit. Captures are zero-copy `Slice` views that retain
 the input's backing storage. See
 [Working with Slice inputs](../GETTING_STARTED.md#working-with-slice-inputs) for
 conversion guidance. Regex matching can use an existing `Slice` directly
@@ -448,6 +449,9 @@ escape syntax or invalid UTF-8 in the pattern throws
 `TrinoLikePatternSyntaxException` with `byteOffset()` relative to the logical
 pattern `Slice`.
 
+To filter a column or match it as a value, use
+[batch matching](#batch-matching).
+
 Compiled LIKE patterns are immutable and thread-safe. Their `pattern()` method
 returns a copy of the pattern bytes. They have no captures, partial-input
 matching, `MatchResult`, replacements, memory budget, or conversion to RE2.
@@ -640,8 +644,8 @@ default) to compile an eligible pattern into a dedicated hidden JVM class during
   `contains` runs the plan rather than a retained literal kernel); other
   overloads delegate to these.
 - `TrinoLikePattern.Options.setGenerateBytecode(true)` — compiles the LIKE
-  pattern's `matches` into a hidden class, lacking one only if class generation
-  fails or would be too large for HotSpot to compile.
+  pattern's `matches` and batch loops into a hidden class, lacking one only if
+  class generation fails or would be too large for HotSpot to compile.
 
 Regex scan plans require a pattern that cannot match empty. Operations
 outside the plan keep their usual routes. Results are identical whether
@@ -693,6 +697,75 @@ Fix constant arguments such as an extract group with
 checks as the public methods, and the JIT can eliminate checks whose outcomes are
 known at the call site (such as a constant group's range check or a null check
 the caller already ran).
+
+## Batch matching
+
+A query engine whose generated code holds many LIKE patterns in one shared
+filter or projection class calls each pattern from the same call site, which
+sees every pattern's generated class. The batch methods of `TrinoLikePattern`
+cross that call site once per batch instead of once per row:
+
+```java
+int selected = pattern.filterBatch(values, offsets, valid, base, start, count, negated, output);
+int narrowed = pattern.filterBatch(values, offsets, valid, base, positions, positionsOffset, count, negated, positions);
+boolean anyNull = pattern.matchesBatch(values, offsets, valid, base, start, count, matches, outputValid);
+```
+
+The arguments are a column as Trino's `VariableWidthBlock` stores one, passed
+unchanged from its raw slice, offsets, validity bits, and array base:
+
+- Row `p` holds the bytes of `values` from `offsets[base + p]` to
+  `offsets[base + p + 1]`, offsets relative to the start of `values`.
+- `valid` holds a bit per row, bit `i` in bit `i % 64` of `valid[i / 64]`, where
+  bit `base + p` is set when row `p` is not NULL; `null` means no row is NULL.
+- The rows are a range, `start` through `start + count - 1`, or a list,
+  `positions[positionsOffset]` through `positions[positionsOffset + count - 1]`,
+  in any order and possibly repeated. Every batch method has both forms.
+
+`filterBatch` filters. Each call writes the position of every selected row to
+the start of `output`, in the order of the range or list, and returns how many
+it wrote; it writes nothing past them. A row is selected when it is not NULL and matches, or with
+`negated`, when it is not NULL and does not match: a NULL row is never selected,
+as SQL drops it from the result of `LIKE` and of `NOT LIKE`. Each row matches as
+`matches` matches its bytes. `output` may be `positions` itself, which narrows
+the selection in place: the narrowed list starts at `positions[0]`, even when
+`positionsOffset` is not 0.
+
+`matchesBatch` gives `LIKE` as a value, as a `CASE` or a projection needs it.
+Result `i` is for the `i`th row of the range or list, and is what `matches`
+returns for the row's bytes, or NULL for a NULL row, as SQL's `LIKE` is:
+
+- Bit `i` of `matches`, in the layout of `valid` from bit 0, is set for a true
+  result and cleared for a false or NULL one.
+- Bit `i` of `outputValid`, in the same layout, is set for a result that is not
+  NULL and cleared for a NULL one. Every bit below `count` of `outputValid` and
+  `matches` is written and no other.
+- It returns whether any result is NULL, so the results form a column as
+  `new BitArrayBlock(count, anyNull ? Optional.of(outputValid) : Optional.empty(), matches)`
+  builds one.
+
+An output must not share an array with an input that the loop reads after
+writing that output, or with another output. A call throws
+`IllegalArgumentException` when:
+
+- `output` is `offsets`.
+- `matches` or `outputValid` is `valid`.
+- `outputValid` is `matches`.
+
+`output` may still be `positions`, as above.
+
+A call checks its arguments before it reads a row, except each listed
+position, which it checks, with the validity word it reads, as it reads it,
+after the results before it are written. It checks each row that is not NULL
+before matching it, throwing `IndexOutOfBoundsException` for a row outside
+`values`; a NULL row's offsets are not read. No batch form allocates once the
+thread's wildcard workspace is warm.
+
+A pattern with generated bytecode declares its own batch loops, which call the
+class's own `matchesRange`, so the per-row call has one target and the shared call site
+makes one virtual call per batch. An interpreted pattern runs the same loops in
+`TrinoLikePattern`. Every form can be [bound](#binding-a-compiled-pattern) like
+any public method.
 
 ## Byte frequencies
 

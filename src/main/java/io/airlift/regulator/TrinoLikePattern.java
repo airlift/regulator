@@ -24,8 +24,14 @@ import io.airlift.slice.Slices;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.OptionalInt;
 
+import static io.airlift.regulator.TrinoBatchSupport.batchRowCount;
+import static io.airlift.regulator.TrinoBatchSupport.checkBatchPositions;
+import static io.airlift.regulator.TrinoBatchSupport.checkBatchRange;
+import static io.airlift.regulator.TrinoBatchSupport.checkFilterOutput;
+import static io.airlift.regulator.TrinoBatchSupport.checkMatchesOutput;
 import static java.util.Objects.requireNonNull;
 
 /// A compiled Trino SQL LIKE pattern over UTF-8 bytes.
@@ -115,9 +121,9 @@ public sealed class TrinoLikePattern
         }
 
         /// When enabled, compilation generates a hidden class for the pattern, so
-        /// [TrinoLikePattern#matches(Slice)] runs dedicated bytecode instead of the interpreted
-        /// plan. A pattern whose class cannot be generated compiles as it does without this option.
-        /// Disabled by default.
+        /// [TrinoLikePattern#matches(Slice)] and the batch loops of `filterBatch` and
+        /// `matchesBatch` run dedicated bytecode instead of the interpreted plan. A pattern whose
+        /// class cannot be generated compiles as it does without this option. Disabled by default.
         ///
         /// @see TrinoLikePattern#usesGeneratedBytecode()
         public Options setGenerateBytecode(boolean generateBytecode)
@@ -392,22 +398,207 @@ public sealed class TrinoLikePattern
             case EMPTY -> true;
             case EQUALS, STARTS_WITH -> LiteralMatchKernel.matchesAt(input, 0, prefix);
             case ENDS_WITH -> LiteralMatchKernel.matchesAt(input, length - suffix.length(), suffix);
-            case CONTAINS, ORDERED_LITERALS, TRINO_WILDCARD, LITERAL_GAPS -> matchesComplex(input, length);
+            case CONTAINS, ORDERED_LITERALS, TRINO_WILDCARD, LITERAL_GAPS -> matchesComplex(input, 0, length);
             default -> throw new IllegalStateException("unknown Trino LIKE strategy: " + strategy);
         };
     }
 
-    // TrinoLikeKernelGenerator emits a copy of this method in the entry of a generated pattern;
-    // keep the copy in step.
-    private boolean matchesComplex(Slice input, int length)
+    // TrinoLikeKernelGenerator emits a copy of this method in the entry and the matchesRange of a
+    // generated pattern; keep the copies in step. matches(Slice) passes offset 0.
+    private boolean matchesComplex(Slice input, int offset, int length)
     {
-        if (!startsWith(input, 0, prefix) || !startsWith(input, length - suffix.length(), suffix)) {
+        if (!startsWith(input, offset, prefix) || !startsWith(input, offset + length - suffix.length(), suffix)) {
             return false;
         }
         if (matcher == null) {
             return true;
         }
-        return matcher.matches(input, prefix.length(), length - prefix.length() - suffix.length());
+        return matcher.matches(input, offset + prefix.length(), length - prefix.length() - suffix.length());
+    }
+
+    // The match of one row of a batch loop, the steps of matches(Slice) over the `length` bytes of
+    // `input` from `offset`, which the loop has checked. TrinoLikeKernelGenerator emits a copy of
+    // this method as the matchesRange that the batch loops of a generated pattern call; keep the
+    // copy in step.
+    private boolean matchesRange(Slice input, int offset, int length)
+    {
+        if (length < minimumSize || (maximumSize >= 0 && length > maximumSize)) {
+            return false;
+        }
+        if (shortLiteralWidth != 0) {
+            return LiteralMatchKernel.matchesShortLiteralAt(
+                    input,
+                    strategy == SHORT_ENDS_WITH ? offset + length - suffix.length() : offset,
+                    shortLiteralWidth,
+                    shortLiteralLastOffset,
+                    shortLiteralFirst,
+                    shortLiteralLast);
+        }
+        return switch (strategy) {
+            case EMPTY -> true;
+            case EQUALS, STARTS_WITH -> LiteralMatchKernel.matchesAt(input, offset, prefix);
+            case ENDS_WITH -> LiteralMatchKernel.matchesAt(input, offset + length - suffix.length(), suffix);
+            case CONTAINS, ORDERED_LITERALS, TRINO_WILDCARD, LITERAL_GAPS -> matchesComplex(input, offset, length);
+            default -> throw new IllegalStateException("unknown Trino LIKE strategy: " + strategy);
+        };
+    }
+
+    /// Writes the position of each of the rows `start` through `start + count - 1` of a column that
+    /// is selected to the start of `output`, in order, and returns how many it wrote; the entries
+    /// of `output` past them keep their values. A row is selected when it is not NULL and matches
+    /// the pattern, or with `negated`, when it is not NULL and does not match: a NULL row is never
+    /// selected, as a SQL filter on `LIKE` or `NOT LIKE` drops it. Each row matches as
+    /// [#matches(Slice)] matches its bytes. A pattern with a generated class matches the whole
+    /// batch in that class's own loop.
+    ///
+    /// Every batch form reads a column laid out as Trino's `VariableWidthBlock` stores one. Row
+    /// `p` holds the bytes of `values` from `offsets[base + p]` to `offsets[base + p + 1]`, and is
+    /// not NULL when `valid` is `null` or bit `base + p` of `valid` is set: bit `i` is bit
+    /// `i % 64` of `valid[i / 64]`. `base` must be an index of `offsets`, and the column holds
+    /// `offsets.length - base - 1` rows: a position `p` is a row when `p` is at least 0 and
+    /// `base + p + 1`, the index of the row's end offset, is below `offsets.length`. The bytes of a
+    /// row that is not NULL must lie within `values`; a NULL row's offsets are not read. `output`
+    /// must not be `offsets`, which the loop reads after it writes `output`.
+    ///
+    /// @param values the bytes of every row; offsets are relative to its start
+    /// @param offsets the row offsets into `values`, the first row's start at index `base`
+    /// @param valid the validity bits, the first row's at bit `base`, or `null` when no row is
+    ///         NULL
+    /// @param base the index of the first row in `offsets`, and its bit in `valid`
+    /// @param output receives the selected positions, and must have room for `count` of them
+    /// @return the number of positions written to the start of `output`
+    /// @throws IllegalArgumentException if `output` is `offsets`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `output` is shorter than `count`, or a row that is not NULL lies
+    ///         outside `values`
+    public final int filterBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, boolean negated, int[] output)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkFilterOutput(count, output, offsets);
+        return filterRows(values, offsets, valid, base, rowCount, null, start, count, negated, output);
+    }
+
+    /// Writes the position of each of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]` that is selected, as
+    /// [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] selects the rows of a
+    /// range, to the start of `output` in the order of `positions`, and returns how many it wrote.
+    /// The positions may be in any order and may repeat. `output` may be `positions` itself,
+    /// which narrows the selection in place: the narrowed list starts at `positions[0]`, even when
+    /// `positionsOffset` is not 0. `output` must not be `offsets`. Each position, and the validity
+    /// word it reads, is checked as the loop reads it, after the positions selected before it are
+    /// written.
+    ///
+    /// @return the number of positions written to the start of `output`
+    /// @throws IllegalArgumentException if `output` is `offsets`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `output` is shorter than `count`, or a row that is not
+    ///         NULL lies outside `values`
+    public final int filterBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, boolean negated, int[] output)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkFilterOutput(count, output, offsets);
+        return filterRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, negated, output);
+    }
+
+    /// Matches each of the rows `start` through `start + count - 1` of a column, laid out as
+    /// [#filterBatch(Slice,int\[\],long\[\],int,int,int,boolean,int\[\])] reads one, as the
+    /// value of `LIKE`. Result `i`, for the row `start + i`, is what [#matches(Slice)] returns
+    /// for the row's bytes, or NULL for a NULL row, as SQL's `LIKE` is NULL on NULL. Bit `i` of
+    /// `matches` is set for a result that is true and cleared for one that is false or NULL, and
+    /// bit `i` of `outputValid` is set for a result that is not NULL and cleared for a NULL one,
+    /// both in the layout of `valid` from bit 0; the call writes every bit of both below `count`
+    /// and no other. The results form a column as Trino's `BitArrayBlock` stores one, from
+    /// `matches` and `outputValid`. `matches` and `outputValid` must be different arrays, and
+    /// neither may be `valid`, which the loop reads after it writes them.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `matches` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, `start` or
+    ///         `count` is negative, the rows are beyond the column's last row, `valid` is too
+    ///         short for them, `matches` or `outputValid` has fewer than `count` bits, or a row
+    ///         that is not NULL lies outside `values`
+    public final boolean matchesBatch(Slice values, int[] offsets, long[] valid, int base, int start, int count, long[] matches, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchRange(valid, base, start, count, rowCount);
+        checkMatchesOutput(count, matches, outputValid, valid);
+        return matchesRows(values, offsets, valid, base, rowCount, null, start, count, matches, outputValid);
+    }
+
+    /// Matches each of the rows at `positions[positionsOffset]` through
+    /// `positions[positionsOffset + count - 1]`, as
+    /// [#matchesBatch(Slice,int\[\],long\[\],int,int,int,long\[\],long\[\])] matches a range
+    /// of rows; result `i` is for the row at `positions[positionsOffset + i]`. Each position, and
+    /// the validity word it reads, is checked as the loop reads it, after the results before it
+    /// are written.
+    ///
+    /// @return whether any result is NULL
+    /// @throws IllegalArgumentException if `matches` is `outputValid`, or either is `valid`
+    /// @throws IndexOutOfBoundsException if `base` is not an index of `offsets`, the positions
+    ///         are beyond the end of `positions`, a position is not a row of the column, `valid`
+    ///         is too short for a position, `matches` or `outputValid` has fewer than `count`
+    ///         bits, or a row that is not NULL lies outside `values`
+    public final boolean matchesBatch(Slice values, int[] offsets, long[] valid, int base, int[] positions, int positionsOffset, int count, long[] matches, long[] outputValid)
+    {
+        int rowCount = batchRowCount(values, offsets, base);
+        checkBatchPositions(positions, positionsOffset, count);
+        checkMatchesOutput(count, matches, outputValid, valid);
+        return matchesRows(values, offsets, valid, base, rowCount, positions, positionsOffset, count, matches, outputValid);
+    }
+
+    // The loops of the batch forms, each over the rows first through first + count - 1, or with
+    // positions, over the positions at those indexes, each checked against rowCount. A generated
+    // class overrides each loop with a copy that TrinoLikeKernelGenerator emits and that calls the
+    // class's own matchesRange, so a batch makes one virtual call and the per-row call has one
+    // target; keep the copies in step.
+    int filterRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, boolean negated, int[] output)
+    {
+        int selected = 0;
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                int rowEnd = offsets[row + 1];
+                Objects.checkFromToIndex(rowStart, rowEnd, values.length());
+                if (matchesRange(values, rowStart, rowEnd - rowStart) != negated) {
+                    output[selected] = position;
+                    selected++;
+                }
+            }
+        }
+        return selected;
+    }
+
+    boolean matchesRows(Slice values, int[] offsets, long[] valid, int base, int rowCount, int[] positions, int first, int count, long[] matches, long[] outputValid)
+    {
+        boolean anyNull = false;
+        for (int index = 0; index < count; index++) {
+            int position = positions == null ? first + index : Objects.checkIndex(positions[first + index], rowCount);
+            int row = base + position;
+            if (valid == null || (valid[row >>> 6] & (1L << row)) != 0) {
+                int rowStart = offsets[row];
+                int rowEnd = offsets[row + 1];
+                Objects.checkFromToIndex(rowStart, rowEnd, values.length());
+                if (matchesRange(values, rowStart, rowEnd - rowStart)) {
+                    matches[index >>> 6] |= 1L << index;
+                }
+                else {
+                    matches[index >>> 6] &= ~(1L << index);
+                }
+                outputValid[index >>> 6] |= 1L << index;
+            }
+            else {
+                matches[index >>> 6] &= ~(1L << index);
+                outputValid[index >>> 6] &= ~(1L << index);
+                anyNull = true;
+            }
+        }
+        return anyNull;
     }
 
     // Declared after matches because javac numbers constants in declaration order: declared
@@ -473,8 +664,8 @@ public sealed class TrinoLikePattern
 
     /// Returns whether this compiled pattern has a class generated for it, which only
     /// [Options#setGenerateBytecode(boolean)] enables. Such a pattern is an instance of its
-    /// generated class, whose [#matches(Slice)] replaces the interpreted plan. A caller that
-    /// holds the pattern as a constant can bind [#matches(Slice)] to it, as
+    /// generated class, whose [#matches(Slice)] and batch loops replace the interpreted plan. A
+    /// caller that holds the pattern as a constant can bind [#matches(Slice)] to it, as
     /// `docs/reference/REGULATOR_API.md` describes, so that its call site sees one generated
     /// class.
     public boolean usesGeneratedBytecode()
@@ -693,15 +884,18 @@ public sealed class TrinoLikePattern
         private static final int INSTANCE_SIZE = SizeOf.instanceSize(ContainsMatcher.class);
 
         private final Slice literal;
-        // Scans a literal of two or more bytes for its first and last bytes together; a one-byte
-        // literal searches with Slice.indexOf.
+        // Scans a literal of two or more bytes for its first and last bytes together. A one-byte
+        // literal has no search; findByte finds firstByte as Slice.indexOf finds a one-byte
+        // literal.
         private final LiteralSearchKernel search;
+        private final byte firstByte;
         private final boolean exact;
 
         private ContainsMatcher(Slice literal, boolean exact)
         {
             this.literal = requireNonNull(literal, "literal is null");
             this.search = literal.length() > 1 ? LiteralSearchKernel.sharing(literal) : null;
+            this.firstByte = literal.getByte(0);
             this.exact = exact;
         }
 
@@ -719,18 +913,29 @@ public sealed class TrinoLikePattern
             if (offset == end) {
                 return false;
             }
-            int matchOffset = search == null ? LiteralMatchKernel.find(input, literal, offset) : search.findContains(input, offset, length);
+            int matchOffset = search == null ? findByte(input, offset, end) : search.findContains(input, offset, length);
             if (matchOffset < 0 || matchOffset + literal.length() > end) {
                 return false;
             }
             return !exact || matchOffset + literal.length() == end;
         }
+
+        // Returns the offset in `input` of the first firstByte from `offset` up to `end`, or -1.
+        // It searches the backing array only up to `end`, where Slice.indexOf would search to the
+        // end of the Slice, past the row that a batch loop matches.
+        private int findByte(Slice input, int offset, int end)
+        {
+            int inputOffset = input.byteArrayOffset();
+            int index = LiteralMatchKernel.findByte(input.byteArray(), inputOffset + offset, inputOffset + end, firstByte);
+            return index < 0 ? -1 : index - inputOffset;
+        }
     }
 
     /// A pattern compiled to its own hidden class, which extends this class, so the pattern a
     /// caller holds is an instance of that class. The generated class declares
-    /// [#matches(Slice)] in place of the interpreted plan and adds no instance fields. Callers
-    /// that never enable [Options#setGenerateBytecode(boolean)] never load this class.
+    /// [#matches(Slice)] and the batch loops in place of the interpreted plan and adds no instance
+    /// fields. Callers that never enable [Options#setGenerateBytecode(boolean)] never load this
+    /// class.
     abstract static non-sealed class CompiledTrinoLikePattern
             extends TrinoLikePattern
     {

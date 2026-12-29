@@ -27,6 +27,7 @@ import io.airlift.classfile.HiddenClassDefiner;
 import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.MethodDefinition;
 import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
 import io.airlift.classfile.SwitchStatement;
 import io.airlift.classfile.Variable;
 import io.airlift.slice.Slice;
@@ -41,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 import static io.airlift.classfile.BytecodeExpressions.boundConstant;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
@@ -67,7 +69,9 @@ import static java.util.Objects.requireNonNull;
 /// length bounds, and the anchored prefix and suffix with constant word comparisons, or
 /// `Arrays.equals` for one of more than 16 bytes, and calls the static method of the pattern's
 /// middle: a copy of the literal search for contained and ordered literals, a literal search with
-/// constant character gaps, or a bit-parallel automaton for other wildcard patterns.
+/// constant character gaps, or a bit-parallel automaton for other wildcard patterns. A static
+/// `matchesRange` holds the same steps for the class's own batch loops, which override the
+/// interpreted ones, so each class's rows call its own `matchesRange`.
 ///
 /// Every generated method must stay within HotSpot's huge-method limit, because HotSpot never
 /// compiles a larger method. A pattern whose class would exceed it has no class.
@@ -274,10 +278,11 @@ final class TrinoLikeKernelGenerator
         return largest;
     }
 
-    /// Emits the class of one pattern: `matches`, the method of its middle, a search
-    /// method for each literal the middle searches for, a method that finishes each search of a
-    /// one-byte literal, a method that verifies the candidates of each search of a literal of two
-    /// or more bytes, and a class initializer that sets the constant fields those searches read.
+    /// Emits the class of one pattern: `matches`, `matchesRange`, the batch loops, the method of
+    /// its middle, a search method for each literal the middle searches for, a method
+    /// that finishes each search of a one-byte literal, a method that verifies the candidates of
+    /// each search of a literal of two or more bytes, and a class initializer that sets the
+    /// constant fields those searches read.
     private static final class LikeEmitter
     {
         private final Kernel kernel;
@@ -308,6 +313,9 @@ final class TrinoLikeKernelGenerator
                 case Wildcard wildcard -> defineWildcard(wildcard);
             };
             defineMatches(middle);
+            MethodDefinition matchesRange = defineMatchesRange(middle);
+            defineFilterRows(matchesRange);
+            defineMatchesRows(matchesRange);
             if (!constantFields.isEmpty()) {
                 CodeBlock.Builder initializer = definition.classInitializer().body();
                 for (ConstantField constant : constantFields.values()) {
@@ -333,8 +341,9 @@ final class TrinoLikeKernelGenerator
             return TrinoLikePattern.class.getPackageName() + "." + classPrefix + "CompiledTrinoLikePattern";
         }
 
-        /// The steps of `TrinoLikePattern.matches`: the input check, the length bounds, the
-        /// prefix at the start, the suffix at the end, and the middle between them.
+        /// The steps of `TrinoLikePattern.matches`: the input check, then the steps
+        /// [#emitMatchSteps] emits over the whole input, so the entry calls only the pattern's
+        /// middle.
         private void defineMatches(MethodDefinition middle)
         {
             Parameter input = arg("input", Slice.class);
@@ -342,6 +351,198 @@ final class TrinoLikeKernelGenerator
             CodeBlock.Builder body = method.body();
             body.append(invokeStatic(REQUIRE_NON_NULL, input, constantString("input is null")).pop());
             Variable length = body.declare("length", input.invoke("length", int.class));
+            emitMatchSteps(body, length, input.invoke("byteArray", byte[].class), input.invoke("byteArrayOffset", int.class), middle);
+        }
+
+        /// `matchesRange`, a copy of `TrinoLikePattern.matchesRange`: a static method over the
+        /// `length` bytes of `input` from the array index `offset`, which the batch loops check.
+        private MethodDefinition defineMatchesRange(MethodDefinition middle)
+        {
+            Parameter input = arg("input", byte[].class);
+            Parameter offset = arg("offset", int.class);
+            Parameter length = arg("length", int.class);
+            MethodDefinition method = definition.method("matchesRange", boolean.class, input, offset, length)
+                    .access(PRIVATE, STATIC);
+            emitMatchSteps(method.body(), length, input, offset, middle);
+            return method;
+        }
+
+        /// The filter loop, a copy of `TrinoLikePattern.filterRows` that calls this class's
+        /// `matchesRange`. Each generated class runs its rows through its own batch loops, so
+        /// the call to `matchesRange` in each sees one target.
+        private void defineFilterRows(MethodDefinition matchesRange)
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter negated = arg("negated", boolean.class);
+            Parameter output = arg("output", int[].class);
+            MethodDefinition method = batchLoop("filterRows", int.class, column, negated, output);
+            CodeBlock.Builder body = method.body();
+            Variable selected = body.declare("selected", constantInt(0));
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            // A row that is not selected skips to the next, as a NULL row does.
+            emitBatchRows(body, column, index, position, matchesRange, (matched, skip) -> CodeBlock.blockBuilder()
+                    .append(ifThenJump(matched.equal(negated), skip))
+                    .append(output.setElement(selected, position))
+                    .append(selected.increment())
+                    .build(), null);
+            body.ret(selected);
+        }
+
+        /// The value loop, a copy of `TrinoLikePattern.matchesRows` that calls this class's
+        /// `matchesRange`.
+        private void defineMatchesRows(MethodDefinition matchesRange)
+        {
+            BatchColumn column = BatchColumn.create();
+            Parameter matches = arg("matches", long[].class);
+            Parameter outputValid = arg("outputValid", long[].class);
+            MethodDefinition method = batchLoop("matchesRows", boolean.class, column, matches, outputValid);
+            CodeBlock.Builder body = method.body();
+            Variable anyNull = body.declare("anyNull", constantFalse());
+            Variable index = body.declare("index", constantInt(0));
+            Variable position = body.declare(int.class, "position");
+            emitBatchRows(
+                    body,
+                    column,
+                    index,
+                    position,
+                    matchesRange,
+                    (matched, _) -> CodeBlock.blockBuilder()
+                            .append(IfStatement.builder()
+                                    .condition(matched)
+                                    .then(setResultBit(matches, index))
+                                    .otherwise(clearResultBit(matches, index))
+                                    .build())
+                            .append(setResultBit(outputValid, index))
+                            .build(),
+                    CodeBlock.blockBuilder()
+                            .append(clearResultBit(matches, index))
+                            .append(clearResultBit(outputValid, index))
+                            .append(anyNull.set(constantTrue()))
+                            .build());
+            body.ret(anyNull);
+        }
+
+        /// Declares the batch loop `name`, a package-private final override taking the column
+        /// and the selection, then `parameters`.
+        private MethodDefinition batchLoop(String name, Class<?> returnType, BatchColumn column, Parameter... parameters)
+        {
+            List<Parameter> allParameters = new ArrayList<>(column.parameters());
+            allParameters.addAll(Arrays.asList(parameters));
+            return definition.method(name, returnType, allParameters.toArray(Parameter[]::new)).access(FINAL);
+        }
+
+        /// Emits the row loop of a batch copy over the selection of `column`, which takes the
+        /// backing array, offset, and length of the values once before the loop: for each `index`
+        /// below the count, its `position`, checked against the row count for a list, and its
+        /// row; then for a row that is not NULL, its bounds checked within the values and
+        /// `nonNullRow` on the result of `matchesRange` for its bytes, and for a NULL row
+        /// `nullRow`, if any. `nonNullRow` may jump to the label it is given to run `nullRow`
+        /// instead, or fall through to the next index.
+        private static void emitBatchRows(
+                CodeBlock.Builder body,
+                BatchColumn column,
+                Variable index,
+                Variable position,
+                MethodDefinition matchesRange,
+                BiFunction<BytecodeExpression, CodeLabel, Statement> nonNullRow,
+                Statement nullRow)
+        {
+            Variable bytes = body.declare("bytes", column.values().invoke("byteArray", byte[].class));
+            Variable valuesOffset = body.declare("valuesOffset", column.values().invoke("byteArrayOffset", int.class));
+            Variable valuesLength = body.declare("valuesLength", column.values().invoke("length", int.class));
+            Variable row = body.declare(int.class, "row");
+            Variable rowStart = body.declare(int.class, "rowStart");
+            Variable rowEnd = body.declare(int.class, "rowEnd");
+            CodeLabel nextRow = body.label("nextRow");
+            CodeLabel nullRowLabel = body.label("nullRow");
+            CodeLabel nextIndex = body.label("nextIndex");
+            CodeLabel done = body.label("done");
+
+            body.mark(nextRow);
+            body.append(ifThenJump(index.greaterThanOrEqual(column.count()), done));
+            body.append(IfStatement.builder()
+                    .condition(column.positions().isNull())
+                    .then(position.set(column.first().add(index)))
+                    .otherwise(position.set(invokeStatic(Objects.class, "checkIndex", int.class, column.positions().getElement(column.first().add(index)), column.rowCount())))
+                    .build());
+            body.append(row.set(column.base().add(position)));
+            body.append(ifThenJump(
+                    column.valid().isNotNull().and(column.valid().getElement(row.shiftRightUnsigned(constantInt(6)))
+                            .bitwiseAnd(constantLong(1).shiftLeft(row))
+                            .equal(constantLong(0))),
+                    nullRowLabel));
+            body.append(rowStart.set(column.offsets().getElement(row)));
+            body.append(rowEnd.set(column.offsets().getElement(row.add(constantInt(1)))));
+            body.append(invokeStatic(Objects.class, "checkFromToIndex", int.class, rowStart, rowEnd, valuesLength).pop());
+            body.append(nonNullRow.apply(invokeStatic(matchesRange, bytes, valuesOffset.add(rowStart), rowEnd.subtract(rowStart)), nullRowLabel));
+            if (nullRow != null) {
+                body.jump(nextIndex);
+                body.mark(nullRowLabel);
+                body.append(nullRow);
+            }
+            else {
+                body.mark(nullRowLabel);
+            }
+            body.mark(nextIndex);
+            body.append(index.increment());
+            body.jump(nextRow);
+            body.mark(done);
+        }
+
+        /// Result `index` is bit `index % 64` of `bits[index >>> 6]`, and a `long` shift uses only
+        /// the low six bits of its count, so `1L << index` is the result's bit in its word.
+        private static BytecodeExpression setResultBit(Parameter bits, Variable index)
+        {
+            BytecodeExpression word = index.shiftRightUnsigned(constantInt(6));
+            return bits.setElement(word, bits.getElement(word).bitwiseOr(constantLong(1).shiftLeft(index)));
+        }
+
+        private static BytecodeExpression clearResultBit(Parameter bits, Variable index)
+        {
+            BytecodeExpression word = index.shiftRightUnsigned(constantInt(6));
+            return bits.setElement(word, bits.getElement(word).bitwiseAnd(constantLong(1).shiftLeft(index).bitwiseXor(constantLong(-1))));
+        }
+
+        /// The parameters every batch loop takes first: the column, as the values slice and the
+        /// other arguments the public batch method has checked, its row count from the
+        /// base, and the selection, a range from `first` when `positions` is null or else the
+        /// positions from index `first`.
+        private record BatchColumn(
+                Parameter values,
+                Parameter offsets,
+                Parameter valid,
+                Parameter base,
+                Parameter rowCount,
+                Parameter positions,
+                Parameter first,
+                Parameter count)
+        {
+            static BatchColumn create()
+            {
+                return new BatchColumn(
+                        arg("values", Slice.class),
+                        arg("offsets", int[].class),
+                        arg("valid", long[].class),
+                        arg("base", int.class),
+                        arg("rowCount", int.class),
+                        arg("positions", int[].class),
+                        arg("first", int.class),
+                        arg("count", int.class));
+            }
+
+            List<Parameter> parameters()
+            {
+                return List.of(values, offsets, valid, base, rowCount, positions, first, count);
+            }
+        }
+
+        /// The steps of `TrinoLikePattern.matches` and `matchesRange` over `length` bytes: the
+        /// length bounds, the prefix at the start, the suffix at the end, and the middle between
+        /// them. Past the length bounds the steps read the backing array `bytesValue` from the
+        /// array index `offsetValue`.
+        private void emitMatchSteps(CodeBlock.Builder body, BytecodeExpression length, BytecodeExpression bytesValue, BytecodeExpression offsetValue, MethodDefinition middle)
+        {
             int minimumSize = kernel.minimumSize();
             int maximumSize = kernel.maximumSize();
             if (minimumSize == maximumSize) {
@@ -362,8 +563,8 @@ final class TrinoLikeKernelGenerator
                 return;
             }
 
-            Variable bytes = body.declare("bytes", input.invoke("byteArray", byte[].class));
-            Variable base = body.declare("base", input.invoke("byteArrayOffset", int.class));
+            Variable bytes = body.declare("bytes", bytesValue);
+            Variable base = body.declare("base", offsetValue);
             // The length bounds leave room for the prefix and suffix.
             if (prefix.length > 0) {
                 body.append(ifReturnFalse(literalDiffers(bytes, base, prefix)));

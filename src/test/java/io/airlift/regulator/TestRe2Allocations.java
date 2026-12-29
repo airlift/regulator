@@ -575,10 +575,6 @@ public class TestRe2Allocations
     @Test
     public void testTrinoLikePlansDoNotAllocate()
     {
-        ThreadMXBean threadBean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        assertThat(threadBean.isThreadAllocatedMemorySupported()).isTrue();
-        threadBean.setThreadAllocatedMemoryEnabled(true);
-
         for (boolean generateBytecode : new boolean[] {false, true}) {
             TrinoLikePattern.Options options = TrinoLikePattern.Options.defaults().setGenerateBytecode(generateBytecode);
             TrinoLikePattern contains = TrinoLikePattern.compile(Slices.utf8Slice("%needle%"), options);
@@ -592,26 +588,54 @@ public class TestRe2Allocations
             Slice containsInput = Slices.utf8Slice("xxneedleyy");
             Slice orderedInput = Slices.utf8Slice("xxalpha--omegayy");
             Slice gapsInput = Slices.utf8Slice("xxalpha💰omegayy");
+            TrinoLikePattern[] patterns = {contains, ordered, gaps, wildcard};
+            // Each pattern's own input, which it matches.
+            Slice[] inputs = {containsInput, orderedInput, gapsInput, gapsInput};
+            // A column of the three inputs. The list form of each batch passes validity bits that
+            // make its last row NULL.
+            Slice values = Slices.utf8Slice("xxneedleyyxxalpha--omegayyxxalpha💰omegayy");
+            int[] offsets = {0, containsInput.length(), containsInput.length() + orderedInput.length(), values.length()};
+            long[] valid = {0b011};
+            int[] positions = {2, 0, 1, 2};
+            int[] output = new int[positions.length];
+            long[] matches = new long[1];
+            long[] outputValid = new long[1];
 
             for (int iteration = 0; iteration < 20_000; iteration++) {
-                assertThat(contains.matches(containsInput)).isTrue();
-                assertThat(ordered.matches(orderedInput)).isTrue();
-                assertThat(gaps.matches(gapsInput)).isTrue();
-                assertThat(wildcard.matches(gapsInput)).isTrue();
+                for (int index = 0; index < patterns.length; index++) {
+                    TrinoLikePattern pattern = patterns[index];
+                    assertThat(pattern.matches(inputs[index])).isTrue();
+                    assertThat(pattern.filterBatch(values, offsets, null, 0, 0, 3, false, output)).isPositive();
+                    assertThat(pattern.filterBatch(values, offsets, valid, 0, positions, 0, positions.length, true, output)).isPositive();
+                    assertThat(pattern.matchesBatch(values, offsets, null, 0, 0, 3, matches, outputValid)).isFalse();
+                    assertThat(pattern.matchesBatch(values, offsets, valid, 0, positions, 0, positions.length, matches, outputValid)).isTrue();
+                }
             }
 
-            long allocatedBytes = minimumAllocatedBytes(40_000, () -> {
+            // Each pattern matches its input: 4. The range selects the row of each pattern's
+            // input, and for the ordered literals and the wildcard also the other row with both
+            // literals: 6. The negated list selects the listed rows that are not NULL
+            // and do not match: 1, 1, 2 and 1. Each value batch starts from a cleared result word,
+            // so its bits count only its own results: the 6 rows of the range, and the listed
+            // rows that are not NULL and match: 1, 1, 0 and 1.
+            assertAllocatesNothingOnceCompiled("testTrinoLikePlansDoNotAllocate, generateBytecode=" + generateBytecode, MAXIMUM_WINDOW_RUNS, 240_000, () -> {
                 int matchCount = 0;
                 for (int iteration = 0; iteration < 10_000; iteration++) {
-                    matchCount += contains.matches(containsInput) ? 1 : 0;
-                    matchCount += ordered.matches(orderedInput) ? 1 : 0;
-                    matchCount += gaps.matches(gapsInput) ? 1 : 0;
-                    matchCount += wildcard.matches(gapsInput) ? 1 : 0;
+                    for (int index = 0; index < patterns.length; index++) {
+                        TrinoLikePattern pattern = patterns[index];
+                        matchCount += pattern.matches(inputs[index]) ? 1 : 0;
+                        matchCount += pattern.filterBatch(values, offsets, null, 0, 0, 3, false, output);
+                        matchCount += pattern.filterBatch(values, offsets, valid, 0, positions, 0, positions.length, true, output);
+                        matches[0] = 0;
+                        pattern.matchesBatch(values, offsets, null, 0, 0, 3, matches, outputValid);
+                        matchCount += Long.bitCount(matches[0]);
+                        matches[0] = 0;
+                        pattern.matchesBatch(values, offsets, valid, 0, positions, 0, positions.length, matches, outputValid);
+                        matchCount += Long.bitCount(matches[0]);
+                    }
                 }
                 return matchCount;
             });
-
-            assertThat(allocatedBytes / 10_000).as("generateBytecode=%s", generateBytecode).isZero();
         }
     }
 

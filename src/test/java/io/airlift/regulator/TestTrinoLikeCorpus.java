@@ -421,7 +421,7 @@ public class TestTrinoLikeCorpus
         TrinoLikePattern pattern = TrinoLikePattern.compile(Slices.utf8Slice("%needle%"));
         assertThat(pattern.planForDiagnostics()).isEqualTo(CONTAINS);
         assertThat(pattern.usesContainsSearchForDiagnostics()).isTrue();
-        // A one-byte literal searches with Slice.indexOf.
+        // A one-byte literal has no contains search; LiteralMatchKernel.findByte finds it.
         assertThat(TrinoLikePattern.compile(Slices.utf8Slice("%x%")).usesContainsSearchForDiagnostics()).isFalse();
 
         byte[] bytes = {'!', '!', (byte) 0xFF, 'x', 'n', 'e', 'e', 'd', 'l', 'e', (byte) 0xC0, '!', '!'};
